@@ -17,8 +17,46 @@ const USERNAME_RE = /^[a-z0-9_.]{3,30}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_IMAGE_CHARS = 2800000; // ~2.1 MB decoded base64 image
 const MAX_VIDEO_BYTES = 12 * 1024 * 1024; // 12 MB decoded reel video cap
+const MAX_VIDEO_BYTES_VERIFIED = 25 * 1024 * 1024; // blue-tick subscribers
+const MAX_MUSIC_BYTES = 8 * 1024 * 1024; // 8 MB decoded audio cap
 const VIDEO_MIME_TYPES = ['video/mp4', 'video/webm', 'video/quicktime'];
+// Accepted music uploads. Both full MIME types and bare extensions
+// ('mp3', 'm4a', ...) are accepted and normalized to the MIME type.
+const MUSIC_MIME_TYPES = {
+  'audio/mpeg': 'audio/mpeg',
+  'audio/mp3': 'audio/mpeg',
+  mp3: 'audio/mpeg',
+  'audio/mp4': 'audio/mp4',
+  'audio/x-m4a': 'audio/mp4',
+  'audio/m4a': 'audio/mp4',
+  m4a: 'audio/mp4',
+  'audio/aac': 'audio/aac',
+  aac: 'audio/aac',
+  'audio/ogg': 'audio/ogg',
+  ogg: 'audio/ogg',
+  'audio/wav': 'audio/wav',
+  'audio/x-wav': 'audio/wav',
+  wav: 'audio/wav',
+};
+const PRIVACY_VALUES = ['public', 'followers', 'private'];
+const REPORT_REASONS = [
+  'spam', 'harassment', 'hate_speech', 'violence', 'nudity_sexual',
+  'scam_fraud', 'impersonation', 'copyright', 'self_harm', 'other',
+];
 const MAX_GROUP_MEMBERS_PER_REQUEST = 100;
+const SITE_URL = 'https://rivo-server-r5sl.onrender.com';
+// Admin-editable settings (settings table) and their defaults, used
+// until an admin saves a value from the panel.
+const SETTINGS_DEFAULTS = {
+  subscriptionPrice: 99, // BDT per 30 days of blue tick
+  paymentBkash: '',
+  paymentNagad: '',
+  latestVersionCode: 8,
+  latestVersionName: '2.5',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v2.5/rivo.apk',
+  releaseNotes: '',
+  forceUpdate: false,
+};
 
 function fail(res, status, code, message) {
   return res.status(status).json({ error: message, code });
@@ -47,6 +85,18 @@ function isAdminUser(row) {
   return Boolean(row && (row.is_admin || isEnvAdmin(row)));
 }
 
+/**
+ * Blue tick: verified while a paid subscription is active
+ * (verified_until in the future), or permanently for admins and the
+ * ADMIN_USERNAME owner account.
+ */
+function isVerifiedUser(row) {
+  if (!row) return false;
+  if (isAdminUser(row)) return true;
+  if (!row.verified_until) return false;
+  return new Date(row.verified_until).getTime() > Date.now();
+}
+
 function publicUser(row, { includeEmail = false } = {}) {
   if (!row) return null;
   const user = {
@@ -56,6 +106,7 @@ function publicUser(row, { includeEmail = false } = {}) {
     bio: row.bio || '',
     avatarUrl: row.avatar_url || null,
     coverUrl: row.cover_url || null,
+    verified: isVerifiedUser(row),
     createdAt: row.created_at,
   };
   if (includeEmail) {
@@ -63,6 +114,9 @@ function publicUser(row, { includeEmail = false } = {}) {
     // Only on the user's own object (register/login/me), never on
     // other people's profiles.
     user.isAdmin = isAdminUser(row);
+    user.verifiedUntil = row.verified_until
+      ? new Date(row.verified_until).toISOString()
+      : null;
   }
   if (row.posts_count !== undefined) user.postsCount = Number(row.posts_count);
   if (row.followers_count !== undefined) user.followersCount = Number(row.followers_count);
@@ -79,18 +133,68 @@ function publicPost(row) {
     mediaType: row.media_type,
     videoUrl: row.video_url || null,
     mediaId: row.media_id ? Number(row.media_id) : null,
+    privacy: PRIVACY_VALUES.includes(row.privacy) ? row.privacy : 'public',
+    music: row.music_id && row.music_title !== undefined && row.music_title !== null
+      ? {
+        id: Number(row.music_id),
+        title: row.music_title,
+        artist: row.music_artist || '',
+        streamUrl: `/api/music/${Number(row.music_id)}/stream?t=${row.music_access_token}`,
+      }
+      : null,
     viewsCount: Number(row.views_count || 0),
     createdAt: row.created_at,
     likesCount: Number(row.likes_count || 0),
     commentsCount: Number(row.comments_count || 0),
     likedByMe: Boolean(row.liked_by_me),
+    savedByMe: Boolean(row.saved_by_me),
     author: {
       id: Number(row.author_id),
       name: row.author_name,
       username: row.author_username,
       avatarUrl: row.author_avatar_url || null,
+      verified: isVerifiedUser({
+        username: row.author_username,
+        is_admin: row.author_is_admin,
+        verified_until: row.author_verified_until,
+      }),
     },
   };
+}
+
+/** Music track shape for the app. own = uploaded by the requester. */
+function publicTrack(row, requesterId) {
+  return {
+    id: Number(row.id),
+    title: row.title,
+    artist: row.artist || '',
+    streamUrl: `/api/music/${Number(row.id)}/stream?t=${row.access_token}`,
+    own: row.owner_id !== null && row.owner_id !== undefined
+      && Number(row.owner_id) === Number(requesterId),
+  };
+}
+
+/** Validate a privacy value; undefined means the 'public' default. */
+function parsePrivacy(value) {
+  if (value === undefined || value === null) return { privacy: 'public' };
+  if (typeof value === 'string' && PRIVACY_VALUES.includes(value)) return { privacy: value };
+  return { error: `privacy must be one of: ${PRIVACY_VALUES.join(', ')}` };
+}
+
+/**
+ * Extract @username mentions from text: unique, lowercased, in order.
+ * A trailing dot is sentence punctuation, not part of the username.
+ */
+function parseMentions(text) {
+  if (typeof text !== 'string') return [];
+  const found = [];
+  const re = /(?:^|[^a-z0-9_.])@([a-z0-9_.]{3,30})/gi;
+  let match;
+  while ((match = re.exec(text)) !== null) {
+    const username = match[1].toLowerCase().replace(/\.+$/, '');
+    if (username.length >= 3 && !found.includes(username)) found.push(username);
+  }
+  return found;
 }
 
 function publicMessage(row) {
@@ -112,6 +216,102 @@ function isValidImageValue(value) {
 
 function isValidHttpUrl(value) {
   return typeof value === 'string' && value.length <= 2048 && /^https?:\/\/\S+$/.test(value);
+}
+
+/**
+ * Decode a base64 upload (raw or data URI) with a decoded-size cap.
+ * Returns { buffer, mimeType } or { error, status, code }. When
+ * expectedMime is given, a data-URI type must match it; the returned
+ * mimeType is the data-URI type when present, else expectedMime.
+ */
+function decodeBase64Upload(value, maxBytes, tooLargeMessage, expectedMime) {
+  let dataBase64 = typeof value === 'string' ? value.trim() : '';
+  let mimeType = expectedMime || '';
+  const dataUri = /^data:([^;,]+);base64,(.*)$/s.exec(dataBase64);
+  if (dataUri) {
+    const uriMime = dataUri[1].trim().toLowerCase();
+    if (expectedMime && uriMime !== expectedMime) {
+      return { error: 'mimeType does not match the data URI type', status: 400, code: 'VALIDATION' };
+    }
+    mimeType = uriMime;
+    dataBase64 = dataUri[2];
+  }
+  // Tolerate whitespace/newlines (some encoders insert them), then
+  // require a strict base64 charset.
+  const compact = dataBase64.replace(/\s+/g, '');
+  if (!compact || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+    return { error: 'dataBase64 must be valid base64', status: 400, code: 'VALIDATION' };
+  }
+  const padding = compact.endsWith('==') ? 2 : compact.endsWith('=') ? 1 : 0;
+  const approxBytes = Math.floor((compact.length * 3) / 4) - padding;
+  if (approxBytes > maxBytes) {
+    return { error: tooLargeMessage, status: 413, code: 'TOO_LARGE' };
+  }
+  const buffer = Buffer.from(compact, 'base64');
+  if (buffer.length === 0) {
+    return { error: 'dataBase64 must not be empty', status: 400, code: 'VALIDATION' };
+  }
+  if (buffer.length > maxBytes) {
+    return { error: tooLargeMessage, status: 413, code: 'TOO_LARGE' };
+  }
+  // Reject non-canonical base64 that Buffer.from silently tolerated.
+  if (buffer.toString('base64').replace(/=+$/, '') !== compact.replace(/=+$/, '')) {
+    return { error: 'dataBase64 must be valid base64', status: 400, code: 'VALIDATION' };
+  }
+  return { buffer, mimeType };
+}
+
+/**
+ * Serve a BYTEA row ({ mime_type, access_token, data }) to a request
+ * carrying ?t=<access_token>, with HTTP Range support. Shared by reel
+ * video playback and music streaming: a media element cannot send an
+ * Authorization header, so the unguessable token is the credential.
+ */
+function serveTokenBytes(req, res, row, notFoundMessage) {
+  if (!row) return fail(res, 404, 'NOT_FOUND', notFoundMessage);
+  const token = typeof req.query.t === 'string' ? req.query.t : '';
+  const expected = Buffer.from(String(row.access_token));
+  const given = Buffer.from(token);
+  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+    return fail(res, 403, 'FORBIDDEN', 'Invalid access token');
+  }
+  const data = Buffer.isBuffer(row.data) ? row.data : Buffer.from(row.data);
+  const total = data.length;
+  res.setHeader('Content-Type', row.mime_type);
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+
+  const range = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+  const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+  if (range && match && (match[1] !== '' || match[2] !== '')) {
+    let start;
+    let end;
+    if (match[1] === '') {
+      // Suffix range: last N bytes.
+      const suffix = Number(match[2]);
+      if (suffix === 0) {
+        res.setHeader('Content-Range', `bytes */${total}`);
+        return fail(res, 416, 'RANGE_NOT_SATISFIABLE', 'Range not satisfiable');
+      }
+      start = Math.max(0, total - suffix);
+      end = total - 1;
+    } else {
+      start = Number(match[1]);
+      end = match[2] === '' ? total - 1 : Math.min(Number(match[2]), total - 1);
+    }
+    if (start > end || start >= total) {
+      res.setHeader('Content-Range', `bytes */${total}`);
+      return fail(res, 416, 'RANGE_NOT_SATISFIABLE', 'Range not satisfiable');
+    }
+    const chunk = data.subarray(start, end + 1);
+    res.writeHead(206, {
+      'Content-Range': `bytes ${start}-${end}/${total}`,
+      'Content-Length': chunk.length,
+    });
+    return res.end(chunk);
+  }
+  res.writeHead(200, { 'Content-Length': total });
+  return res.end(data);
 }
 
 function pagination(req) {
@@ -154,6 +354,32 @@ function parseMemberIds(value, excludeId) {
     if (id !== Number(excludeId) && !ids.includes(id)) ids.push(id);
   }
   return { ids };
+}
+
+/**
+ * Human device label for a login session: the app's X-Device-Name
+ * header when present, else a coarse parse of the User-Agent.
+ */
+function parseDeviceLabel(req) {
+  const header = req && req.headers ? req.headers['x-device-name'] : '';
+  if (typeof header === 'string' && header.trim()) {
+    return header.trim().slice(0, 80);
+  }
+  const ua = (req && req.headers && req.headers['user-agent']) || '';
+  let os = 'Unknown device';
+  if (/Android/i.test(ua)) os = 'Android';
+  else if (/iPhone|iPad|iPod/i.test(ua)) os = 'iOS';
+  else if (/Windows/i.test(ua)) os = 'Windows';
+  else if (/Macintosh|Mac OS/i.test(ua)) os = 'Mac';
+  else if (/Linux/i.test(ua)) os = 'Linux';
+  let browser = '';
+  if (/Edg\//i.test(ua)) browser = 'Edge';
+  else if (/Chrome\//i.test(ua)) browser = 'Chrome';
+  else if (/Firefox\//i.test(ua)) browser = 'Firefox';
+  else if (/Safari\//i.test(ua)) browser = 'Safari';
+  if (browser && os !== 'Unknown device') return `${browser} on ${os}`;
+  if (os !== 'Unknown device') return `${os} device`;
+  return browser ? `${browser} browser` : 'Unknown device';
 }
 
 /** Default Google ID-token verifier (real Google library). Tests may inject a fake. */
@@ -226,6 +452,408 @@ async function defaultMailer({ to, subject, text, html }) {
   return { sent: true };
 }
 
+// ---------- Public website (landing / download / privacy / profiles) ----------
+// Self-contained server-rendered HTML: inline CSS, inline SVG icons,
+// no CDN, no scripts, no tracking. Dark green glass theme, bold type.
+// The ghost logo is served from src/logo.png at /logo.png (another
+// builder owns that file; pages reference it and degrade gracefully
+// with alt text if it is missing).
+
+const WEB_CSS = `
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root { --bg:#04120a; --panel:rgba(255,255,255,.06); --line:rgba(255,255,255,.14);
+    --text:#f2fff6; --muted:#a9c8b4; --accent:#22c55e; --accent2:#4ade80; --blue:#1d9bf0; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    background: radial-gradient(1100px 600px at 80% -10%, rgba(34,197,94,.28), transparent 60%),
+      radial-gradient(900px 500px at -10% 30%, rgba(34,197,94,.16), transparent 55%), var(--bg);
+    color: var(--text); font-weight: 600; line-height: 1.55; min-height: 100vh; }
+  a { color: var(--accent2); }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 20px; }
+  nav { display:flex; align-items:center; gap:14px; padding:20px 0; }
+  nav .brand { display:flex; align-items:center; gap:12px; color:var(--text); text-decoration:none;
+    font-size:26px; font-weight:900; letter-spacing:-.5px; }
+  nav .brand img { width:44px; height:44px; border-radius:12px; object-fit:cover; }
+  nav .links { margin-left:auto; display:flex; gap:22px; }
+  nav .links a { color:var(--muted); text-decoration:none; font-weight:800; }
+  nav .links a:hover { color:var(--text); }
+  .btn { display:inline-block; background:var(--accent); color:#04120a; text-decoration:none;
+    font-weight:900; font-size:17px; padding:14px 28px; border-radius:999px; border:0; cursor:pointer; }
+  .btn:hover { background:var(--accent2); }
+  .btn.ghost { background:var(--panel); color:var(--text); border:1px solid var(--line); }
+  .btn[disabled] { background:rgba(255,255,255,.14); color:var(--muted); cursor:not-allowed; }
+  .hero { display:grid; grid-template-columns: 1.1fr .9fr; gap:40px; align-items:center; padding:56px 0 40px; }
+  .hero .logo { width:120px; height:120px; border-radius:28px; object-fit:cover; margin-bottom:22px;
+    box-shadow:0 18px 50px rgba(34,197,94,.35); }
+  h1 { font-size:54px; line-height:1.05; font-weight:900; letter-spacing:-1.5px; }
+  h1 .green { color:var(--accent2); }
+  .lead { color:var(--muted); font-size:19px; margin:18px 0 28px; max-width:520px; }
+  .cta-row { display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .note { color:var(--muted); font-size:14px; margin-top:14px; }
+  .phones { display:flex; gap:18px; justify-content:center; }
+  .phone { width:190px; height:390px; border-radius:34px; border:1px solid var(--line);
+    background:linear-gradient(170deg, rgba(255,255,255,.10), rgba(255,255,255,.03));
+    backdrop-filter: blur(8px); padding:16px 14px; box-shadow:0 24px 60px rgba(0,0,0,.45); }
+  .phone.mid { transform: translateY(-22px); }
+  .phone .notch { width:64px; height:6px; border-radius:99px; background:rgba(255,255,255,.25); margin:0 auto 16px; }
+  .phone .ptitle { font-weight:900; font-size:16px; margin-bottom:12px; display:flex; align-items:center; gap:8px; }
+  .phone .ptitle img { width:24px; height:24px; border-radius:7px; }
+  .bar { height:12px; border-radius:99px; background:rgba(255,255,255,.16); margin-bottom:10px; }
+  .bar.short { width:55%; } .bar.green { background:rgba(74,222,128,.55); }
+  .tile { height:120px; border-radius:18px; margin-bottom:12px;
+    background:linear-gradient(140deg, rgba(34,197,94,.55), rgba(29,155,240,.35)); }
+  .tile.alt { background:linear-gradient(140deg, rgba(74,222,128,.4), rgba(34,197,94,.15)); }
+  .bubble { border-radius:16px; padding:10px 12px; margin-bottom:10px; font-size:13px; font-weight:800;
+    background:rgba(255,255,255,.10); max-width:85%; }
+  .bubble.me { background:var(--accent); color:#04120a; margin-left:auto; }
+  .play { width:54px; height:54px; border-radius:50%; background:rgba(4,18,10,.55);
+    display:flex; align-items:center; justify-content:center; margin:34px auto 0; }
+  section.block { padding:44px 0; }
+  h2 { font-size:34px; font-weight:900; letter-spacing:-.8px; margin-bottom:10px; }
+  .sub { color:var(--muted); margin-bottom:28px; max-width:640px; }
+  .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:16px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:22px; padding:24px;
+    backdrop-filter: blur(8px); }
+  .card .icon { width:48px; height:48px; border-radius:14px; background:rgba(34,197,94,.18);
+    color:var(--accent2); display:flex; align-items:center; justify-content:center; margin-bottom:14px; }
+  .card h3 { font-size:19px; font-weight:900; margin-bottom:6px; }
+  .card p { color:var(--muted); font-size:15px; }
+  .tick-card { display:grid; grid-template-columns:1.1fr .9fr; gap:32px; align-items:center;
+    background:linear-gradient(150deg, rgba(29,155,240,.16), rgba(34,197,94,.12));
+    border:1px solid var(--line); border-radius:28px; padding:36px; }
+  .price { font-size:56px; font-weight:900; letter-spacing:-1.5px; }
+  .price small { font-size:18px; color:var(--muted); font-weight:800; }
+  ul.ticks { list-style:none; margin-top:16px; }
+  ul.ticks li { padding:7px 0 7px 32px; position:relative; color:var(--muted); }
+  ul.ticks li strong { color:var(--text); }
+  ul.ticks li::before { content:""; position:absolute; left:0; top:11px; width:20px; height:20px;
+    border-radius:50%; background:var(--blue);
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 13l4 4L19 7'/%3E%3C/svg%3E");
+    background-size:12px; background-position:center; background-repeat:no-repeat; }
+  details { background:var(--panel); border:1px solid var(--line); border-radius:18px;
+    padding:18px 22px; margin-bottom:12px; }
+  summary { font-weight:900; font-size:17px; cursor:pointer; }
+  details p { color:var(--muted); margin-top:10px; }
+  footer { border-top:1px solid var(--line); padding:28px 0 40px; margin-top:30px;
+    display:flex; gap:20px; flex-wrap:wrap; align-items:center; color:var(--muted); font-size:14px; }
+  footer a { color:var(--muted); text-decoration:none; font-weight:800; }
+  footer .spacer { flex:1; }
+  .prose { max-width:780px; padding:30px 0 10px; }
+  .prose h1 { font-size:40px; margin-bottom:8px; }
+  .prose h2 { font-size:24px; margin:30px 0 8px; }
+  .prose p, .prose li { color:var(--muted); }
+  .prose ul { margin:8px 0 8px 22px; }
+  .prose .updated { color:var(--muted); margin-bottom:10px; }
+  .profile { max-width:640px; margin:34px auto; background:var(--panel); border:1px solid var(--line);
+    border-radius:28px; padding:34px 30px; text-align:center; backdrop-filter: blur(8px); }
+  .avatar { width:104px; height:104px; border-radius:50%; object-fit:cover; margin:0 auto 16px;
+    display:block; border:3px solid rgba(74,222,128,.5); }
+  .avatar-fallback { width:104px; height:104px; border-radius:50%; margin:0 auto 16px;
+    background:linear-gradient(140deg, var(--accent), #15803d); color:#04120a;
+    display:flex; align-items:center; justify-content:center; font-size:44px; font-weight:900; }
+  .pname { font-size:28px; font-weight:900; display:flex; align-items:center; justify-content:center; gap:7px; }
+  .puser { color:var(--muted); font-weight:800; margin:2px 0 12px; }
+  .pbio { color:var(--muted); white-space:pre-wrap; word-break:break-word; }
+  .counts { display:flex; justify-content:center; gap:44px; margin:24px 0; }
+  .counts div b { display:block; font-size:22px; font-weight:900; }
+  .counts div span { color:var(--muted); font-size:13px; font-weight:800; }
+  .thumbs { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin:8px 0 26px; }
+  .thumbs img, .thumbs .nothumb { width:100%; aspect-ratio:1; object-fit:cover; border-radius:12px; display:block; }
+  .thumbs .nothumb { background:linear-gradient(140deg, rgba(34,197,94,.5), rgba(29,155,240,.3));
+    display:flex; align-items:center; justify-content:center; color:#fff; }
+  @media (max-width: 860px) {
+    .hero, .tick-card { grid-template-columns:1fr; }
+    .grid { grid-template-columns:1fr; }
+    h1 { font-size:40px; }
+    .phones { margin-top:10px; }
+    .phone { width:150px; height:320px; }
+    nav .links { display:none; }
+  }
+`;
+
+function webPage({ title, description, canonicalPath, ogImage, body }) {
+  const canonical = `${SITE_URL}${canonicalPath || '/'}`;
+  return '<!DOCTYPE html>\n<html lang="en">\n<head>\n'
+    + '<meta charset="utf-8">\n'
+    + '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+    + `<title>${escapeHtml(title)}</title>\n`
+    + `<meta name="description" content="${escapeHtml(description)}">\n`
+    + `<link rel="canonical" href="${escapeHtml(canonical)}">\n`
+    + '<link rel="icon" type="image/png" href="/favicon.png">\n'
+    + '<meta name="theme-color" content="#04120a">\n'
+    + `<meta property="og:title" content="${escapeHtml(title)}">\n`
+    + `<meta property="og:description" content="${escapeHtml(description)}">\n`
+    + '<meta property="og:type" content="website">\n'
+    + `<meta property="og:url" content="${escapeHtml(canonical)}">\n`
+    + `<meta property="og:image" content="${escapeHtml(ogImage || `${SITE_URL}/logo.png`)}">\n`
+    + '<meta name="twitter:card" content="summary_large_image">\n'
+    + `<style>${WEB_CSS}</style>\n</head>\n<body>\n${body}\n</body>\n</html>`;
+}
+
+function webNav() {
+  return '<div class="wrap"><nav>'
+    + '<a class="brand" href="/"><img src="/logo.png" alt="Rivo ghost logo">Rivo</a>'
+    + '<div class="links"><a href="/#features">Features</a>'
+    + '<a href="/#verified">Blue tick</a><a href="/#faq">FAQ</a>'
+    + '<a href="/privacy">Privacy</a><a href="/download">Download</a></div>'
+    + '</nav></div>';
+}
+
+function webFooter() {
+  const year = new Date().getFullYear();
+  return `<div class="wrap"><footer><span>Rivo &copy; ${year}</span><div class="spacer"></div>`
+    + '<a href="/">Home</a><a href="/download">Download</a><a href="/privacy">Privacy policy</a>'
+    + '</footer></div>';
+}
+
+function downloadButton(settings, label) {
+  if (settings.apkUrl) {
+    return `<a class="btn" href="${escapeHtml(settings.apkUrl)}">${escapeHtml(label || 'Download Rivo for Android')}</a>`;
+  }
+  return '<button class="btn" type="button" disabled>Download coming soon</button>';
+}
+
+const WEB_ICONS = {
+  feed: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="8.5" cy="8.5" r="1.6"/><path d="M21 15l-5-5L5 21"/></svg>',
+  reels: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="5"/><path d="M10 8.5l6 3.5-6 3.5z" fill="currentColor" stroke="none"/></svg>',
+  chat: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5z"/></svg>',
+  call: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.13.96.36 1.9.7 2.8a2 2 0 0 1-.45 2.1L8.1 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.45c.9.34 1.84.57 2.8.7A2 2 0 0 1 22 16.9z"/></svg>',
+  music: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>',
+  shield: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>',
+  tick: '<svg width="24" height="24" viewBox="0 0 24 24" aria-label="Verified" role="img"><path fill="#1d9bf0" d="M12 1.7l2.5 2 3.2-.3 1 3 3 1.2-1.2 3 1.2 3-3 1.2-1 3-3.2-.3-2.5 2-2.5-2-3.2.3-1-3-3-1.2L3.5 9.7l-1.2-3 3-1.2 1-3 3.2.3z"/><path fill="#fff" d="M10.6 15.6l-3-3 1.4-1.4 1.6 1.6 4.4-4.4 1.4 1.4z"/></svg>',
+};
+
+function landingPage(settings) {
+  const price = settings.subscriptionPrice;
+  const features = [
+    ['feed', 'Posts and stories', 'Share photos with captions, follow people, like and comment. Stories disappear after 24 hours. Choose who sees each post: everyone, your followers, or only you.'],
+    ['reels', 'Reels', 'Upload short vertical videos and watch reels from the community, with view counts on every reel.'],
+    ['chat', 'Chat and groups', 'Message friends one-to-one or start a group chat with everyone in it. Messages arrive in real time.'],
+    ['call', 'Voice and video calls', 'Call friends directly from the app. Calls connect phone-to-phone with WebRTC.'],
+    ['music', 'Music on posts', 'Attach a track from the Rivo music library to your posts and stories, or upload your own audio.'],
+    ['shield', 'Private by choice', 'Block and report tools, per-post privacy, and a blue tick so people know the real you.'],
+  ];
+  const body = webNav()
+    + '<div class="wrap"><div class="hero"><div>'
+    + '<img class="logo" src="/logo.png" alt="Rivo ghost logo">'
+    + '<h1>Your people.<br>Your posts.<br><span class="green">Your Rivo.</span></h1>'
+    + '<p class="lead">Rivo is a social app for sharing photos, reels and stories, '
+    + 'chatting with friends, and calling them by voice or video — all in one place.</p>'
+    + `<div class="cta-row">${downloadButton(settings)}`
+    + '<a class="btn ghost" href="#features">See features</a></div>'
+    + (settings.apkUrl
+      ? `<p class="note">Android APK, version ${escapeHtml(settings.latestVersionName)}. Free to use.</p>`
+      : '<p class="note">The Android download is being prepared and will appear here. Free to use.</p>')
+    + '</div><div class="phones" aria-hidden="true">'
+    + '<div class="phone"><div class="notch"></div><div class="ptitle"><img src="/logo.png" alt="">Feed</div>'
+    + '<div class="tile"></div><div class="bar"></div><div class="bar short"></div>'
+    + '<div class="tile alt"></div><div class="bar"></div></div>'
+    + '<div class="phone mid"><div class="notch"></div><div class="ptitle"><img src="/logo.png" alt="">Reels</div>'
+    + '<div class="tile" style="height:230px"><div class="play">'
+    + '<svg width="22" height="22" viewBox="0 0 24 24"><path d="M8 5l11 7-11 7z" fill="#fff"/></svg></div></div>'
+    + '<div class="bar green"></div><div class="bar short"></div></div>'
+    + '<div class="phone"><div class="notch"></div><div class="ptitle"><img src="/logo.png" alt="">Chat</div>'
+    + '<div class="bubble">Hello!</div><div class="bubble me">Hi there</div>'
+    + '<div class="bubble">New reel is up</div><div class="bar" style="margin-top:26px"></div></div>'
+    + '</div></div>'
+    + '<section class="block" id="features"><h2>Everything in one app</h2>'
+    + '<p class="sub">Real accounts, real posts, real chat. No demo content — what you see is what people share.</p>'
+    + '<div class="grid">'
+    + features.map(([icon, title, text]) => `<div class="card"><div class="icon">${WEB_ICONS[icon]}</div>`
+      + `<h3>${escapeHtml(title)}</h3><p>${escapeHtml(text)}</p></div>`).join('')
+    + '</div></section>'
+    + '<section class="block" id="verified"><div class="tick-card"><div>'
+    + `<h2>Get the blue tick ${WEB_ICONS.tick}</h2>`
+    + '<p class="sub">Show everyone your account is really you. Pay with bKash or Nagad '
+    + 'inside the app, send your transaction ID, and the tick is added after a quick manual check.</p>'
+    + '<ul class="ticks">'
+    + '<li><strong>Blue tick</strong> next to your name everywhere in Rivo</li>'
+    + '<li><strong>Bigger uploads</strong> — reels up to 25 MB instead of 12 MB</li>'
+    + '<li><strong>Feed boost</strong> — your posts are shown first to your followers</li>'
+    + '</ul></div><div>'
+    + `<div class="price">${escapeHtml(String(price))} BDT <small>/ 30 days</small></div>`
+    + '<p class="note">One payment, 30 days of verified status. Renew any time; '
+    + 'renewing early adds 30 more days.</p>'
+    + `<div class="cta-row" style="margin-top:20px">${downloadButton(settings, 'Get Rivo and subscribe')}</div>`
+    + '</div></div></section>'
+    + '<section class="block" id="faq"><h2>Questions</h2><p class="sub">The short answers.</p>'
+    + '<details><summary>Is Rivo free?</summary><p>Yes. Accounts, posts, reels, stories, chat and calls are free. '
+    + `The optional blue tick costs ${escapeHtml(String(price))} BDT for 30 days.</p></details>`
+    + '<details><summary>How do I pay for the blue tick?</summary><p>In the app, open Settings, choose the blue tick, '
+    + 'pay the shown bKash or Nagad number, then submit your transaction ID and the number you paid from. '
+    + 'An admin checks the payment and approves it; you get a notification in the app.</p></details>'
+    + '<details><summary>Who can see my posts?</summary><p>You choose per post: everyone, only your followers, '
+    + 'or only you. Private posts are visible to nobody else.</p></details>'
+    + '<details><summary>How do calls work?</summary><p>Voice and video calls connect directly between phones '
+    + 'using WebRTC. Both people need the app open and an internet connection.</p></details>'
+    + '<details><summary>How do I delete my account?</summary><p>Ask the Rivo admin from inside the app and your '
+    + 'account and content will be deleted. See the <a href="/privacy">privacy policy</a> for what data Rivo stores.</p></details>'
+    + '</section></div>'
+    + webFooter();
+  return webPage({
+    title: 'Rivo — posts, reels, chat and calls',
+    description: 'Rivo is a social app for photos, reels, stories, group chat and voice/video calls, with an optional blue tick.',
+    canonicalPath: '/',
+    body,
+  });
+}
+
+function downloadPage(settings) {
+  const ready = Boolean(settings.apkUrl);
+  const body = webNav()
+    + '<div class="wrap"><div class="prose" style="text-align:center;margin:0 auto">'
+    + '<img src="/logo.png" alt="Rivo ghost logo" style="width:110px;height:110px;border-radius:26px;object-fit:cover;margin:26px 0 18px">'
+    + '<h1>Download Rivo</h1>'
+    + (ready
+      ? `<p class="updated">Latest Android version: ${escapeHtml(settings.latestVersionName)} (build ${escapeHtml(String(settings.latestVersionCode))})</p>`
+        + (settings.releaseNotes ? `<p>${escapeHtml(settings.releaseNotes)}</p>` : '')
+        + `<div class="cta-row" style="justify-content:center;margin-top:24px">${downloadButton(settings)}</div>`
+        + '<p class="note">After downloading, open the APK file and allow installing from your browser if Android asks.</p>'
+      : '<p class="updated">The Android download is not published yet.</p>'
+        + '<p>We are preparing the first public APK. This page will carry the download button as soon as it is ready — check back soon.</p>'
+        + `<div class="cta-row" style="justify-content:center;margin-top:24px">${downloadButton(settings)}</div>`)
+    + '</div></div>'
+    + webFooter();
+  return webPage({
+    title: 'Download Rivo for Android',
+    description: 'Download the Rivo Android app: posts, reels, stories, chat and calls.',
+    canonicalPath: '/download',
+    body,
+  });
+}
+
+function privacyPage() {
+  const body = webNav()
+    + '<div class="wrap"><div class="prose">'
+    + '<h1>Rivo privacy policy</h1>'
+    + '<p class="updated">This page explains what data the Rivo app and this server store, why, and how to get it deleted.</p>'
+    + '<h2>Data we collect</h2><ul>'
+    + '<li><strong>Account:</strong> your name, username, email address, and a hashed password (never the plain password). '
+    + 'If you sign in with Google, we store your Google account ID and the email and profile picture Google provides.</li>'
+    + '<li><strong>Profile:</strong> bio, avatar and cover image you choose to add.</li>'
+    + '<li><strong>Content:</strong> posts, reels, stories, captions, comments, likes, saves, follows, '
+    + 'and music tracks you upload. Uploaded videos and audio are stored on our server so they can be played back.</li>'
+    + '<li><strong>Messages:</strong> one-to-one and group chat messages, so conversations can be shown to their participants.</li>'
+    + '<li><strong>Calls:</strong> call history metadata (who called whom, voice or video, time, and outcome). '
+    + 'Call audio and video travel directly between phones (WebRTC) and are not recorded or stored by Rivo.</li>'
+    + '<li><strong>Blue-tick payments:</strong> if you request verification, the payment method (bKash or Nagad), '
+    + 'transaction ID, and the phone number you paid from, so an admin can check the payment.</li>'
+    + '<li><strong>Safety:</strong> reports you send, accounts you block, and notifications.</li>'
+    + '<li><strong>Technical:</strong> basic server logs and IP addresses used for security and rate limiting. '
+    + 'This website sets no tracking cookies and runs no analytics.</li>'
+    + '</ul>'
+    + '<h2>How we use it</h2>'
+    + '<p>Your data is used only to run Rivo: showing your posts to the audience you choose '
+    + '(everyone, your followers, or only you), delivering messages and notifications, connecting calls, '
+    + 'verifying blue-tick payments, and keeping the service safe from abuse. We do not sell personal data '
+    + 'and we do not show advertising.</p>'
+    + '<h2>Who processes it</h2>'
+    + '<p>Rivo runs on third-party infrastructure: the server and database are hosted by our cloud providers, '
+    + 'password-reset email is sent through our email provider, Google processes sign-in if you choose it, '
+    + 'and public STUN/TURN servers help phones find each other for calls (they see IP addresses during call setup). '
+    + 'These providers process data only to provide those services.</p>'
+    + '<h2>Visibility</h2>'
+    + '<p>Public posts and your public profile (name, username, bio, counts, public post thumbnails) can be seen '
+    + 'by anyone, including on this website. Followers-only posts are shown to your followers, private posts only to you. '
+    + 'Messages are visible only to the conversation participants. Your email address is never shown to other users.</p>'
+    + '<h2>Retention and deletion</h2>'
+    + '<p>Stories stop being shown after 24 hours. Other content stays until you delete it or your account is deleted. '
+    + 'To delete your account and its content, contact the Rivo admin from inside the app; deletion removes your account, '
+    + 'posts, stories, messages, uploads and payment requests. Admins may also remove content or ban accounts that break the rules.</p>'
+    + '<h2>Security</h2>'
+    + '<p>Passwords are stored hashed, password-reset codes are hashed and expire quickly, and uploaded media is '
+    + 'served through unguessable links. No system is perfectly secure, so use a strong, unique password.</p>'
+    + '<h2>Children</h2>'
+    + '<p>Rivo is not directed at children under 13, and accounts for children under 13 should not be created.</p>'
+    + '<h2>Changes and contact</h2>'
+    + '<p>If this policy changes, the updated version will be posted on this page. '
+    + 'For privacy questions or deletion requests, contact the Rivo admin from inside the app.</p>'
+    + '</div></div>'
+    + webFooter();
+  return webPage({
+    title: 'Rivo privacy policy',
+    description: 'What data Rivo collects, how it is used, and how to delete your account.',
+    canonicalPath: '/privacy',
+    body,
+  });
+}
+
+/** Escape bio text, then link @mentions to public profiles. */
+function linkifyBio(bio) {
+  return escapeHtml(bio || '').replace(
+    /(^|[^a-z0-9_.])@([a-z0-9_.]{3,30})/gi,
+    (whole, prefix, name) => {
+      const clean = name.replace(/\.+$/, '');
+      const trailing = name.slice(clean.length);
+      if (clean.length < 3) return whole;
+      return `${prefix}<a href="/u/${escapeHtml(clean.toLowerCase())}">@${escapeHtml(clean)}</a>${escapeHtml(trailing)}`;
+    }
+  );
+}
+
+function profilePage(user, counts, posts) {
+  const verified = isVerifiedUser(user);
+  const avatar = user.avatar_url && (isValidHttpUrl(user.avatar_url)
+    || (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(user.avatar_url)
+      && user.avatar_url.length <= 400000))
+    ? `<img class="avatar" src="${escapeHtml(user.avatar_url)}" alt="${escapeHtml(user.name)}">`
+    : `<div class="avatar-fallback" aria-hidden="true">${escapeHtml((user.name || '?').trim().charAt(0).toUpperCase() || '?')}</div>`;
+  const thumbs = posts.length
+    ? '<div class="thumbs">' + posts.map((post) => {
+      const img = post.image_url && (isValidHttpUrl(post.image_url)
+        || (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(post.image_url)
+          && post.image_url.length <= 400000))
+        ? `<img src="${escapeHtml(post.image_url)}" alt="${escapeHtml(post.caption || 'Rivo post')}" loading="lazy">`
+        : `<div class="nothumb" aria-label="Reel"><svg width="30" height="30" viewBox="0 0 24 24"><path d="M8 5l11 7-11 7z" fill="#fff"/></svg></div>`;
+      return img;
+    }).join('') + '</div>'
+    : '<p class="note" style="margin:8px 0 26px">No public posts yet.</p>';
+  const body = webNav()
+    + '<div class="wrap"><div class="profile">'
+    + avatar
+    + `<div class="pname">${escapeHtml(user.name)}${verified ? WEB_ICONS.tick : ''}</div>`
+    + `<div class="puser">@${escapeHtml(user.username)}</div>`
+    + (user.bio ? `<p class="pbio">${linkifyBio(user.bio)}</p>` : '')
+    + '<div class="counts">'
+    + `<div><b>${counts.posts}</b><span>Posts</span></div>`
+    + `<div><b>${counts.followers}</b><span>Followers</span></div>`
+    + `<div><b>${counts.following}</b><span>Following</span></div>`
+    + '</div>'
+    + thumbs
+    + '<div class="cta-row" style="justify-content:center">'
+    + `<a class="btn" href="/u/${escapeHtml(user.username)}">Open in Rivo app</a>`
+    + '<a class="btn ghost" href="/download">Download Rivo</a>'
+    + '</div></div></div>'
+    + webFooter();
+  const description = user.bio
+    ? `${user.name} (@${user.username}) on Rivo: ${user.bio}`.slice(0, 200)
+    : `${user.name} (@${user.username}) on Rivo.`;
+  return webPage({
+    title: `${user.name} (@${user.username}) on Rivo`,
+    description,
+    canonicalPath: `/u/${user.username}`,
+    ogImage: user.avatar_url && isValidHttpUrl(user.avatar_url) ? user.avatar_url : undefined,
+    body,
+  });
+}
+
+function profileNotFoundPage() {
+  const body = webNav()
+    + '<div class="wrap"><div class="profile">'
+    + '<img src="/logo.png" alt="Rivo ghost logo" style="width:90px;height:90px;border-radius:22px;object-fit:cover;margin-bottom:18px">'
+    + '<div class="pname">Profile not available</div>'
+    + '<p class="pbio" style="margin:10px 0 24px">This profile does not exist, is private, or is no longer available.</p>'
+    + '<div class="cta-row" style="justify-content:center"><a class="btn" href="/">Go to Rivo</a>'
+    + '<a class="btn ghost" href="/download">Download Rivo</a></div>'
+    + '</div></div>'
+    + webFooter();
+  return webPage({
+    title: 'Profile not available — Rivo',
+    description: 'This Rivo profile does not exist, is private, or is no longer available.',
+    canonicalPath: '/',
+    body,
+  });
+}
+
 async function createApp(options = {}) {
   if (!process.env.JWT_SECRET) {
     if (process.env.NODE_ENV === 'production') {
@@ -276,17 +904,39 @@ async function createApp(options = {}) {
       },
     },
   });
-  app.use((req, res, next) => (
-    req.path === '/admin' || req.path === '/admin/'
-      ? adminHelmet(req, res, next)
-      : apiHelmet(req, res, next)
-  ));
+  // Public website pages (landing, download, privacy, public profile):
+  // inline styles only, no scripts, images from self/data:/https:
+  // (avatars and post thumbnails can be https or data URIs).
+  const webHelmet = helmet({
+    crossOriginResourcePolicy: false,
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'none'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", 'data:', 'https:'],
+        mediaSrc: ["'self'", 'https:'],
+        connectSrc: ["'self'"],
+        objectSrc: ["'none'"],
+        baseUri: ["'self'"],
+        frameAncestors: ["'none'"],
+        formAction: ["'self'"],
+      },
+    },
+  });
+  app.use((req, res, next) => {
+    if (req.path === '/admin' || req.path === '/admin/') return adminHelmet(req, res, next);
+    if (req.path === '/' || req.path === '/download' || req.path === '/privacy'
+      || req.path.startsWith('/u/')) return webHelmet(req, res, next);
+    return apiHelmet(req, res, next);
+  });
   const corsOrigins = (process.env.CORS_ORIGIN || '*').split(',').map((s) => s.trim()).filter(Boolean);
   app.use(cors({ origin: corsOrigins.includes('*') ? '*' : corsOrigins }));
-  // 18 MB so a 12 MB video sent as base64 (~16 MB of JSON) fits.
-  // Image values keep their own much smaller validation cap
-  // (MAX_IMAGE_CHARS); the decoded video cap is enforced in /api/media.
-  app.use(express.json({ limit: '18mb' }));
+  // 36 MB so a 25 MB subscriber video sent as base64 (~33.4 MB of
+  // JSON) fits. Image values keep their own much smaller validation
+  // cap (MAX_IMAGE_CHARS); decoded caps are enforced per endpoint
+  // (video 12/25 MB, music 8 MB).
+  app.use(express.json({ limit: '36mb' }));
 
   const server = http.createServer(app);
   const io = new Server(server, {
@@ -294,11 +944,18 @@ async function createApp(options = {}) {
     maxHttpBufferSize: 1e6,
   });
 
-  function signToken(user) {
+  function signToken(user, sessionId = null) {
     return jwt.sign(
       // tv = token_version at issue time. Bumping token_version (ban,
-      // password reset/change) revokes every previously issued token.
-      { id: Number(user.id), username: user.username, tv: Number(user.token_version || 0) },
+      // password reset/change, logout-all) revokes every previously
+      // issued token. jti = login session id (sessions table), so a
+      // single device can be revoked without touching the others.
+      {
+        id: Number(user.id),
+        username: user.username,
+        tv: Number(user.token_version || 0),
+        ...(sessionId ? { jti: sessionId } : {}),
+      },
       process.env.JWT_SECRET,
       { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
     );
@@ -309,10 +966,10 @@ async function createApp(options = {}) {
   }
 
   /**
-   * Resolve a JWT to a live user row, enforcing ban + token_version.
-   * Tokens issued before tv existed have no tv claim and count as 0,
-   * so existing logins keep working until the first bump. Returns
-   * { user } or { status, code, message }.
+   * Resolve a JWT to a live user row, enforcing ban + token_version +
+   * session revocation. Legacy tokens (no tv and/or no jti) keep
+   * working: missing tv counts as 0, missing jti is a legacy session
+   * with no row to check. Returns { user, sessionId } or an error.
    */
   async function authenticateToken(token) {
     let payload;
@@ -330,7 +987,24 @@ async function createApp(options = {}) {
     if (tokenVersion !== Number(user.token_version || 0)) {
       return { status: 401, code: 'TOKEN_REVOKED', message: 'Session expired, please log in again' };
     }
-    return { user };
+    const sessionId = typeof payload.jti === 'string' && payload.jti ? payload.jti : null;
+    if (sessionId) {
+      const { rows } = await query(
+        'SELECT id, user_id, revoked_at, last_active_at FROM sessions WHERE id = $1',
+        [sessionId]
+      );
+      const session = rows[0];
+      if (!session || Number(session.user_id) !== Number(user.id) || session.revoked_at) {
+        return { status: 401, code: 'SESSION_REVOKED', message: 'Session expired, please log in again' };
+      }
+      // last_active_at is informational: refresh at most every
+      // 5 minutes, fire-and-forget so auth never waits on it.
+      if (Date.now() - new Date(session.last_active_at).getTime() > 5 * 60 * 1000) {
+        query('UPDATE sessions SET last_active_at = now() WHERE id = $1', [sessionId])
+          .catch(() => {});
+      }
+    }
+    return { user, sessionId };
   }
 
   async function auth(req, res, next) {
@@ -343,10 +1017,182 @@ async function createApp(options = {}) {
       req.userId = Number(result.user.id);
       req.user = result.user;
       req.isAdmin = isAdminUser(result.user);
+      req.sessionId = result.sessionId || null;
       return next();
     } catch (err) {
       return next(err);
     }
+  }
+
+  /** Revoke sessions: all of a user's, or all except keepSessionId. */
+  async function revokeSessions(userId, keepSessionId = null) {
+    if (keepSessionId) {
+      const { rows } = await query(
+        `UPDATE sessions SET revoked_at = now()
+         WHERE user_id = $1 AND revoked_at IS NULL AND id <> $2 RETURNING id`,
+        [userId, keepSessionId]
+      );
+      return rows.length;
+    }
+    const { rows } = await query(
+      `UPDATE sessions SET revoked_at = now()
+       WHERE user_id = $1 AND revoked_at IS NULL RETURNING id`,
+      [userId]
+    );
+    return rows.length;
+  }
+
+  /** Login-alert email (English, same visual style as the reset email). */
+  async function sendLoginAlertEmail(user, deviceLabel, ip) {
+    const time = new Date().toUTCString();
+    const subject = 'New sign-in to your Rivo account';
+    const text = [
+      'New sign-in to your Rivo account',
+      '',
+      `Hi ${user.name},`,
+      'Your Rivo account was just signed in to from a device we have not seen before.',
+      '',
+      `Device: ${deviceLabel}`,
+      `Time: ${time}`,
+      `IP address: ${ip || 'unknown'}`,
+      '',
+      'If this was you, no action is needed.',
+      'If this was not you, change your password in the Rivo app right away '
+        + 'and review your active sessions in Settings.',
+      '',
+      `Rivo: ${SITE_URL}`,
+    ].join('\n');
+    const row = (label, value) => '<tr>'
+      + `<td style="padding:8px 0;color:#a9c8b4;font-size:15px;">${escapeHtml(label)}</td>`
+      + `<td style="padding:8px 0;color:#f2fff6;font-size:15px;font-weight:800;text-align:right;">${escapeHtml(value)}</td></tr>`;
+    const html = '<!DOCTYPE html><html lang="en"><body style="margin:0;padding:0;background:#04120a;">'
+      + '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#04120a;padding:32px 16px;">'
+      + '<tr><td align="center">'
+      + '<table role="presentation" width="560" cellpadding="0" cellspacing="0" '
+      + 'style="max-width:560px;width:100%;background:#0a2415;border:1px solid rgba(255,255,255,0.14);border-radius:24px;'
+      + 'font-family:system-ui,-apple-system,\'Segoe UI\',Roboto,Arial,sans-serif;color:#f2fff6;">'
+      + '<tr><td align="center" style="padding:36px 36px 0;">'
+      + `<img src="${SITE_URL}/logo.png" alt="Rivo ghost logo" width="96" height="96" `
+      + 'style="width:96px;height:96px;border-radius:24px;display:block;">'
+      + '<div style="font-size:30px;font-weight:900;letter-spacing:-0.5px;margin-top:14px;">Rivo</div>'
+      + '</td></tr>'
+      + '<tr><td style="padding:22px 36px 0;text-align:center;">'
+      + '<h1 style="font-size:26px;font-weight:900;margin:0 0 10px;">New sign-in to your account</h1>'
+      + `<p style="font-size:17px;line-height:1.55;color:#a9c8b4;margin:0;">Hi ${escapeHtml(user.name)}, `
+      + 'your Rivo account was just signed in to from a device we have not seen before.</p>'
+      + '</td></tr>'
+      + '<tr><td style="padding:24px 36px 0;">'
+      + '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+      + 'style="background:#04120a;border:1px solid rgba(74,222,128,0.35);border-radius:18px;padding:10px 20px;">'
+      + row('Device', deviceLabel)
+      + row('Time', time)
+      + row('IP address', ip || 'unknown')
+      + '</table></td></tr>'
+      + '<tr><td style="padding:24px 36px 0;">'
+      + '<div style="background:rgba(255,255,255,0.06);border-radius:14px;padding:16px 18px;">'
+      + '<p style="font-size:15px;line-height:1.55;color:#a9c8b4;margin:0;">'
+      + 'If this was you, no action is needed. <strong style="color:#f2fff6;">If this was not you,</strong> '
+      + 'change your password in the Rivo app right away and review your active sessions in Settings.</p></div>'
+      + '</td></tr>'
+      + '<tr><td align="center" style="padding:28px 36px 34px;">'
+      + `<a href="${SITE_URL}" style="color:#4ade80;font-size:16px;font-weight:800;text-decoration:none;">Visit Rivo</a>`
+      + '<div style="font-size:13px;color:#7fa38d;margin-top:10px;">'
+      + 'You can turn off login alerts in Rivo Settings.</div>'
+      + '</td></tr>'
+      + '</table></td></tr></table></body></html>';
+    await mailer({ to: user.email, subject, text, html });
+  }
+
+  /**
+   * Create a login session for a successful register/login and return
+   * a JWT bound to it. With alertEligible, a device+IP combo never
+   * seen for this user (and not their very first session) triggers a
+   * login-alert email when the user has alerts on.
+   */
+  async function issueSession(req, user, { alertEligible = false } = {}) {
+    const deviceLabel = parseDeviceLabel(req);
+    const ip = req.ip || null;
+    let shouldAlert = false;
+    if (alertEligible && user.login_alerts !== false) {
+      const prior = await query(
+        'SELECT COUNT(*) AS c FROM sessions WHERE user_id = $1',
+        [user.id]
+      );
+      if (Number(prior.rows[0].c) > 0) {
+        const seen = await query(
+          `SELECT id FROM sessions
+           WHERE user_id = $1 AND device_label = $2
+             AND COALESCE(ip, '') = COALESCE($3, '')`,
+          [user.id, deviceLabel, ip]
+        );
+        shouldAlert = seen.rows.length === 0;
+      }
+    }
+    const sessionId = crypto.randomUUID();
+    await query(
+      'INSERT INTO sessions (id, user_id, device_label, ip) VALUES ($1, $2, $3, $4)',
+      [sessionId, user.id, deviceLabel, ip]
+    );
+    if (shouldAlert) {
+      try {
+        await sendLoginAlertEmail(user, deviceLabel, ip);
+      } catch (err) {
+        console.error('[rivo] login alert email failed:', err.message);
+      }
+    }
+    return { token: signToken(user, sessionId), sessionId };
+  }
+
+  /** Two-step sign-in code email (English, same style as reset email). */
+  async function sendLoginCodeEmail(user, code) {
+    const subject = 'Your Rivo sign-in code';
+    const text = [
+      'Confirm it is you',
+      '',
+      `Your Rivo sign-in code is: ${code}`,
+      '',
+      'Enter this code in the Rivo app to finish signing in.',
+      'It is valid for 10 minutes and can be used only once.',
+      '',
+      'Security note: never share this code with anyone. Rivo will never ask for it.',
+      'If you did not try to sign in, change your password in the Rivo app right away.',
+      '',
+      `Rivo: ${SITE_URL}`,
+    ].join('\n');
+    const html = '<!DOCTYPE html><html lang="en"><body style="margin:0;padding:0;background:#04120a;">'
+      + '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#04120a;padding:32px 16px;">'
+      + '<tr><td align="center">'
+      + '<table role="presentation" width="560" cellpadding="0" cellspacing="0" '
+      + 'style="max-width:560px;width:100%;background:#0a2415;border:1px solid rgba(255,255,255,0.14);border-radius:24px;'
+      + 'font-family:system-ui,-apple-system,\'Segoe UI\',Roboto,Arial,sans-serif;color:#f2fff6;">'
+      + '<tr><td align="center" style="padding:36px 36px 0;">'
+      + `<img src="${SITE_URL}/logo.png" alt="Rivo ghost logo" width="96" height="96" `
+      + 'style="width:96px;height:96px;border-radius:24px;display:block;">'
+      + '<div style="font-size:30px;font-weight:900;letter-spacing:-0.5px;margin-top:14px;">Rivo</div>'
+      + '</td></tr>'
+      + '<tr><td style="padding:22px 36px 0;text-align:center;">'
+      + '<h1 style="font-size:26px;font-weight:900;margin:0 0 10px;">Confirm it is you</h1>'
+      + '<p style="font-size:17px;line-height:1.55;color:#a9c8b4;margin:0;">'
+      + 'Enter this code in the Rivo app to finish signing in.</p>'
+      + '</td></tr>'
+      + '<tr><td align="center" style="padding:26px 36px 0;">'
+      + '<div style="background:#04120a;border:1px solid rgba(74,222,128,0.45);border-radius:18px;padding:22px 12px;">'
+      + `<span style="font-size:42px;font-weight:900;letter-spacing:10px;color:#4ade80;">${escapeHtml(code)}</span>`
+      + '</div>'
+      + '<p style="font-size:16px;color:#a9c8b4;margin:16px 0 0;">'
+      + 'This code is valid for <strong style="color:#f2fff6;">10 minutes</strong> and can be used only once.</p>'
+      + '</td></tr>'
+      + '<tr><td style="padding:24px 36px 0;">'
+      + '<div style="background:rgba(255,255,255,0.06);border-radius:14px;padding:16px 18px;">'
+      + '<p style="font-size:15px;line-height:1.55;color:#a9c8b4;margin:0;">'
+      + '<strong style="color:#f2fff6;">Security note:</strong> never share this code with anyone. '
+      + 'If you did not try to sign in, change your password in the Rivo app right away.</p></div>'
+      + '</td></tr>'
+      + '<tr><td align="center" style="padding:28px 36px 34px;">'
+      + `<a href="${SITE_URL}" style="color:#4ade80;font-size:16px;font-weight:800;text-decoration:none;">Visit Rivo</a>`
+      + '</td></tr>'
+      + '</table></td></tr></table></body></html>';
+    await mailer({ to: user.email, subject, text, html, code });
   }
 
   // Runs after auth on every /api/admin/* endpoint.
@@ -381,12 +1227,15 @@ async function createApp(options = {}) {
     return rows[0] || null;
   }
 
-  async function notify(userId, actorId, type, postId = null, messageId = null, groupId = null) {
-    if (Number(userId) === Number(actorId)) return null;
+  async function notify(userId, actorId, type, postId = null, messageId = null, groupId = null, extra = {}) {
+    // Self-notifications are suppressed, except when explicitly allowed
+    // (an admin approving their own subscription still gets told).
+    if (Number(userId) === Number(actorId) && !extra.allowSelf) return null;
     const { rows } = await query(
-      `INSERT INTO notifications (user_id, actor_id, type, post_id, message_id, group_id)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-      [userId, actorId, type, postId, messageId, groupId]
+      `INSERT INTO notifications (user_id, actor_id, type, post_id, message_id, group_id, title, body, text)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+      [userId, actorId, type, postId, messageId, groupId,
+        extra.title || null, extra.body || null, extra.text || null]
     );
     const row = rows[0];
     const actor = await getUserById(actorId);
@@ -405,6 +1254,112 @@ async function createApp(options = {}) {
     };
     io.to(`user:${userId}`).emit('notification:new', payload);
     return payload;
+  }
+
+  /**
+   * Notify every existing user @mentioned in text (type 'mention',
+   * postId when the mention is on a post/comment). One notification
+   * per user per call, never to the author. With dedupePost, a user
+   * already mention-notified for this post by this actor is skipped
+   * (caption edits do not re-notify).
+   */
+  async function notifyMentions(text, actorId, postId = null, { dedupePost = false } = {}) {
+    const usernames = parseMentions(text);
+    if (usernames.length === 0) return;
+    const placeholders = usernames.map((_, i) => `$${i + 1}`).join(', ');
+    const { rows } = await query(
+      `SELECT id FROM users WHERE username IN (${placeholders}) AND banned = false`,
+      usernames
+    );
+    for (const row of rows) {
+      if (Number(row.id) === Number(actorId)) continue;
+      if (dedupePost && postId) {
+        const existing = await query(
+          `SELECT id FROM notifications
+           WHERE user_id = $1 AND actor_id = $2 AND type = 'mention' AND post_id = $3`,
+          [row.id, actorId, postId]
+        );
+        if (existing.rows.length > 0) continue;
+      }
+      await notify(row.id, actorId, 'mention', postId);
+    }
+  }
+
+  /** True when either user has blocked the other. */
+  async function isBlockedEither(aId, bId) {
+    const { rows } = await query(
+      `SELECT blocker_id FROM blocks
+       WHERE (blocker_id = $1 AND blocked_id = $2)
+          OR (blocker_id = $2 AND blocked_id = $1)`,
+      [aId, bId]
+    );
+    return rows.length > 0;
+  }
+
+  // ---------- Settings (admin-editable key/value) ----------
+  async function getSettings() {
+    const { rows } = await query('SELECT key, value FROM settings');
+    const stored = {};
+    for (const row of rows) stored[row.key] = row.value;
+    const settings = { ...SETTINGS_DEFAULTS };
+    if (stored.subscriptionPrice !== undefined) {
+      const n = Number(stored.subscriptionPrice);
+      if (Number.isFinite(n) && n >= 0) settings.subscriptionPrice = n;
+    }
+    if (stored.latestVersionCode !== undefined) {
+      const n = parseInt(stored.latestVersionCode, 10);
+      if (Number.isInteger(n) && n >= 1) settings.latestVersionCode = n;
+    }
+    for (const key of ['paymentBkash', 'paymentNagad', 'latestVersionName', 'apkUrl', 'releaseNotes']) {
+      if (typeof stored[key] === 'string') settings[key] = stored[key];
+    }
+    if (stored.forceUpdate !== undefined) settings.forceUpdate = stored.forceUpdate === 'true';
+    return settings;
+  }
+
+  async function saveSettings(values) {
+    for (const [key, value] of Object.entries(values)) {
+      await query(
+        `INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, now())
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+        [key, String(value)]
+      );
+    }
+    return getSettings();
+  }
+
+  /**
+   * Resolve an optional musicId for post/story creation. A track may
+   * be attached when it is a library track (owner_id NULL) or the
+   * requester's own upload. Returns { musicId } or { status, code, message }.
+   */
+  async function resolveMusicId(value, requesterId) {
+    if (value === undefined || value === null) return { musicId: null };
+    const musicId = parseId(value);
+    if (!musicId) return { status: 400, code: 'VALIDATION', message: 'musicId is not valid' };
+    const { rows } = await query('SELECT id, owner_id FROM music_tracks WHERE id = $1', [musicId]);
+    if (!rows[0]) return { status: 400, code: 'VALIDATION', message: 'musicId does not exist' };
+    if (rows[0].owner_id !== null && Number(rows[0].owner_id) !== Number(requesterId)) {
+      return { status: 403, code: 'FORBIDDEN', message: 'That music track belongs to another user' };
+    }
+    return { musicId };
+  }
+
+  /**
+   * Delete a post row and its uploaded video when no other post uses
+   * it. Likes/comments/notifications/saves cascade with the post.
+   * Returns false when the post does not exist.
+   */
+  async function deletePostAndMedia(postId) {
+    const { rows } = await query('SELECT id, media_id FROM posts WHERE id = $1', [postId]);
+    if (!rows[0]) return false;
+    const mediaId = rows[0].media_id ? Number(rows[0].media_id) : null;
+    await query('DELETE FROM posts WHERE id = $1', [postId]);
+    if (mediaId) {
+      const refs = await query('SELECT COUNT(*) AS c FROM posts WHERE media_id = $1', [mediaId]);
+      if (Number(refs.rows[0].c) === 0) await query('DELETE FROM media WHERE id = $1', [mediaId]);
+    }
+    return true;
   }
 
   async function sendMessage(senderId, recipientId, text) {
@@ -564,7 +1519,10 @@ async function createApp(options = {}) {
 
   function briefUser(row) {
     return row
-      ? { id: Number(row.id), name: row.name, username: row.username }
+      ? {
+        id: Number(row.id), name: row.name, username: row.username,
+        avatarUrl: row.avatar_url || null, verified: isVerifiedUser(row),
+      }
       : null;
   }
 
@@ -635,18 +1593,92 @@ async function createApp(options = {}) {
   app.use('/api', rateLimit({
     windowMs: 15 * 60 * 1000,
     max: Number(process.env.API_RATE_LIMIT_MAX || 1000),
-    // Video playback (GET /api/media/:id, token-protected) makes many
-    // Range requests per view and must not eat the API budget — on a
+    // Video/music playback (token-protected) makes many Range
+    // requests per view and must not eat the API budget — on a
     // shared/mobile IP that would break playback for everyone.
-    skip: (req) => req.method === 'GET' && /^\/media\/\d+$/.test(req.path),
+    skip: (req) => req.method === 'GET'
+      && (/^\/media\/\d+$/.test(req.path) || /^\/music\/\d+\/stream$/.test(req.path)),
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many requests, try again later', code: 'RATE_LIMITED' },
   }));
 
-  app.get('/', (req, res) => {
-    res.json({ service: 'rivo-server', ok: true, docs: 'See API.md' });
+  // ---------- Public website ----------
+  app.get('/', wrap(async (req, res) => {
+    const settings = await getSettings();
+    return res.type('html').send(landingPage(settings));
+  }));
+  app.get('/download', wrap(async (req, res) => {
+    const settings = await getSettings();
+    // With an APK published, /download goes straight to the file;
+    // until then it is an honest "not published yet" page.
+    if (settings.apkUrl && req.query.page === undefined) return res.redirect(302, settings.apkUrl);
+    return res.type('html').send(downloadPage(settings));
+  }));
+  app.get('/privacy', (req, res) => res.type('html').send(privacyPage()));
+  app.get('/robots.txt', (req, res) => {
+    res.type('text/plain').send(
+      'User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\n'
+      + `Sitemap: ${SITE_URL}/sitemap.xml\n`
+    );
   });
+  app.get('/sitemap.xml', (req, res) => {
+    const urls = ['/', '/download', '/privacy']
+      .map((p) => `  <url><loc>${SITE_URL}${p}</loc></url>`)
+      .join('\n');
+    res.type('application/xml').send(
+      '<?xml version="1.0" encoding="UTF-8"?>\n'
+      + '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+      + `${urls}\n</urlset>\n`
+    );
+  });
+  // Ghost logo (src/logo.png, owned by the app/logo builder). Served
+  // when present; an honest 404 until the file is deployed.
+  function serveLogo(req, res) {
+    const logoPath = path.join(__dirname, 'logo.png');
+    fs.stat(logoPath, (err, stat) => {
+      if (err || !stat.isFile()) {
+        return res.status(404).type('text/plain').send('Logo not deployed yet.');
+      }
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.sendFile(logoPath);
+    });
+  }
+  app.get('/logo.png', serveLogo);
+  app.get('/favicon.png', serveLogo);
+  // Public profile card. Only public posts are shown; banned,
+  // nonexistent, or malformed usernames get the same honest 404.
+  app.get('/u/:username', wrap(async (req, res) => {
+    const username = String(req.params.username).toLowerCase();
+    if (!USERNAME_RE.test(username)) {
+      return res.status(404).type('html').send(profileNotFoundPage());
+    }
+    const { rows } = await query('SELECT * FROM users WHERE username = $1', [username]);
+    const user = rows[0];
+    if (!user || user.banned) {
+      return res.status(404).type('html').send(profileNotFoundPage());
+    }
+    const counts = await query(
+      `SELECT
+         (SELECT COUNT(*) FROM posts WHERE user_id = $1 AND COALESCE(privacy, 'public') = 'public') AS posts,
+         (SELECT COUNT(*) FROM follows WHERE following_id = $1) AS followers,
+         (SELECT COUNT(*) FROM follows WHERE follower_id = $1) AS following`,
+      [user.id]
+    );
+    const posts = await query(
+      `SELECT id, caption, image_url, media_type FROM posts
+       WHERE user_id = $1 AND COALESCE(privacy, 'public') = 'public'
+       ORDER BY created_at DESC, id DESC LIMIT 12`,
+      [user.id]
+    );
+    return res.type('html').send(profilePage(user, {
+      posts: Number(counts.rows[0].posts),
+      followers: Number(counts.rows[0].followers),
+      following: Number(counts.rows[0].following),
+    }, posts.rows));
+  }));
+
   app.get('/health', (req, res) => {
     res.json({ ok: true, service: 'rivo-server', db: db.mode, googleLoginConfigured: googleConfigured, time: new Date().toISOString() });
   });
@@ -684,7 +1716,8 @@ async function createApp(options = {}) {
       [name, username, email, passwordHash]
     );
     const user = rows[0];
-    return res.status(201).json({ token: signToken(user), user: publicUser(user, { includeEmail: true }) });
+    const { token } = await issueSession(req, user);
+    return res.status(201).json({ token, user: publicUser(user, { includeEmail: true }) });
   }));
 
   app.post('/api/auth/login', authLimiter, wrap(async (req, res) => {
@@ -700,7 +1733,73 @@ async function createApp(options = {}) {
     if (user.banned) {
       return fail(res, 403, 'ACCOUNT_BANNED', 'This account has been banned');
     }
-    return res.json({ token: signToken(user), user: publicUser(user, { includeEmail: true }) });
+    // Email two-step: password was correct, but no session/token yet.
+    // A 6-digit code is emailed (hashed at rest, 10 minutes, 5
+    // attempts, one code per minute); POST /api/auth/login/verify
+    // finishes the sign-in.
+    if (user.two_step_email) {
+      const existing = await query(
+        'SELECT created_at FROM login_codes WHERE user_id = $1',
+        [user.id]
+      );
+      const coolingDown = existing.rows[0]
+        && Date.now() - new Date(existing.rows[0].created_at).getTime() < RESET_CODE_COOLDOWN_MS;
+      if (!coolingDown) {
+        const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+        const expiresAt = new Date(Date.now() + RESET_CODE_TTL_MS).toISOString();
+        await query(
+          `INSERT INTO login_codes (user_id, code_hash, expires_at, attempts, created_at)
+           VALUES ($1, $2, $3, 0, now())
+           ON CONFLICT (user_id) DO UPDATE
+             SET code_hash = EXCLUDED.code_hash,
+                 expires_at = EXCLUDED.expires_at,
+                 attempts = 0,
+                 created_at = now()`,
+          [user.id, hashResetCode(code), expiresAt]
+        );
+        try {
+          await sendLoginCodeEmail(user, code);
+        } catch (err) {
+          console.error('[rivo] two-step code email failed:', err.message);
+        }
+      }
+      return res.json({ twoStepRequired: true, email: user.email });
+    }
+    const { token } = await issueSession(req, user, { alertEligible: true });
+    return res.json({ token, user: publicUser(user, { includeEmail: true }) });
+  }));
+
+  // Finish an email two-step sign-in. Wrong/expired/locked codes are
+  // honest errors; a correct code is single-use and creates a session.
+  app.post('/api/auth/login/verify', authLimiter, wrap(async (req, res) => {
+    const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const code = typeof req.body.code === 'string' ? req.body.code.trim() : '';
+    if (!EMAIL_RE.test(email)) return fail(res, 400, 'VALIDATION', 'email is not valid');
+    const invalid = () => fail(res, 400, 'INVALID_CODE', 'Invalid or expired code');
+    const { rows } = await query('SELECT * FROM users WHERE email = $1', [email]);
+    const user = rows[0];
+    if (!user || user.banned) return invalid();
+    const codeRow = await query('SELECT * FROM login_codes WHERE user_id = $1', [user.id]);
+    const row = codeRow.rows[0];
+    if (!row) return invalid();
+    if (new Date(row.expires_at).getTime() <= Date.now()) {
+      await query('DELETE FROM login_codes WHERE user_id = $1', [user.id]);
+      return fail(res, 400, 'EXPIRED_CODE', 'This code has expired. Sign in again to get a new one.');
+    }
+    if (Number(row.attempts) >= RESET_CODE_MAX_ATTEMPTS) return invalid();
+    const expected = Buffer.from(String(row.code_hash));
+    const given = Buffer.from(hashResetCode(code));
+    const matches = given.length === expected.length && crypto.timingSafeEqual(given, expected);
+    if (!matches) {
+      await query(
+        'UPDATE login_codes SET attempts = attempts + 1 WHERE user_id = $1',
+        [user.id]
+      );
+      return invalid();
+    }
+    await query('DELETE FROM login_codes WHERE user_id = $1', [user.id]);
+    const { token } = await issueSession(req, user, { alertEligible: true });
+    return res.json({ token, user: publicUser(user, { includeEmail: true }) });
   }));
 
   // ---------- Auth: Google ID token (ready, needs GOOGLE_CLIENT_ID + native app sign-in) ----------
@@ -759,13 +1858,15 @@ async function createApp(options = {}) {
         [name, username, email, googleSub, payload.picture || null]
       ));
       user = rows[0];
-      return res.status(201).json({ token: signToken(user), user: publicUser(user, { includeEmail: true }), isNewUser: true });
+      const issued = await issueSession(req, user);
+      return res.status(201).json({ token: issued.token, user: publicUser(user, { includeEmail: true }), isNewUser: true });
     }
 
     if (user.banned) {
       return fail(res, 403, 'ACCOUNT_BANNED', 'This account has been banned');
     }
-    return res.json({ token: signToken(user), user: publicUser(user, { includeEmail: true }), isNewUser: false });
+    const issued = await issueSession(req, user, { alertEligible: true });
+    return res.json({ token: issued.token, user: publicUser(user, { includeEmail: true }), isNewUser: false });
   }));
 
   // ---------- Auth: forgot / reset / change password ----------
@@ -811,16 +1912,54 @@ async function createApp(options = {}) {
 
     const subject = 'Your Rivo password reset code';
     const text = [
-      `Your Rivo password reset code is: ${code}`,
-      'It is valid for 10 minutes. If you did not request this, ignore this email.',
+      'Reset your Rivo password',
       '',
-      `আপনার Rivo পাসওয়ার্ড রিসেট কোড: ${code} — কোডটি ১০ মিনিটের মধ্যে ব্যবহার করুন। আপনি অনুরোধ না করে থাকলে এই ইমেইলটি উপেক্ষা করুন।`,
+      `Your Rivo password reset code is: ${code}`,
+      '',
+      'Enter this code in the Rivo app to set a new password.',
+      'It is valid for 10 minutes and can be used only once.',
+      '',
+      'Security note: never share this code with anyone. Rivo will never ask for it.',
+      'If you did not request this, ignore this email — your password stays unchanged.',
+      '',
+      `Rivo: ${SITE_URL}`,
     ].join('\n');
-    const html = '<div style="font-family:system-ui,sans-serif">'
-      + `<p>Your Rivo password reset code is: <strong style="font-size:22px;letter-spacing:3px">${escapeHtml(code)}</strong></p>`
-      + '<p>It is valid for 10 minutes. If you did not request this, ignore this email.</p>'
-      + `<p>আপনার Rivo পাসওয়ার্ড রিসেট কোড: <strong>${escapeHtml(code)}</strong> — কোডটি ১০ মিনিটের মধ্যে ব্যবহার করুন।</p>`
-      + '</div>';
+    const html = '<!DOCTYPE html><html lang="en"><body style="margin:0;padding:0;background:#04120a;">'
+      + '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#04120a;padding:32px 16px;">'
+      + '<tr><td align="center">'
+      + '<table role="presentation" width="560" cellpadding="0" cellspacing="0" '
+      + 'style="max-width:560px;width:100%;background:#0a2415;border:1px solid rgba(255,255,255,0.14);border-radius:24px;'
+      + 'font-family:system-ui,-apple-system,\'Segoe UI\',Roboto,Arial,sans-serif;color:#f2fff6;">'
+      + '<tr><td align="center" style="padding:36px 36px 0;">'
+      + `<img src="${SITE_URL}/logo.png" alt="Rivo ghost logo" width="96" height="96" `
+      + 'style="width:96px;height:96px;border-radius:24px;display:block;">'
+      + '<div style="font-size:30px;font-weight:900;letter-spacing:-0.5px;margin-top:14px;">Rivo</div>'
+      + '</td></tr>'
+      + '<tr><td style="padding:22px 36px 0;text-align:center;">'
+      + '<h1 style="font-size:26px;font-weight:900;margin:0 0 10px;">Reset your password</h1>'
+      + '<p style="font-size:17px;line-height:1.55;color:#a9c8b4;margin:0;">'
+      + 'Enter this code in the Rivo app to set a new password.</p>'
+      + '</td></tr>'
+      + '<tr><td align="center" style="padding:26px 36px 0;">'
+      + '<div style="background:#04120a;border:1px solid rgba(74,222,128,0.45);border-radius:18px;padding:22px 12px;">'
+      + `<span style="font-size:42px;font-weight:900;letter-spacing:10px;color:#4ade80;">${escapeHtml(code)}</span>`
+      + '</div>'
+      + '<p style="font-size:16px;color:#a9c8b4;margin:16px 0 0;">'
+      + 'This code is valid for <strong style="color:#f2fff6;">10 minutes</strong> and can be used only once.</p>'
+      + '</td></tr>'
+      + '<tr><td style="padding:24px 36px 0;">'
+      + '<div style="background:rgba(255,255,255,0.06);border-radius:14px;padding:16px 18px;">'
+      + '<p style="font-size:15px;line-height:1.55;color:#a9c8b4;margin:0;">'
+      + '<strong style="color:#f2fff6;">Security note:</strong> never share this code with anyone. '
+      + 'Rivo will never ask for it. If you did not request a password reset, ignore this email — '
+      + 'your password stays unchanged.</p></div>'
+      + '</td></tr>'
+      + '<tr><td align="center" style="padding:28px 36px 34px;">'
+      + `<a href="${SITE_URL}" style="color:#4ade80;font-size:16px;font-weight:800;text-decoration:none;">Visit Rivo</a>`
+      + '<div style="font-size:13px;color:#7fa38d;margin-top:10px;">'
+      + 'You received this email because a password reset was requested for your Rivo account.</div>'
+      + '</td></tr>'
+      + '</table></td></tr></table></body></html>';
     try {
       await mailer({ to: user.email, subject, text, html, code });
     } catch (err) {
@@ -873,6 +2012,7 @@ async function createApp(options = {}) {
       [passwordHash, user.id]
     );
     await query('DELETE FROM password_resets WHERE user_id = $1', [user.id]);
+    await revokeSessions(user.id);
     disconnectUser(user.id);
     return res.json({ ok: true });
   }));
@@ -898,8 +2038,14 @@ async function createApp(options = {}) {
       [passwordHash, me.id]
     );
     // Fresh token so the current session continues; every other
-    // session's token is revoked by the token_version bump.
-    return res.json({ ok: true, token: signToken(rows[0]) });
+    // session is revoked (and its token dies by the token_version
+    // bump). A legacy token has no session row, so mint one now.
+    await revokeSessions(me.id, req.sessionId);
+    if (req.sessionId) {
+      return res.json({ ok: true, token: signToken(rows[0], req.sessionId) });
+    }
+    const issued = await issueSession(req, rows[0]);
+    return res.json({ ok: true, token: issued.token });
   }));
 
   // ---------- Profile ----------
@@ -944,7 +2090,112 @@ async function createApp(options = {}) {
       'UPDATE users SET name = $1, bio = $2, avatar_url = $3, cover_url = $4 WHERE id = $5 RETURNING *',
       [name, bio, avatarUrl || null, coverUrl || null, req.userId]
     );
+    // @mentions in a bio are stored as-is and linked by clients / the
+    // public profile page; they do not send notifications.
     return res.json({ user: publicUser(rows[0], { includeEmail: true }) });
+  }));
+
+  // ---------- Account security: sessions + settings ----------
+  app.get('/api/me/sessions', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT id, device_label, ip, created_at, last_active_at FROM sessions
+       WHERE user_id = $1 AND revoked_at IS NULL
+       ORDER BY created_at DESC, id DESC`,
+      [req.userId]
+    );
+    const sessions = rows.map((r) => ({
+      id: r.id,
+      device: r.device_label,
+      ip: r.ip || null,
+      createdAt: r.created_at,
+      lastActiveAt: r.last_active_at,
+      current: req.sessionId !== null && r.id === req.sessionId,
+    }));
+    if (!req.sessionId) {
+      // Legacy token (issued before sessions existed): it is the
+      // current device but has no session row to revoke individually.
+      sessions.unshift({
+        id: 'legacy',
+        device: 'This device (older login)',
+        ip: req.ip || null,
+        createdAt: null,
+        lastActiveAt: null,
+        current: true,
+      });
+    }
+    return res.json({ sessions });
+  }));
+
+  // NOTE: logout-others / logout-all must stay above /:id.
+  app.post('/api/me/sessions/logout-others', auth, wrap(async (req, res) => {
+    const revokedCount = await revokeSessions(req.userId, req.sessionId);
+    return res.json({ ok: true, revokedCount });
+  }));
+
+  app.post('/api/me/sessions/logout-all', auth, wrap(async (req, res) => {
+    const revokedCount = await revokeSessions(req.userId);
+    // Bump token_version too so legacy tokens (no session row) and
+    // the current token all die; the client then logs out locally.
+    await bumpTokenVersion(req.userId);
+    disconnectUser(req.userId);
+    return res.json({ ok: true, revokedCount });
+  }));
+
+  app.delete('/api/me/sessions/:id', auth, wrap(async (req, res) => {
+    const sessionId = String(req.params.id);
+    if (sessionId === 'legacy') {
+      return fail(
+        res, 400, 'VALIDATION',
+        'This older login has no session to revoke individually; use logout-all or sign in again'
+      );
+    }
+    const { rows } = await query(
+      `UPDATE sessions SET revoked_at = now()
+       WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL RETURNING id`,
+      [sessionId, req.userId]
+    );
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Session not found');
+    return res.json({ ok: true, revokedSessionId: sessionId });
+  }));
+
+  app.get('/api/me/security', auth, wrap(async (req, res) => res.json({
+    loginAlerts: req.user.login_alerts !== false,
+    twoStepEmail: Boolean(req.user.two_step_email),
+  })));
+
+  app.patch('/api/me/security', auth, wrap(async (req, res) => {
+    const me = req.user;
+    let loginAlerts = me.login_alerts !== false;
+    let twoStepEmail = Boolean(me.two_step_email);
+    if (req.body.loginAlerts !== undefined) {
+      if (typeof req.body.loginAlerts !== 'boolean') {
+        return fail(res, 400, 'VALIDATION', 'loginAlerts must be true or false');
+      }
+      loginAlerts = req.body.loginAlerts;
+    }
+    if (req.body.twoStepEmail !== undefined) {
+      if (typeof req.body.twoStepEmail !== 'boolean') {
+        return fail(res, 400, 'VALIDATION', 'twoStepEmail must be true or false');
+      }
+      // Toggling email two-step (either direction) requires the
+      // current password, so a borrowed unlocked phone cannot
+      // silently weaken or lock the account.
+      if (req.body.twoStepEmail !== twoStepEmail) {
+        if (!me.password_hash) {
+          return fail(res, 400, 'NO_PASSWORD', 'This account has no password set. Use forgot-password to set one first.');
+        }
+        const password = typeof req.body.password === 'string' ? req.body.password : '';
+        if (!password || !(await bcrypt.compare(password, me.password_hash))) {
+          return fail(res, 401, 'BAD_CREDENTIALS', 'Current password is required and must be correct to change two-step sign-in');
+        }
+      }
+      twoStepEmail = req.body.twoStepEmail;
+    }
+    await query(
+      'UPDATE users SET login_alerts = $1, two_step_email = $2 WHERE id = $3',
+      [loginAlerts, twoStepEmail, req.userId]
+    );
+    return res.json({ loginAlerts, twoStepEmail });
   }));
 
   app.get('/api/users/search', auth, wrap(async (req, res) => {
@@ -953,6 +2204,8 @@ async function createApp(options = {}) {
     const like = `%${q.replace(/[%_\\]/g, '\\$&')}%`;
     const sql = `${profileSelect.replaceAll('$ME', '$3')}
       WHERE u.id <> $3 AND (u.username ILIKE $1 OR u.name ILIKE $2)
+        AND u.id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $3)
+        AND u.id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $3)
       ORDER BY u.username ASC LIMIT 30`;
     const { rows } = await query(sql, [like, like, req.userId]);
     return res.json({ users: rows.map((r) => publicUser(r)) });
@@ -965,6 +2218,15 @@ async function createApp(options = {}) {
     if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'User not found');
     const user = publicUser(rows[0]);
     user.isMe = Number(rows[0].id) === req.userId;
+    if (!user.isMe) {
+      const blocked = await query(
+        'SELECT blocker_id FROM blocks WHERE blocker_id = $1 AND blocked_id = $2',
+        [req.userId, rows[0].id]
+      );
+      user.isBlocked = blocked.rows.length > 0;
+    } else {
+      user.isBlocked = false;
+    }
     return res.json({ user });
   }));
 
@@ -974,6 +2236,9 @@ async function createApp(options = {}) {
     if (targetId === req.userId) return fail(res, 400, 'VALIDATION', 'You cannot follow yourself');
     const target = await getUserById(targetId);
     if (!target) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    if (await isBlockedEither(req.userId, targetId)) {
+      return fail(res, 403, 'BLOCKED', 'You cannot follow this user');
+    }
     const { rows } = await query(
       `INSERT INTO follows (follower_id, following_id) VALUES ($1, $2)
        ON CONFLICT DO NOTHING RETURNING follower_id`,
@@ -988,6 +2253,47 @@ async function createApp(options = {}) {
     if (!targetId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
     await query('DELETE FROM follows WHERE follower_id = $1 AND following_id = $2', [req.userId, targetId]);
     return res.json({ following: false });
+  }));
+
+  // ---------- Blocks ----------
+  app.post('/api/users/:id/block', auth, wrap(async (req, res) => {
+    const targetId = parseId(req.params.id);
+    if (!targetId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    if (targetId === req.userId) return fail(res, 400, 'VALIDATION', 'You cannot block yourself');
+    const target = await getUserById(targetId);
+    if (!target) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    await query(
+      `INSERT INTO blocks (blocker_id, blocked_id) VALUES ($1, $2)
+       ON CONFLICT DO NOTHING`,
+      [req.userId, targetId]
+    );
+    // Blocking unfollows in both directions.
+    await query(
+      `DELETE FROM follows
+       WHERE (follower_id = $1 AND following_id = $2)
+          OR (follower_id = $2 AND following_id = $1)`,
+      [req.userId, targetId]
+    );
+    return res.json({ blocked: true });
+  }));
+
+  app.delete('/api/users/:id/block', auth, wrap(async (req, res) => {
+    const targetId = parseId(req.params.id);
+    if (!targetId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    await query(
+      'DELETE FROM blocks WHERE blocker_id = $1 AND blocked_id = $2',
+      [req.userId, targetId]
+    );
+    return res.json({ blocked: false });
+  }));
+
+  app.get('/api/me/blocked', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT u.* FROM blocks b JOIN users u ON u.id = b.blocked_id
+       WHERE b.blocker_id = $1 ORDER BY b.created_at DESC, u.id DESC`,
+      [req.userId]
+    );
+    return res.json({ users: rows.map((r) => publicUser(r)) });
   }));
 
   async function followList(req, res, kind) {
@@ -1007,14 +2313,44 @@ async function createApp(options = {}) {
   const postSelect = `
     SELECT p.*, u.name AS author_name, u.username AS author_username,
       u.avatar_url AS author_avatar_url, p.user_id AS author_id,
+      u.is_admin AS author_is_admin, u.verified_until AS author_verified_until,
+      mt.title AS music_title, mt.artist AS music_artist,
+      mt.access_token AS music_access_token,
       COALESCE(lc.c, 0) AS likes_count,
       COALESCE(cc.c, 0) AS comments_count,
-      (ml.user_id IS NOT NULL) AS liked_by_me
+      (ml.user_id IS NOT NULL) AS liked_by_me,
+      (sm.user_id IS NOT NULL) AS saved_by_me
     FROM posts p
     JOIN users u ON u.id = p.user_id
+    LEFT JOIN music_tracks mt ON mt.id = p.music_id
     LEFT JOIN (SELECT post_id, COUNT(*) AS c FROM likes GROUP BY post_id) lc ON lc.post_id = p.id
     LEFT JOIN (SELECT post_id, COUNT(*) AS c FROM comments GROUP BY post_id) cc ON cc.post_id = p.id
-    LEFT JOIN likes ml ON ml.post_id = p.id AND ml.user_id = $ME`;
+    LEFT JOIN likes ml ON ml.post_id = p.id AND ml.user_id = $ME
+    LEFT JOIN saved_posts sm ON sm.post_id = p.id AND sm.user_id = $ME`;
+
+  // Privacy rule for a viewer placeholder like '$1': public for all,
+  // followers for the author + their followers, private for the
+  // author only. Admins get no special read access here (moderation
+  // goes through /api/admin/*).
+  const postVisibleSql = (viewer) => `(
+    COALESCE(p.privacy, 'public') = 'public'
+    OR p.user_id = ${viewer}
+    OR (COALESCE(p.privacy, 'public') = 'followers'
+        AND p.user_id IN (SELECT following_id FROM follows WHERE follower_id = ${viewer}))
+  )`;
+  // Hide posts across a block in either direction (feed/reels/search).
+  const postNotBlockedSql = (viewer) => `(
+    p.user_id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = ${viewer})
+    AND p.user_id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = ${viewer})
+  )`;
+
+  /** Fetch one post the viewer may see, or null (missing or private). */
+  async function getVisiblePost(postId, viewerId) {
+    const sql = `${postSelect.replaceAll('$ME', '$2')}
+      WHERE p.id = $1 AND ${postVisibleSql('$2')}`;
+    const { rows } = await query(sql, [postId, viewerId]);
+    return rows[0] || null;
+  }
 
   app.post('/api/posts', auth, wrap(async (req, res) => {
     const caption = typeof req.body.caption === 'string' ? req.body.caption.trim() : '';
@@ -1044,11 +2380,16 @@ async function createApp(options = {}) {
       return fail(res, 400, 'VALIDATION', 'videoUrl (http/https) or mediaId is required for a reel');
     }
     if (imageUrl && !isValidImageValue(imageUrl)) return fail(res, 400, 'VALIDATION', 'imageUrl is not valid or too large');
+    const parsedPrivacy = parsePrivacy(req.body.privacy);
+    if (parsedPrivacy.error) return fail(res, 400, 'VALIDATION', parsedPrivacy.error);
+    const music = await resolveMusicId(req.body.musicId, req.userId);
+    if (music.message) return fail(res, music.status, music.code, music.message);
     const { rows } = await query(
-      `INSERT INTO posts (user_id, caption, image_url, media_type, video_url, media_id)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-      [req.userId, caption, imageUrl, mediaType, videoUrl, mediaId]
+      `INSERT INTO posts (user_id, caption, image_url, media_type, video_url, media_id, privacy, music_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+      [req.userId, caption, imageUrl, mediaType, videoUrl, mediaId, parsedPrivacy.privacy, music.musicId]
     );
+    await notifyMentions(caption, req.userId, rows[0].id);
     const sql = `${postSelect.replaceAll('$ME', '$2')} WHERE p.id = $1`;
     const found = await query(sql, [rows[0].id, req.userId]);
     return res.status(201).json({ post: publicPost(found.rows[0]) });
@@ -1056,10 +2397,16 @@ async function createApp(options = {}) {
 
   app.get('/api/feed', auth, wrap(async (req, res) => {
     const { limit, offset } = pagination(req);
+    // Feed boost: verified authors (blue tick / admin / owner) first,
+    // then newest first within each group.
     const sql = `${postSelect.replaceAll('$ME', '$1')}
-      WHERE p.user_id = $1 OR p.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1)
-      ORDER BY p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
-    const { rows } = await query(sql, [req.userId, limit, offset]);
+      WHERE (p.user_id = $1 OR p.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1))
+        AND ${postVisibleSql('$1')}
+        AND ${postNotBlockedSql('$1')}
+      ORDER BY (CASE WHEN (u.verified_until > now() OR u.is_admin = true
+          OR ($4 <> '' AND lower(u.username) = $4)) THEN 0 ELSE 1 END),
+        p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
+    const { rows } = await query(sql, [req.userId, limit, offset, envAdminUsername()]);
     return res.json({ posts: rows.map(publicPost), limit, offset });
   }));
 
@@ -1067,18 +2414,60 @@ async function createApp(options = {}) {
     const { limit, offset } = pagination(req);
     const sql = `${postSelect.replaceAll('$ME', '$1')}
       JOIN likes lk ON lk.post_id = p.id AND lk.user_id = $1
+      WHERE ${postVisibleSql('$1')}
       ORDER BY lk.created_at DESC, p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
     const { rows } = await query(sql, [req.userId, limit, offset]);
     return res.json({ posts: rows.map(publicPost), limit, offset });
   }));
 
+  async function savedPosts(req, res) {
+    const { limit, offset } = pagination(req);
+    const sql = `${postSelect.replaceAll('$ME', '$1')}
+      JOIN saved_posts sv ON sv.post_id = p.id AND sv.user_id = $1
+      WHERE ${postVisibleSql('$1')}
+      ORDER BY sv.created_at DESC, p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
+    const { rows } = await query(sql, [req.userId, limit, offset]);
+    return res.json({ posts: rows.map(publicPost), limit, offset });
+  }
+  app.get('/api/me/saved-posts', auth, wrap(savedPosts));
+  app.get('/api/me/saved', auth, wrap(savedPosts));
+
   app.get('/api/reels', auth, wrap(async (req, res) => {
     const { limit, offset } = pagination(req);
     const sql = `${postSelect.replaceAll('$ME', '$1')}
       WHERE p.media_type = 'reel'
+        AND ${postVisibleSql('$1')}
+        AND ${postNotBlockedSql('$1')}
       ORDER BY p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
     const { rows } = await query(sql, [req.userId, limit, offset]);
     return res.json({ posts: rows.map(publicPost), limit, offset });
+  }));
+
+  // Search posts by caption (privacy + blocks enforced) alongside the
+  // existing user search. NOTE: must stay above /api/posts/:id.
+  app.get('/api/search', auth, wrap(async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (!q) return res.json({ users: [], posts: [] });
+    const like = `%${q.replace(/[%_\\]/g, '\\$&')}%`;
+    const userSql = `${profileSelect.replaceAll('$ME', '$3')}
+      WHERE u.id <> $3 AND (u.username ILIKE $1 OR u.name ILIKE $2)
+        AND u.id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $3)
+        AND u.id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $3)
+      ORDER BY u.username ASC LIMIT 30`;
+    const users = await query(userSql, [like, like, req.userId]);
+    const { limit, offset } = pagination(req);
+    const postSql = `${postSelect.replaceAll('$ME', '$2')}
+      WHERE p.caption ILIKE $1
+        AND ${postVisibleSql('$2')}
+        AND ${postNotBlockedSql('$2')}
+      ORDER BY p.created_at DESC, p.id DESC LIMIT $3 OFFSET $4`;
+    const posts = await query(postSql, [like, req.userId, limit, offset]);
+    return res.json({
+      users: users.rows.map((r) => publicUser(r)),
+      posts: posts.rows.map(publicPost),
+      limit,
+      offset,
+    });
   }));
 
   app.get('/api/users/:id/posts', auth, wrap(async (req, res) => {
@@ -1086,7 +2475,7 @@ async function createApp(options = {}) {
     if (!userId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
     const { limit, offset } = pagination(req);
     const sql = `${postSelect.replaceAll('$ME', '$2')}
-      WHERE p.user_id = $1
+      WHERE p.user_id = $1 AND ${postVisibleSql('$2')}
       ORDER BY p.created_at DESC, p.id DESC LIMIT $3 OFFSET $4`;
     const { rows } = await query(sql, [userId, req.userId, limit, offset]);
     return res.json({ posts: rows.map(publicPost), limit, offset });
@@ -1095,22 +2484,101 @@ async function createApp(options = {}) {
   app.get('/api/posts/:id', auth, wrap(async (req, res) => {
     const postId = parseId(req.params.id);
     if (!postId) return fail(res, 400, 'VALIDATION', 'Invalid post id');
-    const sql = `${postSelect.replaceAll('$ME', '$2')} WHERE p.id = $1`;
-    const { rows } = await query(sql, [postId, req.userId]);
-    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Post not found');
-    return res.json({ post: publicPost(rows[0]) });
+    const row = await getVisiblePost(postId, req.userId);
+    if (!row) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    return res.json({ post: publicPost(row) });
+  }));
+
+  // Edit own post: privacy and/or caption. New @mentions in an edited
+  // caption notify once (already-notified users are not re-notified).
+  app.patch('/api/posts/:id', auth, wrap(async (req, res) => {
+    const postId = parseId(req.params.id);
+    if (!postId) return fail(res, 400, 'VALIDATION', 'Invalid post id');
+    const existing = await query('SELECT id, user_id, caption, privacy FROM posts WHERE id = $1', [postId]);
+    if (!existing.rows[0]) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    if (Number(existing.rows[0].user_id) !== req.userId) {
+      return fail(res, 403, 'FORBIDDEN', 'You can only edit your own posts');
+    }
+    let caption = existing.rows[0].caption;
+    let privacy = existing.rows[0].privacy || 'public';
+    if (req.body.caption !== undefined) {
+      caption = typeof req.body.caption === 'string' ? req.body.caption.trim() : null;
+      if (caption === null || caption.length > 2200) {
+        return fail(res, 400, 'VALIDATION', 'caption must be at most 2200 characters');
+      }
+    }
+    if (req.body.privacy !== undefined) {
+      const parsed = parsePrivacy(req.body.privacy);
+      if (parsed.error) return fail(res, 400, 'VALIDATION', parsed.error);
+      privacy = parsed.privacy;
+    }
+    await query('UPDATE posts SET caption = $1, privacy = $2 WHERE id = $3', [caption, privacy, postId]);
+    if (req.body.caption !== undefined) {
+      await notifyMentions(caption, req.userId, postId, { dedupePost: true });
+    }
+    const row = await getVisiblePost(postId, req.userId);
+    return res.json({ post: publicPost(row) });
+  }));
+
+  // Delete own post (admins may delete any post here too; the admin
+  // endpoint remains for moderation lists).
+  app.delete('/api/posts/:id', auth, wrap(async (req, res) => {
+    const postId = parseId(req.params.id);
+    if (!postId) return fail(res, 400, 'VALIDATION', 'Invalid post id');
+    const existing = await query('SELECT id, user_id FROM posts WHERE id = $1', [postId]);
+    if (!existing.rows[0]) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    if (Number(existing.rows[0].user_id) !== req.userId && !req.isAdmin) {
+      return fail(res, 403, 'FORBIDDEN', 'You can only delete your own posts');
+    }
+    await deletePostAndMedia(postId);
+    return res.json({ ok: true, deletedPostId: postId });
+  }));
+
+  app.post('/api/posts/:id/save', auth, wrap(async (req, res) => {
+    const postId = parseId(req.params.id);
+    if (!postId) return fail(res, 400, 'VALIDATION', 'Invalid post id');
+    const row = await getVisiblePost(postId, req.userId);
+    if (!row) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    await query(
+      `INSERT INTO saved_posts (user_id, post_id) VALUES ($1, $2)
+       ON CONFLICT DO NOTHING`,
+      [req.userId, postId]
+    );
+    return res.json({ saved: true });
+  }));
+
+  app.delete('/api/posts/:id/save', auth, wrap(async (req, res) => {
+    const postId = parseId(req.params.id);
+    if (!postId) return fail(res, 400, 'VALIDATION', 'Invalid post id');
+    await query('DELETE FROM saved_posts WHERE user_id = $1 AND post_id = $2', [req.userId, postId]);
+    return res.json({ saved: false });
   }));
 
   async function getPostOwner(postId) {
-    const { rows } = await query('SELECT id, user_id FROM posts WHERE id = $1', [postId]);
+    const { rows } = await query('SELECT id, user_id, privacy FROM posts WHERE id = $1', [postId]);
     return rows[0] || null;
+  }
+
+  // Same privacy rule as postVisibleSql, for a post meta row.
+  async function canViewPostMeta(post, viewerId) {
+    if (!post) return false;
+    const privacy = post.privacy || 'public';
+    if (privacy === 'public' || Number(post.user_id) === Number(viewerId)) return true;
+    if (privacy !== 'followers') return false;
+    const { rows } = await query(
+      'SELECT follower_id FROM follows WHERE follower_id = $1 AND following_id = $2',
+      [viewerId, post.user_id]
+    );
+    return rows.length > 0;
   }
 
   app.post('/api/posts/:id/like', auth, wrap(async (req, res) => {
     const postId = parseId(req.params.id);
     if (!postId) return fail(res, 400, 'VALIDATION', 'Invalid post id');
     const post = await getPostOwner(postId);
-    if (!post) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    if (!post || !(await canViewPostMeta(post, req.userId))) {
+      return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    }
     const { rows } = await query(
       `INSERT INTO likes (user_id, post_id) VALUES ($1, $2)
        ON CONFLICT DO NOTHING RETURNING user_id`,
@@ -1124,6 +2592,10 @@ async function createApp(options = {}) {
   app.post('/api/posts/:id/view', auth, wrap(async (req, res) => {
     const postId = parseId(req.params.id);
     if (!postId) return fail(res, 400, 'VALIDATION', 'Invalid post id');
+    const post = await getPostOwner(postId);
+    if (!post || !(await canViewPostMeta(post, req.userId))) {
+      return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    }
     const { rows } = await query(
       'UPDATE posts SET views_count = COALESCE(views_count, 0) + 1 WHERE id = $1 RETURNING views_count',
       [postId]
@@ -1143,8 +2615,13 @@ async function createApp(options = {}) {
   app.get('/api/posts/:id/comments', auth, wrap(async (req, res) => {
     const postId = parseId(req.params.id);
     if (!postId) return fail(res, 400, 'VALIDATION', 'Invalid post id');
+    const post = await getPostOwner(postId);
+    if (!post || !(await canViewPostMeta(post, req.userId))) {
+      return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    }
     const { rows } = await query(
-      `SELECT c.*, u.name AS author_name, u.username AS author_username, u.avatar_url AS author_avatar_url
+      `SELECT c.*, u.name AS author_name, u.username AS author_username, u.avatar_url AS author_avatar_url,
+         u.is_admin AS author_is_admin, u.verified_until AS author_verified_until
        FROM comments c JOIN users u ON u.id = c.user_id
        WHERE c.post_id = $1 ORDER BY c.created_at ASC, c.id ASC LIMIT 200`,
       [postId]
@@ -1155,7 +2632,14 @@ async function createApp(options = {}) {
         postId: Number(r.post_id),
         text: r.text,
         createdAt: r.created_at,
-        author: { id: Number(r.user_id), name: r.author_name, username: r.author_username, avatarUrl: r.author_avatar_url || null },
+        author: {
+          id: Number(r.user_id), name: r.author_name, username: r.author_username,
+          avatarUrl: r.author_avatar_url || null,
+          verified: isVerifiedUser({
+            username: r.author_username, is_admin: r.author_is_admin,
+            verified_until: r.author_verified_until,
+          }),
+        },
       })),
     });
   }));
@@ -1166,12 +2650,15 @@ async function createApp(options = {}) {
     const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
     if (text.length < 1 || text.length > 1000) return fail(res, 400, 'VALIDATION', 'text must be 1-1000 characters');
     const post = await getPostOwner(postId);
-    if (!post) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    if (!post || !(await canViewPostMeta(post, req.userId))) {
+      return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    }
     const { rows } = await query(
       'INSERT INTO comments (post_id, user_id, text) VALUES ($1, $2, $3) RETURNING *',
       [postId, req.userId, text]
     );
     await notify(post.user_id, req.userId, 'comment', postId);
+    await notifyMentions(text, req.userId, postId);
     const me = await getUserById(req.userId);
     return res.status(201).json({
       comment: {
@@ -1184,58 +2671,69 @@ async function createApp(options = {}) {
     });
   }));
 
+  /**
+   * Append a Buffer to a BYTEA column in chunks. One giant
+   * decode($base64) parameter works on real PostgreSQL but blows up
+   * the pg-mem local fallback's parser around ~12 MB, so uploads
+   * over 4 MB are appended in 768 KB chunks. (pg-mem's bytea ||
+   * can mangle non-UTF8 bytes locally; production PostgreSQL is
+   * exact either way, and uploads up to 4 MB take the single-decode
+   * path that round-trips everywhere.)
+   * Table name is internal-only ('media' | 'music_tracks').
+   */
+  const BYTEA_SINGLE_MAX = 4 * 1024 * 1024;
+  async function appendByteaChunks(table, id, buffer) {
+    const CHUNK = 786432; // multiple of 3, so each base64 chunk is clean
+    for (let offset = 0; offset < buffer.length; offset += CHUNK) {
+      const part = buffer.subarray(offset, offset + CHUNK);
+      await query(
+        `UPDATE ${table} SET data = data || decode($1, 'base64') WHERE id = $2`,
+        [part.toString('base64'), id]
+      );
+    }
+  }
+
   // ---------- Media upload / playback (reel videos) ----------
-  // Videos are stored as BYTEA in Postgres (12 MB decoded cap). The
-  // playback URL carries an unguessable access token because a video
-  // element cannot send an Authorization header.
+  // Videos are stored as BYTEA in Postgres (12 MB decoded cap, 25 MB
+  // for blue-tick subscribers). The playback URL carries an
+  // unguessable access token because a video element cannot send an
+  // Authorization header.
   app.post('/api/media', auth, wrap(async (req, res) => {
     const kind = req.body.kind;
     if (kind !== 'video') return fail(res, 400, 'VALIDATION', "kind must be 'video'");
-    let dataBase64 = typeof req.body.dataBase64 === 'string' ? req.body.dataBase64.trim() : '';
-    let mimeType = typeof req.body.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
-    const dataUri = /^data:([^;,]+);base64,(.*)$/s.exec(dataBase64);
-    if (dataUri) {
-      const uriMime = dataUri[1].trim().toLowerCase();
-      if (mimeType && mimeType !== uriMime) {
-        return fail(res, 400, 'VALIDATION', 'mimeType does not match the data URI type');
-      }
-      mimeType = uriMime;
-      dataBase64 = dataUri[2];
-    }
+    const declaredMime = typeof req.body.mimeType === 'string'
+      ? req.body.mimeType.trim().toLowerCase() : '';
+    const verified = isVerifiedUser(req.user);
+    const maxBytes = verified ? MAX_VIDEO_BYTES_VERIFIED : MAX_VIDEO_BYTES;
+    const maxLabel = verified ? '25 MB' : '12 MB';
+    const decoded = decodeBase64Upload(
+      req.body.dataBase64, maxBytes, `Video is too large (max ${maxLabel})`, declaredMime
+    );
+    if (decoded.error) return fail(res, decoded.status, decoded.code, decoded.error);
+    const mimeType = decoded.mimeType;
     if (!VIDEO_MIME_TYPES.includes(mimeType)) {
       return fail(res, 400, 'VALIDATION', `mimeType must be one of: ${VIDEO_MIME_TYPES.join(', ')}`);
     }
-    // Tolerate whitespace/newlines (some encoders insert them), then
-    // require a strict base64 charset.
-    const compact = dataBase64.replace(/\s+/g, '');
-    if (!compact || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
-      return fail(res, 400, 'VALIDATION', 'dataBase64 must be valid base64');
-    }
-    const padding = compact.endsWith('==') ? 2 : compact.endsWith('=') ? 1 : 0;
-    const approxBytes = Math.floor((compact.length * 3) / 4) - padding;
-    if (approxBytes > MAX_VIDEO_BYTES) {
-      return fail(res, 413, 'TOO_LARGE', 'Video is too large (max 12 MB)');
-    }
-    const buffer = Buffer.from(compact, 'base64');
-    if (buffer.length === 0) return fail(res, 400, 'VALIDATION', 'dataBase64 must not be empty');
-    if (buffer.length > MAX_VIDEO_BYTES) {
-      return fail(res, 413, 'TOO_LARGE', 'Video is too large (max 12 MB)');
-    }
-    // Reject non-canonical base64 that Buffer.from silently tolerated.
-    if (buffer.toString('base64').replace(/=+$/, '') !== compact.replace(/=+$/, '')) {
-      return fail(res, 400, 'VALIDATION', 'dataBase64 must be valid base64');
-    }
+    const buffer = decoded.buffer;
     const accessToken = crypto.randomBytes(24).toString('hex');
-    // decode(..., 'base64') stores the true binary bytes in the BYTEA
-    // column on real PostgreSQL; db.js registers the same function for
-    // pg-mem, whose raw-Buffer parameter handling corrupts binary data.
+    // Insert empty, then append the bytes in chunks (see
+    // appendByteaChunks). decode(..., 'base64') stores true binary
+    // bytes on real PostgreSQL; db.js registers it for pg-mem too.
+    const chunked = buffer.length > BYTEA_SINGLE_MAX;
     const { rows } = await query(
       `INSERT INTO media (owner_id, kind, mime_type, size_bytes, access_token, data)
        VALUES ($1, $2, $3, $4, $5, decode($6, 'base64'))
        RETURNING id, size_bytes, mime_type, access_token`,
-      [req.userId, kind, mimeType, buffer.length, accessToken, buffer.toString('base64')]
+      [req.userId, kind, mimeType, buffer.length, accessToken,
+        chunked ? '' : buffer.toString('base64')]
     );
     const row = rows[0];
+    try {
+      if (chunked) await appendByteaChunks('media', row.id, buffer);
+    } catch (err) {
+      await query('DELETE FROM media WHERE id = $1', [row.id]).catch(() => {});
+      throw err;
+    }
     return res.status(201).json({
       mediaId: Number(row.id),
       url: `/api/media/${Number(row.id)}?t=${row.access_token}`,
@@ -1251,110 +2749,192 @@ async function createApp(options = {}) {
       'SELECT id, mime_type, size_bytes, access_token, data FROM media WHERE id = $1',
       [mediaId]
     );
-    const row = rows[0];
-    if (!row) return fail(res, 404, 'NOT_FOUND', 'Media not found');
-    const token = typeof req.query.t === 'string' ? req.query.t : '';
-    const expected = Buffer.from(String(row.access_token));
-    const given = Buffer.from(token);
-    if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
-      return fail(res, 403, 'FORBIDDEN', 'Invalid media access token');
-    }
-    const data = Buffer.isBuffer(row.data) ? row.data : Buffer.from(row.data);
-    const total = data.length;
-    res.setHeader('Content-Type', row.mime_type);
-    res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Cache-Control', 'private, max-age=3600');
+    return serveTokenBytes(req, res, rows[0], 'Media not found');
+  }));
 
-    const range = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
-    const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-    if (range && match && (match[1] !== '' || match[2] !== '')) {
-      let start;
-      let end;
-      if (match[1] === '') {
-        // Suffix range: last N bytes.
-        const suffix = Number(match[2]);
-        if (suffix === 0) {
-          res.setHeader('Content-Range', `bytes */${total}`);
-          return fail(res, 416, 'RANGE_NOT_SATISFIABLE', 'Range not satisfiable');
-        }
-        start = Math.max(0, total - suffix);
-        end = total - 1;
-      } else {
-        start = Number(match[1]);
-        end = match[2] === '' ? total - 1 : Math.min(Number(match[2]), total - 1);
-      }
-      if (start > end || start >= total) {
-        res.setHeader('Content-Range', `bytes */${total}`);
-        return fail(res, 416, 'RANGE_NOT_SATISFIABLE', 'Range not satisfiable');
-      }
-      const chunk = data.subarray(start, end + 1);
-      res.writeHead(206, {
-        'Content-Range': `bytes ${start}-${end}/${total}`,
-        'Content-Length': chunk.length,
-      });
-      return res.end(chunk);
+  // ---------- Music ----------
+  // Library tracks (owner_id NULL, added by admins with a licence
+  // note; the library ships empty) plus the requester's own uploads.
+  async function insertMusicTrack({ ownerId, title, artist, mimeType, buffer, licence }) {
+    const accessToken = crypto.randomBytes(24).toString('hex');
+    const chunked = buffer.length > BYTEA_SINGLE_MAX;
+    const { rows } = await query(
+      `INSERT INTO music_tracks (owner_id, title, artist, mime_type, size_bytes, access_token, licence, data)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, decode($8, 'base64'))
+       RETURNING *`,
+      [ownerId, title, artist, mimeType, buffer.length, accessToken, licence || null,
+        chunked ? '' : buffer.toString('base64')]
+    );
+    try {
+      if (chunked) await appendByteaChunks('music_tracks', rows[0].id, buffer);
+    } catch (err) {
+      await query('DELETE FROM music_tracks WHERE id = $1', [rows[0].id]).catch(() => {});
+      throw err;
     }
-    res.writeHead(200, { 'Content-Length': total });
-    return res.end(data);
+    return rows[0];
+  }
+
+  function parseMusicUpload(body) {
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    const artist = typeof body.artist === 'string' ? body.artist.trim() : '';
+    if (title.length < 1 || title.length > 120) {
+      return { error: 'title must be 1-120 characters', status: 400, code: 'VALIDATION' };
+    }
+    if (artist.length > 120) {
+      return { error: 'artist must be at most 120 characters', status: 400, code: 'VALIDATION' };
+    }
+    const declared = typeof (body.mime || body.mimeType) === 'string'
+      ? (body.mime || body.mimeType).trim().toLowerCase() : '';
+    const mimeType = MUSIC_MIME_TYPES[declared];
+    if (!mimeType) {
+      return {
+        error: 'mime must be one of: mp3, m4a, aac, ogg, wav (or the matching audio/* type)',
+        status: 400, code: 'VALIDATION',
+      };
+    }
+    const decoded = decodeBase64Upload(
+      body.dataBase64, MAX_MUSIC_BYTES, 'Audio is too large (max 8 MB)', ''
+    );
+    if (decoded.error) return decoded;
+    // A data URI must agree with the declared audio type family.
+    if (decoded.mimeType && MUSIC_MIME_TYPES[decoded.mimeType] !== mimeType) {
+      return { error: 'mime does not match the data URI type', status: 400, code: 'VALIDATION' };
+    }
+    return { title, artist, mimeType, buffer: decoded.buffer };
+  }
+
+  app.get('/api/music', auth, wrap(async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const params = [req.userId];
+    let searchSql = '';
+    if (q) {
+      params.push(`%${q.replace(/[%_\\]/g, '\\$&')}%`);
+      searchSql = 'AND (title ILIKE $2 OR artist ILIKE $2)';
+    }
+    const { rows } = await query(
+      `SELECT id, owner_id, title, artist, access_token, created_at FROM music_tracks
+       WHERE (owner_id IS NULL OR owner_id = $1) ${searchSql}
+       ORDER BY (CASE WHEN owner_id IS NULL THEN 0 ELSE 1 END), title ASC, id ASC
+       LIMIT 100`,
+      params
+    );
+    return res.json({ tracks: rows.map((r) => publicTrack(r, req.userId)) });
+  }));
+
+  app.post('/api/music/upload', auth, wrap(async (req, res) => {
+    const parsed = parseMusicUpload(req.body);
+    if (parsed.error) return fail(res, parsed.status, parsed.code, parsed.error);
+    const row = await insertMusicTrack({ ownerId: req.userId, ...parsed, licence: null });
+    return res.status(201).json({ track: publicTrack(row, req.userId) });
+  }));
+
+  app.delete('/api/music/:id', auth, wrap(async (req, res) => {
+    const trackId = parseId(req.params.id);
+    if (!trackId) return fail(res, 400, 'VALIDATION', 'Invalid track id');
+    const { rows } = await query(
+      'DELETE FROM music_tracks WHERE id = $1 AND owner_id = $2 RETURNING id',
+      [trackId, req.userId]
+    );
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Track not found');
+    return res.json({ ok: true, deletedTrackId: trackId });
+  }));
+
+  app.get('/api/music/:id/stream', wrap(async (req, res) => {
+    const trackId = parseId(req.params.id);
+    if (!trackId) return fail(res, 404, 'NOT_FOUND', 'Track not found');
+    const { rows } = await query(
+      'SELECT id, mime_type, size_bytes, access_token, data FROM music_tracks WHERE id = $1',
+      [trackId]
+    );
+    return serveTokenBytes(req, res, rows[0], 'Track not found');
   }));
 
   // ---------- Stories (24h) ----------
+  const storySelect = `
+    SELECT s.*, u.name AS author_name, u.username AS author_username,
+      u.avatar_url AS author_avatar_url,
+      u.is_admin AS author_is_admin, u.verified_until AS author_verified_until,
+      mt.title AS music_title, mt.artist AS music_artist,
+      mt.access_token AS music_access_token
+    FROM stories s
+    JOIN users u ON u.id = s.user_id
+    LEFT JOIN music_tracks mt ON mt.id = s.music_id`;
+  const storyVisibleSql = (viewer) => `(
+    COALESCE(s.privacy, 'public') = 'public'
+    OR s.user_id = ${viewer}
+    OR (COALESCE(s.privacy, 'public') = 'followers'
+        AND s.user_id IN (SELECT following_id FROM follows WHERE follower_id = ${viewer}))
+  )`;
+  function publicStory(r) {
+    return {
+      id: Number(r.id),
+      imageUrl: r.image_url,
+      caption: r.caption,
+      privacy: PRIVACY_VALUES.includes(r.privacy) ? r.privacy : 'public',
+      music: r.music_id && r.music_title !== undefined && r.music_title !== null
+        ? {
+          id: Number(r.music_id), title: r.music_title, artist: r.music_artist || '',
+          streamUrl: `/api/music/${Number(r.music_id)}/stream?t=${r.music_access_token}`,
+        }
+        : null,
+      createdAt: r.created_at,
+      expiresAt: r.expires_at,
+      author: {
+        id: Number(r.user_id), name: r.author_name, username: r.author_username,
+        avatarUrl: r.author_avatar_url || null,
+        verified: isVerifiedUser({
+          username: r.author_username, is_admin: r.author_is_admin,
+          verified_until: r.author_verified_until,
+        }),
+      },
+    };
+  }
+
   app.post('/api/stories', auth, wrap(async (req, res) => {
     const imageUrl = req.body.imageUrl || null;
     const caption = typeof req.body.caption === 'string' ? req.body.caption.trim() : '';
     if (!isValidImageValue(imageUrl)) return fail(res, 400, 'VALIDATION', 'imageUrl is required (http(s) URL or small base64 data image)');
     if (caption.length > 300) return fail(res, 400, 'VALIDATION', 'caption must be at most 300 characters');
+    const parsedPrivacy = parsePrivacy(req.body.privacy);
+    if (parsedPrivacy.error) return fail(res, 400, 'VALIDATION', parsedPrivacy.error);
+    const music = await resolveMusicId(req.body.musicId, req.userId);
+    if (music.message) return fail(res, music.status, music.code, music.message);
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
     const { rows } = await query(
-      `INSERT INTO stories (user_id, image_url, caption, expires_at)
-       VALUES ($1, $2, $3, $4) RETURNING *`,
-      [req.userId, imageUrl, caption, expiresAt]
+      `INSERT INTO stories (user_id, image_url, caption, expires_at, privacy, music_id)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+      [req.userId, imageUrl, caption, expiresAt, parsedPrivacy.privacy, music.musicId]
     );
-    const me = await getUserById(req.userId);
-    return res.status(201).json({
-      story: {
-        id: Number(rows[0].id), imageUrl: rows[0].image_url, caption: rows[0].caption,
-        createdAt: rows[0].created_at, expiresAt: rows[0].expires_at, author: publicUser(me),
-      },
-    });
+    await notifyMentions(caption, req.userId, null);
+    const found = await query(`${storySelect} WHERE s.id = $1`, [rows[0].id]);
+    return res.status(201).json({ story: publicStory(found.rows[0]) });
   }));
 
   app.get('/api/stories', auth, wrap(async (req, res) => {
     const { rows } = await query(
-      `SELECT s.*, u.name AS author_name, u.username AS author_username, u.avatar_url AS author_avatar_url
-       FROM stories s JOIN users u ON u.id = s.user_id
+      `${storySelect}
        WHERE s.expires_at > now()
          AND (s.user_id = $1 OR s.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1))
+         AND ${storyVisibleSql('$1')}
        ORDER BY s.created_at DESC LIMIT 100`,
       [req.userId]
     );
-    return res.json({
-      stories: rows.map((r) => ({
-        id: Number(r.id), imageUrl: r.image_url, caption: r.caption,
-        createdAt: r.created_at, expiresAt: r.expires_at,
-        author: { id: Number(r.user_id), name: r.author_name, username: r.author_username, avatarUrl: r.author_avatar_url || null },
-      })),
-    });
+    return res.json({ stories: rows.map(publicStory) });
   }));
 
-  // Profile tab: one user's active stories (follow not required).
+  // Profile tab: one user's active stories (follow not required for
+  // public stories; followers/private stories follow the privacy rule).
   app.get('/api/users/:id/stories', auth, wrap(async (req, res) => {
     const userId = parseId(req.params.id);
     if (!userId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
     const { rows } = await query(
-      `SELECT s.*, u.name AS author_name, u.username AS author_username, u.avatar_url AS author_avatar_url
-       FROM stories s JOIN users u ON u.id = s.user_id
+      `${storySelect}
        WHERE s.expires_at > now() AND s.user_id = $1
+         AND ${storyVisibleSql('$2')}
        ORDER BY s.created_at DESC LIMIT 100`,
-      [userId]
+      [userId, req.userId]
     );
-    return res.json({
-      stories: rows.map((r) => ({
-        id: Number(r.id), imageUrl: r.image_url, caption: r.caption,
-        createdAt: r.created_at, expiresAt: r.expires_at,
-        author: { id: Number(r.user_id), name: r.author_name, username: r.author_username, avatarUrl: r.author_avatar_url || null },
-      })),
-    });
+    return res.json({ stories: rows.map(publicStory) });
   }));
 
   // ---------- Chat ----------
@@ -1429,6 +3009,9 @@ async function createApp(options = {}) {
     if (text.length < 1 || text.length > 2000) return fail(res, 400, 'VALIDATION', 'text must be 1-2000 characters');
     const recipient = await getUserById(recipientId);
     if (!recipient) return fail(res, 404, 'NOT_FOUND', 'Recipient not found');
+    if (await isBlockedEither(req.userId, recipientId)) {
+      return fail(res, 403, 'BLOCKED', 'You cannot message this user');
+    }
     const message = await sendMessage(req.userId, recipientId, text);
     return res.status(201).json({ message });
   }));
@@ -1583,7 +3166,8 @@ async function createApp(options = {}) {
   // ---------- Notifications ----------
   app.get('/api/notifications', auth, wrap(async (req, res) => {
     const { rows } = await query(
-      `SELECT n.*, u.name AS actor_name, u.username AS actor_username, u.avatar_url AS actor_avatar_url
+      `SELECT n.*, u.name AS actor_name, u.username AS actor_username, u.avatar_url AS actor_avatar_url,
+         u.is_admin AS actor_is_admin, u.verified_until AS actor_verified_until
        FROM notifications n JOIN users u ON u.id = n.actor_id
        WHERE n.user_id = $1 ORDER BY n.created_at DESC, n.id DESC LIMIT 50`,
       [req.userId]
@@ -1605,7 +3189,14 @@ async function createApp(options = {}) {
         groupId: r.group_id ? Number(r.group_id) : null,
         isRead: Boolean(r.is_read),
         createdAt: r.created_at,
-        actor: { id: Number(r.actor_id), name: r.actor_name, username: r.actor_username, avatarUrl: r.actor_avatar_url || null },
+        actor: {
+          id: Number(r.actor_id), name: r.actor_name, username: r.actor_username,
+          avatarUrl: r.actor_avatar_url || null,
+          verified: isVerifiedUser({
+            username: r.actor_username, is_admin: r.actor_is_admin,
+            verified_until: r.actor_verified_until,
+          }),
+        },
       })),
     });
   }));
@@ -1639,8 +3230,10 @@ async function createApp(options = {}) {
       `SELECT c.*,
          caller.name AS caller_name, caller.username AS caller_username,
          caller.avatar_url AS caller_avatar_url,
+         caller.is_admin AS caller_is_admin, caller.verified_until AS caller_verified_until,
          callee.name AS callee_name, callee.username AS callee_username,
-         callee.avatar_url AS callee_avatar_url
+         callee.avatar_url AS callee_avatar_url,
+         callee.is_admin AS callee_is_admin, callee.verified_until AS callee_verified_until
        FROM calls c
        JOIN users caller ON caller.id = c.caller_id
        JOIN users callee ON callee.id = c.callee_id
@@ -1652,10 +3245,18 @@ async function createApp(options = {}) {
       const caller = {
         id: Number(r.caller_id), name: r.caller_name,
         username: r.caller_username, avatarUrl: r.caller_avatar_url || null,
+        verified: isVerifiedUser({
+          username: r.caller_username, is_admin: r.caller_is_admin,
+          verified_until: r.caller_verified_until,
+        }),
       };
       const callee = {
         id: Number(r.callee_id), name: r.callee_name,
         username: r.callee_username, avatarUrl: r.callee_avatar_url || null,
+        verified: isVerifiedUser({
+          username: r.callee_username, is_admin: r.callee_is_admin,
+          verified_until: r.callee_verified_until,
+        }),
       };
       const outgoing = Number(r.caller_id) === req.userId;
       return {
@@ -1673,6 +3274,143 @@ async function createApp(options = {}) {
       };
     });
     return res.json({ calls, limit, offset });
+  }));
+
+  // ---------- Blue-tick subscription + reports + app version ----------
+  function publicPayment(row) {
+    return {
+      id: Number(row.id),
+      method: row.method,
+      trxid: row.trxid,
+      senderNumber: row.sender_number,
+      amount: Number(row.amount),
+      status: row.status,
+      note: row.note || null,
+      createdAt: row.created_at,
+      reviewedAt: row.reviewed_at || null,
+    };
+  }
+
+  app.get('/api/app-version', wrap(async (req, res) => {
+    const settings = await getSettings();
+    return res.json({
+      latestVersionCode: settings.latestVersionCode,
+      latestVersionName: settings.latestVersionName,
+      apkUrl: settings.apkUrl,
+      releaseNotes: settings.releaseNotes,
+      forceUpdate: settings.forceUpdate,
+    });
+  }));
+
+  app.get('/api/subscription', auth, wrap(async (req, res) => {
+    const settings = await getSettings();
+    const { rows } = await query(
+      `SELECT * FROM payment_requests
+       WHERE user_id = $1 AND status = 'pending'
+       ORDER BY created_at DESC, id DESC LIMIT 1`,
+      [req.userId]
+    );
+    return res.json({
+      price: settings.subscriptionPrice,
+      currency: 'BDT',
+      durationDays: 30,
+      payment: { bkash: settings.paymentBkash, nagad: settings.paymentNagad },
+      verified: isVerifiedUser(req.user),
+      verifiedUntil: req.user.verified_until
+        ? new Date(req.user.verified_until).toISOString()
+        : null,
+      pendingRequest: rows[0] ? publicPayment(rows[0]) : null,
+    });
+  }));
+
+  app.post('/api/subscription/request', auth, wrap(async (req, res) => {
+    const method = typeof req.body.method === 'string' ? req.body.method.trim().toLowerCase() : '';
+    const trxid = typeof req.body.trxid === 'string' ? req.body.trxid.trim() : '';
+    const senderNumber = typeof req.body.senderNumber === 'string'
+      ? req.body.senderNumber.replace(/[\s-]/g, '') : '';
+    if (method !== 'bkash' && method !== 'nagad') {
+      return fail(res, 400, 'VALIDATION', "method must be 'bkash' or 'nagad'");
+    }
+    if (!/^[A-Za-z0-9-]{4,64}$/.test(trxid)) {
+      return fail(res, 400, 'VALIDATION', 'trxid must be 4-64 letters, numbers or dashes');
+    }
+    if (!/^\+?[0-9]{6,20}$/.test(senderNumber)) {
+      return fail(res, 400, 'VALIDATION', 'senderNumber must be a valid phone number');
+    }
+    // One transaction id can fund one subscription: a trxid already
+    // used by anyone (pending or approved) is refused. Rejected
+    // requests free the trxid again (e.g. after a typo fix).
+    const duplicate = await query(
+      `SELECT id FROM payment_requests WHERE trxid = $1 AND status <> 'rejected'`,
+      [trxid]
+    );
+    if (duplicate.rows.length > 0) {
+      return fail(res, 409, 'DUPLICATE_TRXID', 'This transaction ID has already been submitted');
+    }
+    const pending = await query(
+      `SELECT id FROM payment_requests WHERE user_id = $1 AND status = 'pending'`,
+      [req.userId]
+    );
+    if (pending.rows.length > 0) {
+      return fail(res, 409, 'PENDING_EXISTS', 'You already have a pending subscription request');
+    }
+    const settings = await getSettings();
+    const { rows } = await query(
+      `INSERT INTO payment_requests (user_id, method, trxid, sender_number, amount)
+       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+      [req.userId, method, trxid, senderNumber, Math.round(settings.subscriptionPrice)]
+    );
+    const request = publicPayment(rows[0]);
+    return res.status(201).json({ request, pendingRequest: request });
+  }));
+
+  app.post('/api/reports', auth, wrap(async (req, res) => {
+    const targetType = typeof req.body.targetType === 'string'
+      ? req.body.targetType.trim().toLowerCase() : '';
+    const targetId = parseId(req.body.targetId);
+    const reason = typeof req.body.reason === 'string'
+      ? req.body.reason.trim().toLowerCase().replace(/[\s-]+/g, '_') : '';
+    const note = typeof req.body.note === 'string' ? req.body.note.trim() : '';
+    if (targetType !== 'post' && targetType !== 'user') {
+      return fail(res, 400, 'VALIDATION', "targetType must be 'post' or 'user'");
+    }
+    if (!targetId) return fail(res, 400, 'VALIDATION', 'targetId is required');
+    if (!REPORT_REASONS.includes(reason)) {
+      return fail(res, 400, 'VALIDATION', `reason must be one of: ${REPORT_REASONS.join(', ')}`);
+    }
+    if (note.length > 500) return fail(res, 400, 'VALIDATION', 'note must be at most 500 characters');
+    if (targetType === 'user') {
+      if (targetId === req.userId) return fail(res, 400, 'VALIDATION', 'You cannot report yourself');
+      const target = await getUserById(targetId);
+      if (!target) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    } else {
+      const post = await getPostOwner(targetId);
+      if (!post) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+      if (Number(post.user_id) === req.userId) {
+        return fail(res, 400, 'VALIDATION', 'You cannot report your own post');
+      }
+    }
+    const existing = await query(
+      `SELECT id FROM reports
+       WHERE reporter_id = $1 AND target_type = $2 AND target_id = $3 AND status = 'open'`,
+      [req.userId, targetType, targetId]
+    );
+    if (existing.rows.length > 0) {
+      return fail(res, 409, 'DUPLICATE_REPORT', 'You already reported this; it is waiting for review');
+    }
+    const { rows } = await query(
+      `INSERT INTO reports (reporter_id, target_type, target_id, reason, note)
+       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+      [req.userId, targetType, targetId, reason, note || null]
+    );
+    const row = rows[0];
+    return res.status(201).json({
+      report: {
+        id: Number(row.id), targetType: row.target_type, targetId: Number(row.target_id),
+        reason: row.reason, note: row.note || null, status: row.status,
+        createdAt: row.created_at,
+      },
+    });
   }));
 
   // ---------- Admin API (every endpoint: auth + requireAdmin) ----------
@@ -1698,6 +3436,8 @@ async function createApp(options = {}) {
       followersCount: Number(row.followers_count || 0),
       isAdmin: isAdminUser(row),
       isEnvAdmin: isEnvAdmin(row),
+      verified: isVerifiedUser(row),
+      verifiedUntil: row.verified_until ? new Date(row.verified_until).toISOString() : null,
       banned: Boolean(row.banned),
     };
   }
@@ -1716,6 +3456,7 @@ async function createApp(options = {}) {
       users, bannedUsers, admins, posts, reels, groups,
       messages, groupMessages, activeStories, mediaFiles, mediaBytes,
       newUsersToday, newUsers7d,
+      verifiedUsers, pendingPayments, openReports, musicTracks,
     ] = await Promise.all([
       countOf('SELECT COUNT(*) AS c FROM users'),
       countOf('SELECT COUNT(*) AS c FROM users WHERE banned = true'),
@@ -1734,6 +3475,15 @@ async function createApp(options = {}) {
       countOf('SELECT COALESCE(SUM(octet_length(data)), 0) AS c FROM media'),
       countOf('SELECT COUNT(*) AS c FROM users WHERE created_at >= $1', [todayStart.toISOString()]),
       countOf('SELECT COUNT(*) AS c FROM users WHERE created_at >= $1', [weekAgo.toISOString()]),
+      countOf(
+        `SELECT COUNT(*) AS c FROM users
+         WHERE verified_until > now() OR is_admin = true
+            OR ($1 <> '' AND lower(username) = $1)`,
+        [envName]
+      ),
+      countOf("SELECT COUNT(*) AS c FROM payment_requests WHERE status = 'pending'"),
+      countOf("SELECT COUNT(*) AS c FROM reports WHERE status = 'open'"),
+      countOf('SELECT COUNT(*) AS c FROM music_tracks WHERE owner_id IS NULL'),
     ]);
     return res.json({
       stats: {
@@ -1751,6 +3501,10 @@ async function createApp(options = {}) {
         mediaBytes,
         newUsersToday,
         newUsers7d,
+        verifiedUsers,
+        pendingPayments,
+        openReports,
+        musicTracks,
       },
     });
   }));
@@ -1814,7 +3568,10 @@ async function createApp(options = {}) {
        WHERE id = $2 RETURNING *`,
       [req.body.banned, target.id]
     );
-    if (req.body.banned) disconnectUser(target.id);
+    if (req.body.banned) {
+      await revokeSessions(target.id);
+      disconnectUser(target.id);
+    }
     return res.json({ ok: true, user: adminUserShape(rows[0]) });
   }));
 
@@ -1858,6 +3615,7 @@ async function createApp(options = {}) {
       [passwordHash, target.id]
     );
     await query('DELETE FROM password_resets WHERE user_id = $1', [target.id]);
+    await revokeSessions(target.id);
     disconnectUser(target.id);
     return res.json({
       ok: true,
@@ -1907,10 +3665,14 @@ async function createApp(options = {}) {
     const { rows } = await query(
       `SELECT p.*, u.name AS author_name, u.username AS author_username,
          u.avatar_url AS author_avatar_url,
+         u.is_admin AS author_is_admin, u.verified_until AS author_verified_until,
+         mt.title AS music_title, mt.artist AS music_artist,
+         mt.access_token AS music_access_token,
          COALESCE(lc.c, 0) AS likes_count,
          COALESCE(cc.c, 0) AS comments_count
        FROM posts p
        JOIN users u ON u.id = p.user_id
+       LEFT JOIN music_tracks mt ON mt.id = p.music_id
        LEFT JOIN (SELECT post_id, COUNT(*) AS c FROM likes GROUP BY post_id) lc ON lc.post_id = p.id
        LEFT JOIN (SELECT post_id, COUNT(*) AS c FROM comments GROUP BY post_id) cc ON cc.post_id = p.id
        ${where}
@@ -1927,6 +3689,13 @@ async function createApp(options = {}) {
         imageUrl: r.image_url || null,
         videoUrl: r.video_url || null,
         mediaId: r.media_id ? Number(r.media_id) : null,
+        privacy: r.privacy || 'public',
+        music: r.music_id && r.music_title
+          ? {
+            id: Number(r.music_id), title: r.music_title, artist: r.music_artist || '',
+            streamUrl: `/api/music/${Number(r.music_id)}/stream?t=${r.music_access_token}`,
+          }
+          : null,
         likesCount: Number(r.likes_count || 0),
         commentsCount: Number(r.comments_count || 0),
         viewsCount: Number(r.views_count || 0),
@@ -1936,6 +3705,10 @@ async function createApp(options = {}) {
           name: r.author_name,
           username: r.author_username,
           avatarUrl: r.author_avatar_url || null,
+          verified: isVerifiedUser({
+            username: r.author_username, is_admin: r.author_is_admin,
+            verified_until: r.author_verified_until,
+          }),
         },
       })),
       total,
@@ -2010,6 +3783,322 @@ async function createApp(options = {}) {
     return res.json({ ok: true, deletedGroupId: groupId });
   }));
 
+  // ---------- Admin: subscription payments ----------
+  app.get('/api/admin/payments', auth, requireAdmin, wrap(async (req, res) => {
+    const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    if (status && !['pending', 'approved', 'rejected'].includes(status)) {
+      return fail(res, 400, 'VALIDATION', "status must be 'pending', 'approved' or 'rejected'");
+    }
+    const { limit, offset } = adminPagination(req);
+    const where = status ? 'WHERE pr.status = $1' : '';
+    const total = await countOf(
+      `SELECT COUNT(*) AS c FROM payment_requests pr ${where}`,
+      status ? [status] : []
+    );
+    const params = status ? [status, limit, offset] : [limit, offset];
+    const limitIdx = status ? 2 : 1;
+    const { rows } = await query(
+      `SELECT pr.*, u.name AS user_name, u.username AS user_username,
+         u.email AS user_email, u.avatar_url AS user_avatar_url,
+         u.is_admin AS user_is_admin, u.verified_until AS user_verified_until
+       FROM payment_requests pr JOIN users u ON u.id = pr.user_id
+       ${where}
+       ORDER BY (CASE WHEN pr.status = 'pending' THEN 0 ELSE 1 END),
+         pr.created_at DESC, pr.id DESC
+       LIMIT $${limitIdx} OFFSET $${limitIdx + 1}`,
+      params
+    );
+    return res.json({
+      payments: rows.map((r) => ({
+        ...publicPayment(r),
+        user: {
+          id: Number(r.user_id), name: r.user_name, username: r.user_username,
+          email: r.user_email, avatarUrl: r.user_avatar_url || null,
+          verified: isVerifiedUser({
+            username: r.user_username, is_admin: r.user_is_admin,
+            verified_until: r.user_verified_until,
+          }),
+          verifiedUntil: r.user_verified_until
+            ? new Date(r.user_verified_until).toISOString() : null,
+        },
+      })),
+      total,
+      limit,
+      offset,
+    });
+  }));
+
+  async function adminPendingPayment(req, res) {
+    const paymentId = parseId(req.params.id);
+    if (!paymentId) {
+      fail(res, 400, 'VALIDATION', 'Invalid payment id');
+      return null;
+    }
+    const { rows } = await query('SELECT * FROM payment_requests WHERE id = $1', [paymentId]);
+    if (!rows[0]) {
+      fail(res, 404, 'NOT_FOUND', 'Payment request not found');
+      return null;
+    }
+    if (rows[0].status !== 'pending') {
+      fail(res, 409, 'ALREADY_REVIEWED', 'This payment request was already reviewed');
+      return null;
+    }
+    return rows[0];
+  }
+
+  app.post('/api/admin/payments/:id/approve', auth, requireAdmin, wrap(async (req, res) => {
+    const payment = await adminPendingPayment(req, res);
+    if (!payment) return undefined;
+    const user = await getUserById(payment.user_id);
+    if (!user) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    // 30 days from now, or stacked on the current expiry when renewing.
+    const currentUntil = user.verified_until
+      ? new Date(user.verified_until).getTime() : 0;
+    const verifiedUntil = new Date(
+      Math.max(Date.now(), currentUntil) + 30 * 24 * 60 * 60 * 1000
+    ).toISOString();
+    await query('UPDATE users SET verified_until = $1 WHERE id = $2', [verifiedUntil, user.id]);
+    const { rows } = await query(
+      `UPDATE payment_requests
+       SET status = 'approved', reviewed_at = now(), reviewed_by = $1
+       WHERE id = $2 RETURNING *`,
+      [req.userId, payment.id]
+    );
+    await notify(user.id, req.userId, 'subscription', null, null, null, {
+      allowSelf: true,
+      title: 'Blue tick activated',
+      body: 'Your Rivo blue tick is active for 30 days. Thank you for subscribing.',
+      text: 'Blue tick activated\nYour Rivo blue tick is active for 30 days. Thank you for subscribing.',
+    });
+    return res.json({
+      ok: true,
+      payment: publicPayment(rows[0]),
+      user: { id: Number(user.id), username: user.username, verified: true, verifiedUntil },
+    });
+  }));
+
+  app.post('/api/admin/payments/:id/reject', auth, requireAdmin, wrap(async (req, res) => {
+    const note = typeof req.body.note === 'string' ? req.body.note.trim() : '';
+    if (note.length > 500) return fail(res, 400, 'VALIDATION', 'note must be at most 500 characters');
+    const payment = await adminPendingPayment(req, res);
+    if (!payment) return undefined;
+    const { rows } = await query(
+      `UPDATE payment_requests
+       SET status = 'rejected', note = $1, reviewed_at = now(), reviewed_by = $2
+       WHERE id = $3 RETURNING *`,
+      [note || null, req.userId, payment.id]
+    );
+    const body = note
+      ? `Your blue-tick payment could not be verified: ${note}`
+      : 'Your blue-tick payment could not be verified. Please check the transaction ID and try again.';
+    await notify(payment.user_id, req.userId, 'subscription', null, null, null, {
+      allowSelf: true,
+      title: 'Blue tick payment not verified',
+      body,
+      text: `Blue tick payment not verified\n${body}`,
+    });
+    return res.json({ ok: true, payment: publicPayment(rows[0]) });
+  }));
+
+  // ---------- Admin: reports ----------
+  app.get('/api/admin/reports', auth, requireAdmin, wrap(async (req, res) => {
+    const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    if (status && !['open', 'dismissed'].includes(status)) {
+      return fail(res, 400, 'VALIDATION', "status must be 'open' or 'dismissed'");
+    }
+    const { limit, offset } = adminPagination(req);
+    const where = status ? 'WHERE r.status = $1' : '';
+    const total = await countOf(`SELECT COUNT(*) AS c FROM reports r ${where}`, status ? [status] : []);
+    const params = status ? [status, limit, offset] : [limit, offset];
+    const limitIdx = status ? 2 : 1;
+    const { rows } = await query(
+      `SELECT r.*, u.name AS reporter_name, u.username AS reporter_username,
+         u.avatar_url AS reporter_avatar_url,
+         u.is_admin AS reporter_is_admin, u.verified_until AS reporter_verified_until
+       FROM reports r JOIN users u ON u.id = r.reporter_id
+       ${where}
+       ORDER BY (CASE WHEN r.status = 'open' THEN 0 ELSE 1 END),
+         r.created_at DESC, r.id DESC
+       LIMIT $${limitIdx} OFFSET $${limitIdx + 1}`,
+      params
+    );
+    const reports = [];
+    for (const r of rows) {
+      let target = null;
+      if (r.target_type === 'user') {
+        const targetUser = await getUserById(r.target_id);
+        if (targetUser) {
+          target = {
+            type: 'user', id: Number(targetUser.id), name: targetUser.name,
+            username: targetUser.username, avatarUrl: targetUser.avatar_url || null,
+            verified: isVerifiedUser(targetUser), banned: Boolean(targetUser.banned),
+          };
+        }
+      } else {
+        const post = await query(
+          `SELECT p.id, p.caption, p.media_type, p.privacy, p.image_url, p.user_id,
+             u.username AS author_username, u.name AS author_name
+           FROM posts p JOIN users u ON u.id = p.user_id WHERE p.id = $1`,
+          [r.target_id]
+        );
+        if (post.rows[0]) {
+          target = {
+            type: 'post', id: Number(post.rows[0].id), caption: post.rows[0].caption || '',
+            mediaType: post.rows[0].media_type, privacy: post.rows[0].privacy || 'public',
+            imageUrl: post.rows[0].image_url || null,
+            author: {
+              id: Number(post.rows[0].user_id), name: post.rows[0].author_name,
+              username: post.rows[0].author_username,
+            },
+          };
+        }
+      }
+      reports.push({
+        id: Number(r.id),
+        targetType: r.target_type,
+        targetId: Number(r.target_id),
+        reason: r.reason,
+        note: r.note || null,
+        status: r.status,
+        createdAt: r.created_at,
+        reporter: {
+          id: Number(r.reporter_id), name: r.reporter_name, username: r.reporter_username,
+          avatarUrl: r.reporter_avatar_url || null,
+          verified: isVerifiedUser({
+            username: r.reporter_username, is_admin: r.reporter_is_admin,
+            verified_until: r.reporter_verified_until,
+          }),
+        },
+        target,
+      });
+    }
+    return res.json({ reports, total, limit, offset });
+  }));
+
+  app.post('/api/admin/reports/:id/dismiss', auth, requireAdmin, wrap(async (req, res) => {
+    const reportId = parseId(req.params.id);
+    if (!reportId) return fail(res, 400, 'VALIDATION', 'Invalid report id');
+    const { rows } = await query(
+      `UPDATE reports SET status = 'dismissed', reviewed_at = now(), reviewed_by = $1
+       WHERE id = $2 RETURNING *`,
+      [req.userId, reportId]
+    );
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Report not found');
+    return res.json({
+      ok: true,
+      report: {
+        id: Number(rows[0].id), targetType: rows[0].target_type,
+        targetId: Number(rows[0].target_id), reason: rows[0].reason,
+        status: rows[0].status,
+      },
+    });
+  }));
+
+  // ---------- Admin: music library ----------
+  app.get('/api/admin/music', auth, requireAdmin, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT id, owner_id, title, artist, mime_type, size_bytes, access_token, licence, created_at
+       FROM music_tracks WHERE owner_id IS NULL
+       ORDER BY title ASC, id ASC LIMIT 200`
+    );
+    return res.json({
+      tracks: rows.map((r) => ({
+        ...publicTrack(r, req.userId),
+        mimeType: r.mime_type,
+        sizeBytes: Number(r.size_bytes),
+        licence: r.licence || null,
+        createdAt: r.created_at,
+      })),
+    });
+  }));
+
+  app.post('/api/admin/music', auth, requireAdmin, wrap(async (req, res) => {
+    const licence = typeof req.body.licence === 'string' ? req.body.licence.trim() : '';
+    if (licence.length < 1 || licence.length > 500) {
+      return fail(res, 400, 'VALIDATION', 'licence is required (where this track may legally be used)');
+    }
+    const parsed = parseMusicUpload(req.body);
+    if (parsed.error) return fail(res, parsed.status, parsed.code, parsed.error);
+    const row = await insertMusicTrack({ ownerId: null, ...parsed, licence });
+    return res.status(201).json({
+      track: {
+        ...publicTrack(row, req.userId),
+        mimeType: row.mime_type, sizeBytes: Number(row.size_bytes), licence: row.licence,
+      },
+    });
+  }));
+
+  app.delete('/api/admin/music/:id', auth, requireAdmin, wrap(async (req, res) => {
+    const trackId = parseId(req.params.id);
+    if (!trackId) return fail(res, 400, 'VALIDATION', 'Invalid track id');
+    const { rows } = await query('DELETE FROM music_tracks WHERE id = $1 RETURNING id', [trackId]);
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Track not found');
+    return res.json({ ok: true, deletedTrackId: trackId });
+  }));
+
+  // ---------- Admin: settings ----------
+  app.get('/api/admin/settings', auth, requireAdmin, wrap(async (req, res) => {
+    const settings = await getSettings();
+    return res.json({ settings, ...settings });
+  }));
+
+  app.patch('/api/admin/settings', auth, requireAdmin, wrap(async (req, res) => {
+    const updates = {};
+    const body = req.body || {};
+    if (body.subscriptionPrice !== undefined) {
+      const price = Number(body.subscriptionPrice);
+      if (!Number.isFinite(price) || price < 0 || price > 100000) {
+        return fail(res, 400, 'VALIDATION', 'subscriptionPrice must be a number between 0 and 100000');
+      }
+      updates.subscriptionPrice = Math.round(price);
+    }
+    for (const key of ['paymentBkash', 'paymentNagad']) {
+      if (body[key] !== undefined) {
+        const value = typeof body[key] === 'string' ? body[key].trim() : null;
+        if (value === null || value.length > 30) {
+          return fail(res, 400, 'VALIDATION', `${key} must be at most 30 characters`);
+        }
+        updates[key] = value;
+      }
+    }
+    if (body.latestVersionCode !== undefined) {
+      const code = Number(body.latestVersionCode);
+      if (!Number.isInteger(code) || code < 1 || code > 1000000) {
+        return fail(res, 400, 'VALIDATION', 'latestVersionCode must be a positive integer');
+      }
+      updates.latestVersionCode = code;
+    }
+    if (body.latestVersionName !== undefined) {
+      const value = typeof body.latestVersionName === 'string' ? body.latestVersionName.trim() : null;
+      if (!value || value.length > 30) {
+        return fail(res, 400, 'VALIDATION', 'latestVersionName must be 1-30 characters');
+      }
+      updates.latestVersionName = value;
+    }
+    if (body.apkUrl !== undefined) {
+      const value = typeof body.apkUrl === 'string' ? body.apkUrl.trim() : null;
+      if (value === null || (value !== '' && !isValidHttpUrl(value))) {
+        return fail(res, 400, 'VALIDATION', 'apkUrl must be empty or an http(s) URL');
+      }
+      updates.apkUrl = value;
+    }
+    if (body.releaseNotes !== undefined) {
+      const value = typeof body.releaseNotes === 'string' ? body.releaseNotes.trim() : null;
+      if (value === null || value.length > 2000) {
+        return fail(res, 400, 'VALIDATION', 'releaseNotes must be at most 2000 characters');
+      }
+      updates.releaseNotes = value;
+    }
+    if (body.forceUpdate !== undefined) {
+      if (typeof body.forceUpdate !== 'boolean') {
+        return fail(res, 400, 'VALIDATION', 'forceUpdate must be true or false');
+      }
+      updates.forceUpdate = body.forceUpdate;
+    }
+    const settings = await saveSettings(updates);
+    return res.json({ settings, ...settings });
+  }));
+
   app.post('/api/admin/announcement', auth, requireAdmin, wrap(async (req, res) => {
     const title = typeof req.body.title === 'string' ? req.body.title.trim() : '';
     const body = typeof req.body.body === 'string' ? req.body.body.trim() : '';
@@ -2056,7 +4145,7 @@ async function createApp(options = {}) {
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
     if (err && err.type === 'entity.too.large') {
-      return fail(res, 413, 'TOO_LARGE', 'Request body too large (videos are capped at 12 MB; use a smaller file)');
+      return fail(res, 413, 'TOO_LARGE', 'Request body too large (videos are capped at 12 MB, 25 MB for blue-tick subscribers; use a smaller file)');
     }
     if (err && err.type === 'entity.parse.failed') {
       return fail(res, 400, 'BAD_JSON', 'Request body is not valid JSON');
@@ -2074,10 +4163,13 @@ async function createApp(options = {}) {
           ? socket.handshake.headers.authorization.slice(7)
           : null);
       if (!token) return next(new Error('Missing auth token'));
-      // Same ban / token_version enforcement as the REST auth.
+      // Same ban / token_version / session enforcement as REST auth.
       const result = await authenticateToken(token);
       if (!result.user) return next(new Error(result.message));
       socket.data.userId = Number(result.user.id);
+      socket.data.sessionId = result.sessionId || null;
+      // Cached caller identity so call:invite needs no extra lookup.
+      socket.data.brief = briefUser(result.user);
       return next();
     } catch (err) {
       return next(err);
@@ -2098,6 +4190,9 @@ async function createApp(options = {}) {
         if (text.length < 1 || text.length > 2000) throw new Error('text must be 1-2000 characters');
         const recipient = await getUserById(recipientId);
         if (!recipient) throw new Error('Recipient not found');
+        if (await isBlockedEither(userId, recipientId)) {
+          throw new Error('You cannot message this user');
+        }
         const message = await sendMessage(userId, recipientId, text);
         if (typeof ack === 'function') ack({ ok: true, message });
       } catch (err) {
@@ -2183,14 +4278,26 @@ async function createApp(options = {}) {
         if (kind !== 'voice' && kind !== 'video') {
           return callError(ack, 'VALIDATION', "kind must be 'voice' or 'video'");
         }
-        const [caller, callee] = await Promise.all([getUserById(userId), getUserById(toUserId)]);
+        // One lean lookup: callee identity + block flag together.
+        // Caller identity is cached on the socket at connect time.
+        const { rows: calleeRows } = await query(
+          `SELECT u.*,
+             (u.id IN (SELECT blocked_id FROM blocks WHERE blocker_id = $1)
+              OR u.id IN (SELECT blocker_id FROM blocks WHERE blocked_id = $1)) AS blocked_either
+           FROM users u WHERE u.id = $2`,
+          [userId, toUserId]
+        );
+        const callee = calleeRows[0];
         if (!callee) return callError(ack, 'NOT_FOUND', 'User not found');
+        if (callee.blocked_either) {
+          return callError(ack, 'BLOCKED', 'You cannot call this user');
+        }
 
         const callId = crypto.randomUUID();
 
         // Busy: recipient (or the caller) is already in a ringing/active call.
         if (activeCallByUser.has(toUserId) || activeCallByUser.has(userId)) {
-          await insertCallRow(userId, toUserId, kind, 'busy', true);
+          insertCallRow(userId, toUserId, kind, 'busy', true); // history, off the hot path
           socket.emit('call:busy', { callId, toUserId, kind });
           if (typeof ack === 'function') ack({ ok: false, code: 'BUSY', callId, toUserId, kind });
           return undefined;
@@ -2198,7 +4305,7 @@ async function createApp(options = {}) {
 
         // Offline: no live socket for the recipient; record as missed.
         if (!isUserOnline(toUserId)) {
-          await insertCallRow(userId, toUserId, kind, 'missed', true);
+          insertCallRow(userId, toUserId, kind, 'missed', true); // history, off the hot path
           socket.emit('call:offline', { callId, toUserId, kind });
           if (typeof ack === 'function') ack({ ok: false, code: 'OFFLINE', callId, toUserId, kind });
           return undefined;
@@ -2213,7 +4320,7 @@ async function createApp(options = {}) {
           kind,
           state: 'ringing',
           startedAt: new Date().toISOString(),
-          callerInfo: briefUser(caller),
+          callerInfo: socket.data.brief || { id: userId }, 
           calleeInfo: briefUser(callee),
           dbId: null,
           dbPromise: null,
@@ -2221,15 +4328,11 @@ async function createApp(options = {}) {
         activeCalls.set(callId, call);
         activeCallByUser.set(userId, callId);
         activeCallByUser.set(toUserId, callId);
+        // History write runs in the background: ringing must not wait
+        // on the database. updateCallRow awaits dbPromise when the
+        // call state changes, so history stays consistent.
         call.dbPromise = insertCallRow(userId, toUserId, kind, 'ringing')
           .then((id) => { call.dbId = id; return id; });
-        await call.dbPromise;
-
-        // The callee may have disconnected (ending the call) meanwhile.
-        if (!activeCalls.has(callId)) {
-          if (typeof ack === 'function') ack({ ok: false, code: 'ENDED', callId, toUserId, kind });
-          return undefined;
-        }
 
         io.to(`user:${toUserId}`).emit('call:incoming', {
           callId,
@@ -2261,8 +4364,8 @@ async function createApp(options = {}) {
       }
       call.state = 'accepted';
       call.acceptedAt = new Date().toISOString();
-      await updateCallRow(call, 'accepted');
       io.to(`user:${call.callerId}`).emit('call:accepted', callPayload(call, userId));
+      await updateCallRow(call, 'accepted');
       if (typeof ack === 'function') ack({ ok: true, callId: call.callId, state: 'accepted' });
     });
 
@@ -2278,8 +4381,8 @@ async function createApp(options = {}) {
         return;
       }
       cleanupCall(call);
-      await updateCallRow(call, 'rejected', true);
       io.to(`user:${call.callerId}`).emit('call:rejected', callPayload(call, userId));
+      await updateCallRow(call, 'rejected', true);
       if (typeof ack === 'function') ack({ ok: true, callId: call.callId, state: 'rejected' });
     });
 
@@ -2289,11 +4392,11 @@ async function createApp(options = {}) {
       const otherId = userId === call.callerId ? call.calleeId : call.callerId;
       const wasRinging = call.state === 'ringing';
       cleanupCall(call);
-      await updateCallRow(call, wasRinging ? 'missed' : 'ended', true);
       io.to(`user:${otherId}`).emit(
         'call:ended',
         callPayload(call, userId, { reason: wasRinging ? 'cancelled' : 'ended' })
       );
+      await updateCallRow(call, wasRinging ? 'missed' : 'ended', true);
       if (typeof ack === 'function') ack({ ok: true, callId: call.callId, state: 'ended' });
     });
 

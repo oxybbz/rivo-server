@@ -258,6 +258,141 @@ const MIGRATIONS_SQL = `
       attempts INTEGER NOT NULL DEFAULT 0,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
+
+    -- v2.5 additions. Same additive rules: new tables + new nullable /
+    -- defaulted columns only. Existing posts/stories become 'public'
+    -- (what they effectively were), existing users are unverified
+    -- (verified_until NULL) unless admin / ADMIN_USERNAME.
+
+    -- Blue-tick subscription expiry. NULL = never subscribed.
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS verified_until TIMESTAMPTZ;
+
+    -- Music tracks. owner_id NULL = library track (added by an admin
+    -- with a licence note); non-NULL = that user's own upload, visible
+    -- only to them. data is the raw audio bytes (BYTEA), streamed with
+    -- the same unguessable-token + Range pattern as media. The library
+    -- ships EMPTY: no track is seeded without a verifiable licence.
+    CREATE TABLE IF NOT EXISTS music_tracks (
+      id SERIAL PRIMARY KEY,
+      owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      artist TEXT NOT NULL DEFAULT '',
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      access_token TEXT NOT NULL,
+      licence TEXT,
+      data BYTEA NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS idx_music_owner ON music_tracks(owner_id, created_at DESC);
+
+    -- Post/story privacy ('public' | 'followers' | 'private') and the
+    -- attached music track. music_tracks must exist before these FKs;
+    -- deleting a track detaches it from posts/stories (SET NULL).
+    ALTER TABLE posts ADD COLUMN IF NOT EXISTS privacy TEXT NOT NULL DEFAULT 'public';
+    ALTER TABLE posts ADD COLUMN IF NOT EXISTS music_id INTEGER REFERENCES music_tracks(id) ON DELETE SET NULL;
+    UPDATE posts SET privacy = 'public' WHERE privacy IS NULL;
+    ALTER TABLE stories ADD COLUMN IF NOT EXISTS privacy TEXT NOT NULL DEFAULT 'public';
+    ALTER TABLE stories ADD COLUMN IF NOT EXISTS music_id INTEGER REFERENCES music_tracks(id) ON DELETE SET NULL;
+    UPDATE stories SET privacy = 'public' WHERE privacy IS NULL;
+
+    -- Saved (bookmarked) posts.
+    CREATE TABLE IF NOT EXISTS saved_posts (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (user_id, post_id)
+    );
+
+    -- Key/value settings edited from the admin panel (subscription
+    -- price, bKash/Nagad numbers, latest app version, APK URL...).
+    -- Values are stored as text and typed in app.js; missing keys use
+    -- the documented defaults, so no seed rows are required.
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+
+    -- Manual blue-tick payment requests (bKash/Nagad, verified by an
+    -- admin against the transaction id). amount is the price snapshot
+    -- at request time. Duplicate-trxid and one-pending rules are
+    -- enforced in app.js (a partial unique index would also work on
+    -- real PostgreSQL, but the app-level check gives a clean 409).
+    CREATE TABLE IF NOT EXISTS payment_requests (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      method TEXT NOT NULL,
+      trxid TEXT NOT NULL,
+      sender_number TEXT NOT NULL,
+      amount INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      note TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      reviewed_at TIMESTAMPTZ,
+      reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_payments_status ON payment_requests(status, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_payments_user ON payment_requests(user_id, created_at DESC);
+
+    -- User reports against a post or a user. target_id has no FK
+    -- because it points at two different tables; the admin list
+    -- resolves it and tolerates a since-deleted target.
+    CREATE TABLE IF NOT EXISTS reports (
+      id SERIAL PRIMARY KEY,
+      reporter_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      target_type TEXT NOT NULL,
+      target_id INTEGER NOT NULL,
+      reason TEXT NOT NULL,
+      note TEXT,
+      status TEXT NOT NULL DEFAULT 'open',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      reviewed_at TIMESTAMPTZ,
+      reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status, created_at DESC);
+
+    -- Blocks. Blocking also removes follows in both directions
+    -- (app.js); the row itself drives follow/message/call refusal and
+    -- feed/reels/search hiding.
+    CREATE TABLE IF NOT EXISTS blocks (
+      blocker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      blocked_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (blocker_id, blocked_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_blocks_blocked ON blocks(blocked_id);
+
+    -- Account security: login sessions + email two-step + alerts.
+    -- Existing users get login alerts ON and two-step OFF (opt-in).
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS login_alerts BOOLEAN NOT NULL DEFAULT true;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS two_step_email BOOLEAN NOT NULL DEFAULT false;
+    UPDATE users SET login_alerts = true WHERE login_alerts IS NULL;
+    UPDATE users SET two_step_email = false WHERE two_step_email IS NULL;
+
+    -- One row per login (JWT jti = id). Legacy tokens without a jti
+    -- have no row and keep working under the token_version rules.
+    CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      device_label TEXT NOT NULL DEFAULT 'Unknown device',
+      ip TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      last_active_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      revoked_at TIMESTAMPTZ
+    );
+    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, created_at DESC);
+
+    -- Email two-step login codes: same shape as password_resets
+    -- (hashed, short expiry, attempt counter), separate table so a
+    -- login code can never be used as a password-reset code.
+    CREATE TABLE IF NOT EXISTS login_codes (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      code_hash TEXT NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
 `;
 
 async function applyMigrations(query) {
