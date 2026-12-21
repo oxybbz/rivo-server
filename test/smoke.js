@@ -1877,10 +1877,19 @@ async function main() {
       && pageHtml.includes('eve.jpg'));
     check('public profile hides private posts',
       !pageHtml.includes('eve secret private') && !pageHtml.includes('eve-priv.jpg'));
-    check('public profile has cover banner + glass stat cells (ghost fallback)',
-      pageHtml.includes('class="cover cover-ghost"')
-      && pageHtml.includes('class="stat-cell"')
-      && pageHtml.includes('class="profile-body"'));
+    check('public profile is reference-style card (checker cover, avatar, follow, stats)',
+      pageHtml.includes('class="pcard"')
+      && pageHtml.includes('class="pcover pcover-checker"')
+      && pageHtml.includes('class="cover-ghost-mark" src="/logo.png"')
+      && pageHtml.includes('class="pavatar-fallback"')
+      && pageHtml.includes('class="follow-btn" href="/u/evev25">Follow in Rivo app</a>')
+      && pageHtml.includes('class="pstats"')
+      && pageHtml.includes('<b>1</b>Posts')
+      && pageHtml.includes('Following') && pageHtml.includes('Followers')
+      && pageHtml.includes('Open in Rivo app')
+      && pageHtml.includes('href="/download">Download Rivo</a>')
+      && pageHtml.includes('body class="profile-page"')
+      && pageHtml.includes('class="brand" href="/"><img src="/logo.png"'));
     await req('PATCH', '/api/me', {
       token: eve.token, body: { coverUrl: 'https://example.com/eve-cover.jpg' },
     });
