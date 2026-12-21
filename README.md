@@ -1,0 +1,217 @@
+# Rivo Server
+
+Backend for **Rivo**, the Instagram-like Android social app. Real multi-user
+accounts, profiles, follows, posts, reels, stories, likes, comments,
+realtime chat, notifications, and voice/video call signaling (WebRTC).
+
+- **Stack:** Node.js + Express + Socket.io (realtime chat) + JWT auth +
+  bcrypt password hashing (`bcryptjs`) + PostgreSQL (`pg`)
+- **Login:** email + password (primary) **and** Google ID-token login
+  (`POST /api/auth/google`, verified server-side with `google-auth-library`).
+  Google login is ready in code but **not live** until a Google Cloud OAuth
+  client ID is created and set as `GOOGLE_CLIENT_ID` (see below).
+- **API reference:** [API.md](API.md)
+
+## Run locally
+
+```bash
+cd rivo-server
+npm install
+cp .env.example .env   # then edit .env: set a long random JWT_SECRET
+npm start              # http://localhost:3000  (GET /health to check)
+npm test               # smoke test: boots locally, exercises the whole API
+```
+
+With no `DATABASE_URL` set, the server uses **pg-mem**, an in-memory
+emulation of Postgres, running the exact same SQL. That is only for local
+development and tests: **all data is lost when the process stops.** Set
+`DATABASE_URL` to a real Postgres for anything real.
+
+## Environment variables
+
+See [.env.example](.env.example). Summary:
+
+| Variable | Required | Notes |
+|---|---|---|
+| `PORT` | no | Default 3000. Render sets it automatically. |
+| `JWT_SECRET` | **yes in production** | Long random secret signing login tokens. Server refuses to start in production without it. |
+| `JWT_EXPIRES_IN` | no | Default `7d`. |
+| `DATABASE_URL` | for real data | Postgres connection string (Neon). Empty = in-memory local fallback. |
+| `GOOGLE_CLIENT_ID` | for Google login | OAuth 2.0 Web client ID; comma-separate multiple IDs. Empty = Google endpoint returns 503. |
+| `CORS_ORIGIN` | no | Comma-separated origins, or `*` (default). Restrict if a website client is added. |
+| `STUN_URL` | no | Comma-separated STUN URLs for calls. Default: public Google STUN. |
+| `TURN_URL` | no (recommended for calls) | Comma-separated TURN URLs, e.g. `turn:host:3478`. Empty = STUN only (see calls section). |
+| `TURN_USERNAME` / `TURN_CREDENTIAL` | with `TURN_URL` | TURN credentials, served to logged-in users via `GET /api/calls/ice-servers`. |
+| `NODE_ENV` | no | Set `production` when deployed. |
+
+Never commit a real `.env`. `.gitignore` already excludes it.
+
+## Deploy free: Render (web service) + Neon (Postgres)
+
+Nothing here creates accounts for you — these steps are for the app owner to
+do/decide later. No deployment has been made from this folder.
+
+### 1. Neon free Postgres (database)
+
+1. Create a free Neon account and a new project (e.g. `rivo`).
+2. Copy the connection string (it looks like
+   `postgresql://user:password@ep-....neon.tech/neondb?sslmode=require`).
+   That is your `DATABASE_URL`. Keep it secret.
+3. Tables are created automatically on first server start
+   (`CREATE TABLE IF NOT EXISTS` in `src/db.js`) — no migration step needed
+   for v1.
+
+### 2. Render free web service (server)
+
+1. Put this `rivo-server` folder in a GitHub repo.
+2. On Render: **New → Web Service**, connect the repo, root directory =
+   the folder containing `package.json` (if the repo root is `rivo-server`,
+   leave it blank).
+3. Runtime: **Node**. Build command: `npm install`.
+   Start command: `npm start`. Instance type: **Free**.
+4. Environment variables: `DATABASE_URL` (from Neon), `JWT_SECRET` (long
+   random), `NODE_ENV=production`, and later `GOOGLE_CLIENT_ID`.
+   Do not set `PORT` — Render provides it.
+5. Deploy, then open `https://<your-service>.onrender.com/health` — it
+   should return `{"ok":true,...,"db":"postgres"}`.
+6. Point the Android app's API base URL at that `https://...onrender.com`
+   address (app wiring is a separate step; see API.md).
+
+### What the free tiers mean in practice
+
+- **Render free web service sleeps.** It spins down after ~15 minutes with
+  no traffic; the next request (or Socket.io connection) wakes it, taking
+  **about a minute**. So the first app open after a quiet period will feel
+  slow/loading, then it's fast. Realtime chat only works while it's awake;
+  messages are stored in the database either way, so nothing is lost.
+- **Render free hours are shared per workspace:** 750 free instance-hours
+  per month for the whole workspace. One always-awake service uses up to
+  ~744h/month, so keeping Rivo **plus other free services** awake 24/7 in
+  the same workspace will exhaust the hours and Render suspends free
+  services until the next month. Options: let Rivo sleep when idle
+  (recommended on free), use a separate workspace, or upgrade the service.
+- **Do not use Render's free Postgres for Rivo:** it expires 30 days after
+  creation. That's why the database goes on Neon instead.
+- **Neon free Postgres:** 1 GB storage per project, 100 CU-hours of compute
+  and 5 GB network transfer per month; compute scales to zero after
+  5 minutes idle and wakes in well under a second on the next query. If the
+  monthly compute/transfer allowance runs out, the database pauses until
+  the next month. 1 GB fills up fast if post images are stored as base64 in
+  the database (see Limitations) — use image URLs / object storage as the
+  app grows.
+- Free-tier limits change over time; re-check Render/Neon pricing pages
+  before relying on these numbers.
+
+## Google login setup (later, owner action)
+
+Email + password works today with no setup. For "Continue with Google":
+
+1. In Google Cloud Console, create a project, configure the OAuth consent
+   screen, and create an **OAuth 2.0 Web client ID**. Put that ID in the
+   server's `GOOGLE_CLIENT_ID` env var (the server verifies ID tokens
+   against it). Also create an **Android OAuth client** with the app package
+   name (`com.rivo.app`) and the signing certificate SHA-1.
+2. In the Android app, use **native** Google Sign-In (Credential Manager /
+   Play services) to get an ID token, then `POST /api/auth/google`
+   `{"idToken": "..."}`. The server verifies it, creates-or-links the user
+   (by Google account, else by verified email; auto-generates a username for
+   new users), and returns the same JWT as email login.
+3. **Google blocks OAuth inside WebViews**, so the current WebView demo app
+   cannot do Google sign-in in-page — the native sign-in step has to be
+   added on the Android side and pass the ID token to this API.
+4. Until step 1 is done, `POST /api/auth/google` returns
+   `503 GOOGLE_NOT_CONFIGURED` and email+password remains the way in.
+
+## Voice/video calls (WebRTC)
+
+Calls work over Wi-Fi and mobile data. The **media itself is peer-to-peer**
+(WebRTC in the Android app) — this server only does **signaling** over the
+existing authenticated Socket.io connection (`call:invite`, `call:incoming`,
+`call:accept`, `call:reject`, `call:end`, `call:signal` for SDP/ICE,
+`call:busy`/`call:offline`; full contract in [API.md](API.md)) and stores
+call history (`GET /api/calls`). No extra account or paid service is needed
+to deploy or test this, and it does not block deployment.
+
+**STUN vs TURN — read this before promising calls work everywhere:**
+
+- The app gets its ICE servers from `GET /api/calls/ice-servers` (auth
+  required). Out of the box that returns public Google **STUN** only.
+- STUN is enough on most home Wi-Fi, but **STUN alone is not enough on some
+  mobile networks**: carriers using CGNAT / symmetric NAT can block direct
+  peer-to-peer paths, and those calls will ring but never connect (or fail
+  to connect) without a **TURN** relay. This is a network limitation, not
+  an app bug.
+- To fix it, set `TURN_URL` + `TURN_USERNAME` + `TURN_CREDENTIAL` in the
+  server environment (e.g. on Render) — no code change needed; the
+  endpoint then includes TURN alongside STUN.
+- **Free TURN options are limited:** free tiers from TURN providers
+  typically cap relay bandwidth/users and can change or disappear, and
+  relayed video eats bandwidth fast, so a free allowance may only cover
+  light testing. Self-hosting coturn is possible later but needs its own
+  server (it cannot run on Render's free web service). Budget/choose a
+  provider when real users arrive; until then calls are best-effort,
+  especially between two phones on mobile data.
+- TURN credentials returned by the endpoint are visible to any logged-in
+  user (WebRTC needs them on the device). Prefer short-lived/ephemeral
+  TURN credentials from your provider if offered, and rotate static ones
+  if abused.
+- Calls only ring a recipient who is **currently connected** (app open /
+  socket live). There is no push-notification wake-up yet (see
+  Limitations), so a closed app shows as `call:offline` and the attempt is
+  recorded as a missed call in history.
+- Active-call state is **in memory on the single server instance** (like
+  the Socket.io rooms): a server restart drops ringing/active calls, and
+  scaling to multiple instances needs the Socket.io Redis adapter plus
+  shared call state. Call *history* is in Postgres and survives restarts.
+
+## Security basics included
+
+- Passwords hashed with bcrypt (cost 12), never stored or returned in plain
+  text; login errors don't reveal whether an email exists.
+- JWT auth (7-day expiry by default) on every endpoint except register,
+  login, Google login and health; Socket.io connections require the same JWT.
+- Rate limiting on auth endpoints (30 / 15 min / IP) and the API overall.
+- Helmet security headers, configurable CORS, input validation on every
+  field, request body capped at 3 MB, image values size-capped.
+- Parameterized SQL everywhere (no string-built queries with user input).
+- Google ID tokens verified server-side against `GOOGLE_CLIENT_ID`;
+  unverified Google emails are rejected.
+
+## Limitations / next steps (not in v1)
+
+- **No media storage:** post/story images are URLs or small base64 strings
+  stored in Postgres. Fine to start; move to object storage (e.g. Cloudflare
+  R2 / S3 / Neon object storage) + CDN before many users. Reel `videoUrl`
+  must already be hosted somewhere.
+- **No password reset / email verification** (needs an email sender),
+  no account deletion endpoint, no block/report/moderation tools — add
+  before a public launch.
+- **No push notifications** (Firebase Cloud Messaging) — notifications are
+  in-app + realtime only while connected.
+- **Single server instance:** Socket.io rooms and active-call state are
+  in-memory; scaling to multiple instances needs the Socket.io Redis
+  adapter plus shared call state. A restart drops ringing/active calls
+  (call history in Postgres survives).
+- **Calls without TURN** may fail to connect on some mobile networks
+  (CGNAT/symmetric NAT) — see "Voice/video calls" above. No server-side
+  ring timeout: the app should time out unanswered calls and send
+  `call:end` (disconnect also cleans a call up).
+- Stories are filtered by `expires_at` on read; expired rows aren't deleted
+  yet (add a periodic cleanup job).
+- No admin panel, analytics, or content ranking — feed is newest-first from
+  followed accounts + own posts.
+
+## Project layout
+
+```
+rivo-server/
+  package.json
+  .env.example      # copy to .env, fill in secrets (never commit .env)
+  API.md            # every endpoint + Socket.io events
+  src/
+    server.js       # entry point (npm start)
+    app.js          # Express app, all routes, Socket.io handlers
+    db.js           # Postgres (pg) or pg-mem local fallback + schema
+  test/
+    smoke.js        # npm test — full local end-to-end check
+```
