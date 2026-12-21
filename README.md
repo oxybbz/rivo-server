@@ -3,8 +3,9 @@
 Backend for **Rivo**, the Instagram-like Android social app. Real multi-user
 accounts, profiles (avatar + cover photo), follows, posts, reels
 (including real video upload), stories, likes, comments, realtime
-1-to-1 and group chat, notifications, and voice/video call signaling
-(WebRTC).
+1-to-1 and group chat, notifications, voice/video call signaling
+(WebRTC), an admin panel with moderation (ban/delete/announcements),
+and forgot-password by emailed code.
 
 - **Stack:** Node.js + Express + Socket.io (realtime chat) + JWT auth +
   bcrypt password hashing (`bcryptjs`) + PostgreSQL (`pg`)
@@ -40,6 +41,10 @@ See [.env.example](.env.example). Summary:
 | `JWT_EXPIRES_IN` | no | Default `7d`. |
 | `DATABASE_URL` | for real data | Postgres connection string (Neon). Empty = in-memory local fallback. |
 | `GOOGLE_CLIENT_ID` | for Google login | OAuth 2.0 Web client ID; comma-separate multiple IDs. Empty = Google endpoint returns 503. |
+| `ADMIN_USERNAME` | for admin panel | Rivo username that is always an admin (case-insensitive). Set to the owner's username; more admins can be granted in the panel. |
+| `BREVO_API_KEY` | for forgot-password email | Brevo API key (Settings -> SMTP & API). Empty = no reset email is sent (warning logged). |
+| `EMAIL_FROM` | for forgot-password email | Sender address verified in Brevo. |
+| `AUTH_RATE_LIMIT_MAX` / `FORGOT_RATE_LIMIT_MAX` / `API_RATE_LIMIT_MAX` | no | Per-IP 15-minute rate-limit overrides. Defaults 30 / 5 / 1000. |
 | `CORS_ORIGIN` | no | Comma-separated origins, or `*` (default). Restrict if a website client is added. |
 | `STUN_URL` | no | Comma-separated STUN URLs for calls. Default: public Google STUN. |
 | `TURN_URL` | no (recommended for calls) | Comma-separated TURN URLs, e.g. `turn:host:3478`. Empty = STUN only (see calls section). |
@@ -126,6 +131,44 @@ That is simple and works today, but it eats the database:
   / S3) + CDN and keep only URLs in Postgres. The `media` table and
   token-URL shape are designed so that swap does not change the app API.
 
+## Admin panel + moderation
+
+Open **`/admin`** on the deployed server (e.g.
+`https://<your-service>.onrender.com/admin`) and log in with a Rivo
+admin account. The panel is one self-contained page
+(`src/admin.html`, no external assets) with Dashboard stats, user
+search with ban/unban, make/remove admin, temporary-password reset
+(shown once) and delete, post search/delete, group list/delete, and
+announcements to all non-banned users.
+
+Who is an admin:
+
+- The user whose username matches **`ADMIN_USERNAME`** (set it on
+  Render to the owner's Rivo username). This env admin cannot be
+  demoted or banned through the API — it is the recovery path if
+  database admins are lost. Change/remove the env var to change it.
+- Anyone granted admin in the panel (`users.is_admin` in the database).
+
+Moderation effects: banning revokes the user's login tokens and drops
+their realtime sockets immediately, and banned users cannot log in
+(email or Google) until unbanned. Deleting a user cascades their
+posts, media, stories, messages, follows, notifications, group
+memberships, groups they created, and calls. You cannot ban, demote,
+or delete yourself.
+
+## Forgot password (Brevo email)
+
+`POST /api/auth/forgot-password` emails a 6-digit code (valid 10
+minutes, hashed at rest, 5 wrong attempts locks it, one code per
+minute per account) and always answers the same generic response so
+accounts cannot be enumerated. Email goes through the
+[Brevo](https://www.brevo.com) transactional API (free tier is
+plenty): create a Brevo account, verify a sender address, create an
+API key, and set `BREVO_API_KEY` + `EMAIL_FROM` on Render. Without
+them the endpoint still answers generically but sends nothing (the
+server logs a warning) — so set them before telling users. Resetting
+or changing a password revokes all existing login tokens.
+
 ## Google login setup (later, owner action)
 
 Email + password works today with no setup. For "Continue with Google":
@@ -193,8 +236,16 @@ to deploy or test this, and it does not block deployment.
 - Passwords hashed with bcrypt (cost 12), never stored or returned in plain
   text; login errors don't reveal whether an email exists.
 - JWT auth (7-day expiry by default) on every endpoint except register,
-  login, Google login and health; Socket.io connections require the same JWT.
-- Rate limiting on auth endpoints (30 / 15 min / IP) and the API overall
+  login, Google login, forgot/reset password and health; Socket.io
+  connections require the same JWT. Tokens carry a version claim, so
+  bans and password changes/resets revoke existing sessions at once.
+- Admin endpoints require an admin account (`ADMIN_USERNAME` env or
+  database flag); non-admins get 403. The admin panel escapes all user
+  content and keeps its token in `sessionStorage`.
+- Forgot-password codes are hashed, short-lived, attempt-limited, and
+  the endpoint never reveals whether an email is registered.
+- Rate limiting on auth endpoints (30 / 15 min / IP; forgot-password
+  5 / 15 min / IP plus a per-account cooldown) and the API overall
   (token-protected video playback is exempt, since Range requests would
   otherwise exhaust the budget).
 - Helmet security headers, configurable CORS, input validation on every
@@ -211,9 +262,9 @@ to deploy or test this, and it does not block deployment.
   12 MB each. Fine to start; move to object storage (e.g. Cloudflare
   R2 / S3) + CDN before many users — see "Reel video storage" above.
   Externally hosted reel `videoUrl`s are still accepted.
-- **No password reset / email verification** (needs an email sender),
-  no account deletion endpoint, no block/report/moderation tools — add
-  before a public launch.
+- **No email verification** on register, no user-facing account
+  deletion or block/report tools yet (admins can ban/delete from the
+  panel). Forgot-password needs Brevo env vars to actually send mail.
 - **No push notifications** (Firebase Cloud Messaging) — notifications are
   in-app + realtime only while connected.
 - **Single server instance:** Socket.io rooms and active-call state are
@@ -226,8 +277,8 @@ to deploy or test this, and it does not block deployment.
   `call:end` (disconnect also cleans a call up).
 - Stories are filtered by `expires_at` on read; expired rows aren't deleted
   yet (add a periodic cleanup job).
-- No admin panel, analytics, or content ranking — feed is newest-first from
-  followed accounts + own posts.
+- No analytics beyond the admin dashboard counts, and no content
+  ranking — feed is newest-first from followed accounts + own posts.
 
 ## Project layout
 
@@ -239,6 +290,7 @@ rivo-server/
   src/
     server.js       # entry point (npm start)
     app.js          # Express app, all routes, Socket.io handlers
+    admin.html      # self-contained admin panel page (GET /admin)
     db.js           # Postgres (pg) or pg-mem local fallback + schema
   test/
     smoke.js        # npm test — full local end-to-end check

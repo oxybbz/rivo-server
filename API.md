@@ -4,12 +4,19 @@ Base URL: local `http://localhost:3000`, deployed e.g.
 `https://<your-service>.onrender.com`. All paths below are relative to it.
 
 - Requests/responses are JSON. Send `Content-Type: application/json`.
-- **Auth:** every endpoint except register/login/Google/health needs
+- **Auth:** every endpoint except register/login/Google/forgot-password/
+  reset-password/health and the `/admin` page needs
   `Authorization: Bearer <token>` where `<token>` is the JWT returned by
-  register/login/Google (expires in 7 days by default).
+  register/login/Google (expires in 7 days by default). Tokens carry a
+  `tv` (token version) claim: banning a user or changing/resetting their
+  password bumps the version and revokes all earlier tokens
+  (`401 TOKEN_REVOKED`, or `401 ACCOUNT_BANNED` while banned). Tokens
+  issued before `tv` existed count as version 0 and keep working until
+  the first bump. Socket.io connections enforce the same checks.
 - **Errors:** `{ "error": "human message", "code": "MACHINE_CODE" }` with
-  HTTP 400 validation, 401 auth, 404 not found, 409 conflict,
-  413 body too large, 429 rate limited, 503 Google not configured, 500 server.
+  HTTP 400 validation, 401 auth, 403 forbidden (not admin / banned login),
+  404 not found, 409 conflict, 413 body too large, 429 rate limited,
+  503 Google not configured, 500 server.
 - **Pagination:** list endpoints accept `?limit=` (1–50, default 20) and
   `?offset=` (default 0) where noted.
 
@@ -19,7 +26,7 @@ Base URL: local `http://localhost:3000`, deployed e.g.
 // user (email only included for yourself)
 { "id": 1, "name": "Alice A", "username": "alice", "bio": "",
   "avatarUrl": null, "coverUrl": null, "createdAt": "2026-12-21T...",
-  "email": "alice@example.com",
+  "email": "alice@example.com", "isAdmin": false,  // isAdmin only on your own object
   // on profile/search/follow lists also:
   "postsCount": 3, "followersCount": 10, "followingCount": 5, "isFollowing": true }
 
@@ -67,6 +74,8 @@ Body: `{ "email": "alice@example.com", "password": "..." }`
 - `200 { "token": "<jwt>", "user": {user with email} }`
 - `401 BAD_CREDENTIALS` for wrong email/password (also for Google-only
   accounts, which have no password).
+- `403 ACCOUNT_BANNED` if the account is banned (checked only after the
+  password matches, so bans are not revealed to password guessers).
 
 ## Auth — Google
 
@@ -86,6 +95,36 @@ unique username from their email) and returns the same JWT as email login:
 > Not live until the owner creates a Google Cloud OAuth client ID and the
 > Android app adds **native** Google Sign-In (Google blocks OAuth in
 > WebViews). Email + password works without any of that. See README.
+
+## Auth — forgot / reset / change password
+
+### `POST /api/auth/forgot-password` — no auth, strict rate limit (5/15 min/IP)
+Body: `{ "email": "alice@example.com" }`
+- Always `200 { "ok": true }` for any well-formed email — unknown,
+  banned, in the 60-second per-account cooldown, or email-send failure
+  all look identical (no account enumeration). Only a malformed email
+  format is `400 VALIDATION`.
+- If the account exists and is not banned, a 6-digit code is emailed
+  via Brevo (`BREVO_API_KEY` + `EMAIL_FROM` env; without them no email
+  is sent and a warning is logged). The code is stored only as a
+  SHA-256 hash, expires in 10 minutes, and a new code replaces the old.
+
+### `POST /api/auth/reset-password` — no auth, rate limited
+Body: `{ "email": "...", "code": "123456", "newPassword": "at-least-8-chars" }`
+- Password rule matches register: 8–128 chars (`400 VALIDATION`).
+- `200 { "ok": true }` — password changed, code deleted, all existing
+  tokens revoked (log in with the new password).
+- `400 INVALID_CODE` — wrong code, no live code, unknown/banned
+  account, or locked after 5 wrong attempts (the correct code is then
+  also rejected; request a new code after the cooldown).
+- `400 EXPIRED_CODE` — code older than 10 minutes; request a new one.
+
+### `POST /api/auth/change-password` — auth, rate limited
+Body: `{ "currentPassword": "...", "newPassword": "at-least-8-chars" }`
+- `200 { "ok": true, "token": "<fresh jwt>" }` — use the fresh token;
+  every other session is revoked.
+- `401 BAD_CREDENTIALS` wrong current password; `400 NO_PASSWORD` for
+  Google-only accounts (use forgot-password to set a password).
 
 ## Profile
 
@@ -289,13 +328,18 @@ Mark the group read. `200 { "ok": true }`
 
 ## Notifications
 
-Types: `like`, `comment`, `follow`, `message`, `group_message`. You
-never get notified about your own actions. `groupId` is set for
-`group_message` and `null` otherwise.
+Types: `like`, `comment`, `follow`, `message`, `group_message`,
+`announcement`. You never get notified about your own actions (except
+announcements, which go to every non-banned user including the admin).
+`groupId` is set for `group_message` and `null` otherwise.
+`title`/`body`/`text` are set for `announcement` (`text` is
+title + newline + body, for clients rendering a single field) and
+`null` otherwise.
 
 ### `GET /api/notifications` — auth
 `200 { "unreadCount": 2, "notifications": [
-  { "id", "type": "like", "postId": 1, "messageId": null, "groupId": null,
+  { "id", "type": "like", "title": null, "body": null, "text": null,
+    "postId": 1, "messageId": null, "groupId": null,
     "isRead": false, "createdAt": "...", "actor": {user} } ] }` (latest 50)
 
 ### `POST /api/notifications/read` — auth
@@ -380,6 +424,74 @@ last socket disconnects mid-call, the other party gets
 There is no server ring timeout — the app should time out and send
 `call:end`.
 
+## Admin
+
+A user is an admin when `users.is_admin` is true **or** their username
+matches the `ADMIN_USERNAME` env var (case-insensitive; the bootstrap/
+recovery admin, removable only by changing the env var). Every
+`/api/admin/*` endpoint needs auth + admin: non-admins get
+`403 NOT_ADMIN`. Admin list endpoints accept `?limit=` (1–100,
+default 30) and `?offset=`, and return `total`.
+
+**Panel:** `GET /admin` serves a self-contained admin web page (no
+external assets): log in with a Rivo admin account, then Dashboard /
+Users / Posts / Groups / Announcement tabs. The token is kept in
+`sessionStorage`; a non-admin login is rejected by the stats check.
+
+### `GET /api/admin/stats` — admin
+`200 { "stats": { "users", "bannedUsers", "admins", "posts", "reels",
+"groups", "messages", "groupMessages", "totalMessages",
+"activeStories", "mediaFiles", "mediaBytes" (sum of stored video
+bytes), "newUsersToday" (UTC day), "newUsers7d" } }`
+
+### `GET /api/admin/users?q=&limit=&offset=` — admin
+Search matches name/username/email. Each user: `{ id, name, username,
+email, avatarUrl, createdAt, postsCount, followersCount, isAdmin
+(effective, incl. env), isEnvAdmin, banned }`, newest first.
+
+### `POST /api/admin/users/:id/ban` — admin
+Body `{ "banned": true|false }`. Banning revokes the user's tokens and
+drops their sockets; unbanning does not revive old tokens.
+`400 CANNOT_BAN_SELF` for banning yourself.
+
+### `POST /api/admin/users/:id/admin` — admin
+Body `{ "isAdmin": true|false }`. `400 CANNOT_DEMOTE_SELF`;
+`400 ENV_ADMIN` when trying to demote the `ADMIN_USERNAME` user.
+
+### `POST /api/admin/users/:id/reset-password` — admin
+Generates a readable temporary password (e.g. `Rivo-K7QX2M`), revokes
+the user's tokens, and returns it **once**:
+`200 { "ok": true, "tempPassword": "...", "user": { id, username } }`.
+It is never stored or logged in plain text.
+
+### `DELETE /api/admin/users/:id` — admin
+Deletes the account; posts/media/stories/messages/follows/
+notifications/group memberships/groups they created/calls cascade.
+`400 CANNOT_DELETE_SELF`.
+
+### `GET /api/admin/posts?q=&type=&limit=&offset=` — admin
+`q` matches caption/author name/username; `type` is `image`, `reel`,
+or `all`. Each post: `{ id, caption, type, mediaType, imageUrl,
+videoUrl, mediaId, likesCount, commentsCount, viewsCount, createdAt,
+author: { id, name, username, avatarUrl } }`, newest first.
+
+### `DELETE /api/admin/posts/:id` — admin
+Deletes the post and, when no other post references it, its uploaded
+media row.
+
+### `GET /api/admin/groups?q=&limit=&offset=` — admin
+Each group: `{ id, name, createdAt, memberCount, messageCount,
+creator: { id, name, username } }`, newest first.
+
+### `DELETE /api/admin/groups/:id` — admin
+Deletes the group; members/messages/notifications cascade.
+
+### `POST /api/admin/announcement` — admin
+Body `{ "title": "1-120 chars", "body": "1-2000 chars" }`. Inserts an
+`announcement` notification for every non-banned user (actor = the
+admin) and emits `notification:new` to online users.
+`200 { "ok": true, "recipientCount": 42 }`
+
 ## Socket.io realtime
 
 Connect to the base URL with the JWT:
@@ -398,10 +510,11 @@ const socket = io(BASE_URL, { auth: { token: "<jwt>" } });
 | server → client | `group:message:new` | `{ message: {group message}, groupId, groupName }` — sent to every member |
 | client → server | `group:typing:start` / `group:typing:stop` | `{ groupId }` (membership checked; silently dropped for non-members) |
 | server → client | `group:typing:start` / `group:typing:stop` | `{ groupId, fromUserId }` — relayed to the other members |
-| server → client | `notification:new` | `{ id, type, postId, messageId, groupId, isRead, createdAt, actor }` |
+| server → client | `notification:new` | `{ id, type, title, body, text, postId, messageId, groupId, isRead, createdAt, actor }` (title/body/text set for announcements) |
 | client → server | `call:invite` / `call:accept` / `call:reject` / `call:end` / `call:signal` | voice/video signaling — see "Voice/video calls" above |
 | server → client | `call:incoming` / `call:ringing` / `call:accepted` / `call:rejected` / `call:ended` / `call:signal` / `call:busy` / `call:offline` / `call:error` | see "Voice/video calls" above |
 
-Connections without a valid JWT are rejected. Messages sent while the
+Connections without a valid JWT are rejected, as are banned users and
+revoked (stale `tv`) tokens. Messages sent while the
 recipient is offline are stored and appear via `GET /api/messages/:userId`
 and the unread counts — realtime is a bonus, not the only delivery path.
