@@ -51,9 +51,9 @@ const SETTINGS_DEFAULTS = {
   subscriptionPrice: 99, // BDT per 30 days of blue tick
   paymentBkash: '',
   paymentNagad: '',
-  latestVersionCode: 8,
-  latestVersionName: '2.5',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v2.5/rivo.apk',
+  latestVersionCode: 9,
+  latestVersionName: '2.6',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v2.6/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
 };
@@ -672,9 +672,181 @@ const WEB_CSS = `
     .profile-plain { padding:34px 20px 30px; }
     footer { gap:14px; }
   }
+
+  /* ---- Landing page (reference style: dotted dark hero, floating
+     cards, tilted card fan, immersive gradient sections) ---- */
+  body.landing { background:
+      radial-gradient(1000px 620px at 85% -5%, rgba(255,122,89,.20), transparent 60%),
+      radial-gradient(1100px 700px at 8% 12%, rgba(34,197,94,.28), transparent 60%),
+      radial-gradient(900px 600px at 50% 55%, rgba(124,58,237,.16), transparent 62%),
+      #05070d; }
+  body.landing::before { content:""; position:fixed; inset:0; pointer-events:none; z-index:0;
+    background-image:radial-gradient(rgba(255,255,255,.13) 1.4px, transparent 1.5px);
+    background-size:26px 26px;
+    -webkit-mask-image:linear-gradient(180deg,#000 0,#000 55%,transparent 92%);
+    mask-image:linear-gradient(180deg,#000 0,#000 55%,transparent 92%); }
+  body.landing .wrap, body.landing nav { position:relative; z-index:1; }
+  nav .nav-dl { background:#fff; color:#05070d !important; padding:11px 24px; border-radius:999px;
+    box-shadow:0 8px 26px rgba(255,255,255,.18); transition:transform .18s ease, box-shadow .18s ease; }
+  nav .nav-dl:hover { transform:translateY(-1px); box-shadow:0 12px 32px rgba(74,222,128,.4); }
+  .lp-hero { position:relative; text-align:center; padding:84px 0 30px; max-width:100%; }
+  .lp-badge { display:inline-flex; align-items:center; gap:9px; background:rgba(255,255,255,.08);
+    border:1px solid var(--line); border-radius:999px; padding:9px 19px; font-size:15px; font-weight:800;
+    color:var(--muted); backdrop-filter:blur(8px); margin-bottom:30px; }
+  .lp-badge .dot { width:9px; height:9px; border-radius:50%; background:var(--accent2);
+    box-shadow:0 0 12px var(--accent2); flex:none; }
+  .lp-hero .logo { width:118px; height:118px; border-radius:29px; object-fit:cover; display:block;
+    margin:0 auto 30px; box-shadow:0 22px 60px rgba(34,197,94,.4), 0 0 0 1px rgba(255,255,255,.14); }
+  .lp-hero h1 { font-size:82px; line-height:1.02; letter-spacing:-2.4px; max-width:920px; margin:0 auto; }
+  .lp-hero h1 .grad { background:linear-gradient(92deg,#4ade80 0%,#22d3ee 45%,#a78bfa 78%,#fb7185 100%);
+    -webkit-background-clip:text; background-clip:text; -webkit-text-fill-color:transparent; color:transparent; }
+  .lp-hero .lead { margin:26px auto 36px; max-width:640px; font-size:21px; }
+  .lp-hero .cta-row { justify-content:center; }
+  .lp-hero .note { text-align:center; }
+  .lp-hero .chips { justify-content:center; }
+  .float-card { position:absolute; z-index:2; display:flex; align-items:center; gap:11px;
+    background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.18); border-radius:20px;
+    padding:15px 19px; font-weight:800; font-size:16px; color:var(--text); backdrop-filter:blur(12px);
+    box-shadow:0 22px 50px rgba(0,0,0,.45); animation:lp-float 6s ease-in-out infinite; white-space:nowrap; }
+  .float-card .fc-icon { width:42px; height:42px; border-radius:13px; flex:none; color:#fff;
+    display:flex; align-items:center; justify-content:center; }
+  .float-card small { display:block; color:var(--muted); font-size:13px; font-weight:800; text-align:left; }
+  .fc-feed { left:-8px; top:150px; transform:rotate(-7deg); }
+  .fc-feed .fc-icon { background:linear-gradient(140deg,#22c55e,#15803d); }
+  .fc-reels { right:-8px; top:120px; transform:rotate(6deg); animation-delay:-1.6s; }
+  .fc-reels .fc-icon { background:linear-gradient(140deg,#f43f5e,#fb923c); }
+  .fc-chat { left:6px; bottom:120px; transform:rotate(5deg); animation-delay:-3s; }
+  .fc-chat .fc-icon { background:linear-gradient(140deg,#0ea5e9,#6366f1); }
+  .fc-call { right:6px; bottom:150px; transform:rotate(-6deg); animation-delay:-4.4s; }
+  .fc-call .fc-icon { background:linear-gradient(140deg,#a855f7,#ec4899); }
+  @keyframes lp-float { 0%,100% { margin-top:0; } 50% { margin-top:-13px; } }
+  .fan { display:flex; justify-content:center; align-items:flex-end; padding:64px 0 8px;
+    max-width:100%; overflow:visible; }
+  .fan-card { width:212px; flex:0 1 212px; min-width:0; height:300px; border-radius:28px;
+    padding:24px 21px; color:#fff; position:relative; margin:0 -14px;
+    border:1px solid rgba(255,255,255,.28); box-shadow:0 30px 64px rgba(0,0,0,.5);
+    transition:transform .28s ease, box-shadow .28s ease; }
+  .fan-card:hover { transform:translateY(-16px) rotate(0deg) scale(1.04) !important; z-index:6;
+    box-shadow:0 40px 80px rgba(0,0,0,.55); }
+  .fan-card .fc-icon { width:52px; height:52px; border-radius:16px; background:rgba(255,255,255,.22);
+    display:flex; align-items:center; justify-content:center; margin-bottom:16px; color:#fff; }
+  .fan-card h3 { font-size:25px; letter-spacing:-.4px; margin-bottom:7px; }
+  .fan-card p { font-size:15px; font-weight:700; color:rgba(255,255,255,.88); line-height:1.5; }
+  .fan-card .ghost-mark { position:absolute; right:14px; bottom:12px; width:54px; height:54px;
+    border-radius:15px; object-fit:cover; opacity:.9; }
+  .fan-1 { background:linear-gradient(160deg,#7c3aed,#4c1d95); transform:rotate(-11deg) translateY(26px); z-index:1; }
+  .fan-2 { background:linear-gradient(160deg,#f43f5e,#9f1239); transform:rotate(-5.5deg) translateY(8px); z-index:2; }
+  .fan-3 { background:linear-gradient(160deg,#06b6d4,#155e75); transform:rotate(0deg) translateY(-8px); z-index:3; height:326px; }
+  .fan-4 { background:linear-gradient(160deg,#22c55e,#14532d); transform:rotate(5.5deg) translateY(8px); z-index:2; }
+  .fan-5 { background:linear-gradient(160deg,#f59e0b,#92400e); transform:rotate(11deg) translateY(26px); z-index:1; }
+  .lp-section { position:relative; padding:78px 0; max-width:100%; }
+  .lp-kicker { display:inline-block; font-size:14px; font-weight:800; letter-spacing:2.6px;
+    text-transform:uppercase; color:var(--accent2); margin-bottom:15px; }
+  .lp-section h2 { font-size:48px; letter-spacing:-1.4px; line-height:1.1; }
+  .lp-centre { text-align:center; }
+  .lp-centre .sub { margin-left:auto; margin-right:auto; }
+  .band { border-radius:38px; padding:58px 48px; position:relative; overflow:hidden; max-width:100%;
+    border:1px solid rgba(255,255,255,.16); }
+  .band::before { content:""; position:absolute; inset:0; pointer-events:none;
+    background-image:radial-gradient(rgba(255,255,255,.14) 1.4px, transparent 1.5px);
+    background-size:26px 26px; opacity:.5; }
+  .band > * { position:relative; z-index:1; }
+  .band-violet { background:linear-gradient(150deg, rgba(124,58,237,.5), rgba(76,29,149,.35) 55%, rgba(5,7,13,.2)), #120826; }
+  .band-coral { background:linear-gradient(150deg, rgba(255,122,89,.42), rgba(190,24,93,.32) 55%, rgba(5,7,13,.2)), #1c0a12; }
+  .band-green { background:linear-gradient(150deg, rgba(34,197,94,.42), rgba(21,128,61,.3) 55%, rgba(5,7,13,.2)), #04140a; }
+  .band-blue { background:linear-gradient(150deg, rgba(29,155,240,.42), rgba(37,99,235,.3) 55%, rgba(5,7,13,.2)), #04101f; }
+  .gallery { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px; max-width:100%; }
+  .gallery .shot { border-radius:24px; min-height:190px; padding:22px; color:#fff; position:relative;
+    overflow:hidden; border:1px solid rgba(255,255,255,.2); min-width:0;
+    display:flex; flex-direction:column; justify-content:flex-end; gap:4px;
+    transition:transform .24s ease, box-shadow .24s ease; }
+  .gallery .shot:hover { transform:translateY(-5px); box-shadow:0 24px 50px rgba(0,0,0,.5); }
+  .gallery .shot h3 { font-size:22px; }
+  .gallery .shot p { font-size:14.5px; color:rgba(255,255,255,.88); font-weight:700; }
+  .gallery .shot .fc-icon { position:absolute; top:18px; left:18px; width:46px; height:46px;
+    border-radius:14px; background:rgba(255,255,255,.22); display:flex; align-items:center;
+    justify-content:center; color:#fff; }
+  .gallery .shot.wide { grid-column:span 2; }
+  .shot-a { background:linear-gradient(145deg,#16a34a,#065f46); }
+  .shot-b { background:linear-gradient(145deg,#db2777,#7e22ce); }
+  .shot-c { background:linear-gradient(145deg,#0284c7,#1e3a8a); }
+  .shot-d { background:linear-gradient(145deg,#ea580c,#991b1b); }
+  .shot-e { background:linear-gradient(145deg,#7c3aed,#312e81); }
+  .steps { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:18px; max-width:100%; }
+  .step { background:rgba(255,255,255,.07); border:1px solid var(--line); border-radius:26px;
+    padding:30px; backdrop-filter:blur(8px); min-width:0;
+    transition:transform .22s ease, border-color .22s ease; }
+  .step:hover { transform:translateY(-4px); border-color:rgba(74,222,128,.5); }
+  .step .num { width:48px; height:48px; border-radius:50%; display:flex; align-items:center;
+    justify-content:center; font-size:21px; font-weight:800; color:#04120a; margin-bottom:17px;
+    background:linear-gradient(140deg,#4ade80,#22d3ee); box-shadow:0 10px 26px rgba(34,197,94,.4); }
+  .step h3 { font-size:21px; margin-bottom:8px; }
+  .step p { color:var(--muted); font-size:16px; }
+  .cta-band { text-align:center; }
+  .cta-band .logo { width:104px; height:104px; border-radius:26px; object-fit:cover;
+    margin:0 auto 24px; display:block; box-shadow:0 20px 54px rgba(0,0,0,.5); }
+  .cta-band h2 { font-size:54px; }
+  .cta-band .cta-row { justify-content:center; margin-top:30px; }
+  [data-reveal].rv { opacity:0; transform:translateY(30px); }
+  [data-reveal].rv.in { opacity:1; transform:none;
+    transition:opacity .7s ease, transform .7s cubic-bezier(.2,.7,.2,1); }
+  .foot-grid { display:grid; grid-template-columns:minmax(0,1.5fr) repeat(3,minmax(0,1fr));
+    gap:34px; width:100%; max-width:100%; }
+  .foot-brand img { width:52px; height:52px; border-radius:14px; object-fit:cover; display:block; margin-bottom:14px; }
+  .foot-brand .fname { font-size:27px; font-weight:800; color:var(--text); }
+  .foot-brand p { color:var(--muted); font-size:15px; margin-top:8px; max-width:300px; }
+  .foot-col h4 { font-size:16px; font-weight:800; color:var(--text); margin-bottom:15px; }
+  .foot-col a { display:block; padding:6px 0; }
+  .foot-col a:hover { color:var(--text); }
+  .foot-base { width:100%; border-top:1px solid var(--line); padding-top:22px; margin-top:8px;
+    display:flex; gap:16px; flex-wrap:wrap; }
+  @media (max-width: 1080px) { .float-card { display:none; } }
+  @media (max-width: 900px) {
+    .lp-hero { padding:56px 0 16px; }
+    .lp-hero h1 { font-size:56px; letter-spacing:-1.6px; }
+    .lp-section { padding:56px 0; }
+    .lp-section h2 { font-size:38px; }
+    .cta-band h2 { font-size:40px; }
+    .band { padding:42px 28px; border-radius:30px; }
+    .steps { grid-template-columns:minmax(0,1fr); }
+    .gallery { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .foot-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .fan { padding-top:48px; }
+    .fan-card { height:262px; padding:20px 17px; margin:0 -18px; }
+    .fan-3 { height:286px; }
+    .fan-card h3 { font-size:21px; }
+    .fan-card p { font-size:13.5px; }
+  }
+  @media (max-width: 560px) {
+    .lp-hero { padding:40px 0 8px; }
+    .lp-hero .logo { width:96px; height:96px; border-radius:24px; margin-bottom:24px; }
+    .lp-hero h1 { font-size:43px; letter-spacing:-1.1px; }
+    .lp-hero .lead { font-size:18.5px; }
+    .lp-badge { font-size:13.5px; padding:8px 15px; }
+    .fan { flex-wrap:wrap; gap:14px; padding:40px 0 0; }
+    .fan-card { flex:1 1 42%; height:auto; min-height:196px; margin:0; transform:none !important; }
+    .fan-3 { flex-basis:100%; min-height:180px; }
+    .fan-card:hover { transform:translateY(-5px) !important; }
+    .lp-section { padding:44px 0; }
+    .lp-section h2 { font-size:32px; }
+    .cta-band h2 { font-size:34px; }
+    .band { padding:34px 20px; border-radius:26px; }
+    .gallery { grid-template-columns:minmax(0,1fr); }
+    .gallery .shot.wide { grid-column:span 1; }
+    .gallery .shot { min-height:158px; }
+    .foot-grid { grid-template-columns:minmax(0,1fr); gap:26px; }
+    nav .links a.nav-dl { padding:9px 18px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .float-card { animation:none; }
+    .fan-card, .gallery .shot, .step, nav .nav-dl { transition:none; }
+    .fan-card:hover, .gallery .shot:hover, .step:hover { transform:none !important; }
+    [data-reveal].rv { opacity:1; transform:none; }
+    [data-reveal].rv.in { transition:none; }
+  }
 `;
 
-function webPage({ title, description, canonicalPath, ogImage, body }) {
+function webPage({ title, description, canonicalPath, ogImage, body, bodyClass, script }) {
   const canonical = `${SITE_URL}${canonicalPath || '/'}`;
   return '<!DOCTYPE html>\n<html lang="en">\n<head>\n'
     + '<meta charset="utf-8">\n'
@@ -692,7 +864,9 @@ function webPage({ title, description, canonicalPath, ogImage, body }) {
     + `<meta property="og:url" content="${escapeHtml(canonical)}">\n`
     + `<meta property="og:image" content="${escapeHtml(ogImage || `${SITE_URL}/logo.png`)}">\n`
     + '<meta name="twitter:card" content="summary_large_image">\n'
-    + `<style>${WEB_CSS}</style>\n</head>\n<body>\n${body}\n</body>\n</html>`;
+    + `<style>${WEB_CSS}</style>\n</head>\n<body${bodyClass ? ` class="${escapeHtml(bodyClass)}"` : ''}>\n${body}\n`
+    + (script ? '<script src="/site.js" defer></script>\n' : '')
+    + '</body>\n</html>';
 }
 
 function webNav() {
@@ -700,14 +874,29 @@ function webNav() {
     + '<a class="brand" href="/"><img src="/logo.png" alt="Rivo ghost logo">Rivo</a>'
     + '<div class="links"><a href="/#features">Features</a>'
     + '<a href="/#verified">Blue tick</a><a href="/#faq">FAQ</a>'
-    + '<a href="/privacy">Privacy</a><a href="/download">Download</a></div>'
+    + '<a href="/privacy">Privacy</a>'
+    + '<a class="nav-dl" href="/download">Download</a></div>'
     + '</nav></div>';
 }
 
 function webFooter() {
   const year = new Date().getFullYear();
-  return `<div class="wrap"><footer><span>Rivo &copy; ${year}</span><div class="spacer"></div>`
-    + '<a href="/">Home</a><a href="/download">Download</a><a href="/privacy">Privacy policy</a>'
+  return '<div class="wrap"><footer><div class="foot-grid">'
+    + '<div class="foot-brand"><img src="/logo.png" alt="Rivo ghost logo">'
+    + '<div class="fname">Rivo</div>'
+    + '<p>Posts, reels, stories, chat and calls with your people — all in one app.</p></div>'
+    + '<div class="foot-col"><h4>About</h4>'
+    + '<a href="/#features">Features</a><a href="/#verified">Blue tick</a>'
+    + '<a href="/#faq">FAQ</a></div>'
+    + '<div class="foot-col"><h4>Support</h4>'
+    + '<a href="/privacy">Privacy policy</a><a href="/download">Download</a>'
+    + '<a href="/admin">Admin login</a></div>'
+    + '<div class="foot-col"><h4>App</h4>'
+    + '<a href="/download">Get Rivo for Android</a><a href="/">Home</a></div>'
+    + '</div>'
+    + `<div class="foot-base"><span>Rivo &copy; ${year}. All rights reserved.</span>`
+    + '<div class="spacer"></div><a href="/privacy">Privacy</a>'
+    + '<a href="/download">Download</a></div>'
     + '</footer></div>';
 }
 
@@ -738,10 +927,25 @@ function landingPage(settings) {
     ['music', 'Music on posts', 'Attach a track from the Rivo music library to your posts and stories, or upload your own audio.'],
     ['shield', 'Private by choice', 'Block and report tools, per-post privacy, and a blue tick so people know the real you.'],
   ];
+  const fan = [
+    ['fan-1', 'chat', 'Chat', 'One-to-one and group messages, in real time.'],
+    ['fan-2', 'reels', 'Reels', 'Short vertical videos with view counts.'],
+    ['fan-3', 'feed', 'Feed', 'Photos, stories and posts from your people.'],
+    ['fan-4', 'call', 'Calls', 'Voice and video, phone to phone.'],
+    ['fan-5', 'music', 'Music', 'Songs on posts, reels and stories.'],
+  ];
+  const floatCard = (cls, icon, title, sub) => `<div class="float-card ${cls}" aria-hidden="true">`
+    + `<span class="fc-icon">${WEB_ICONS[icon]}</span><span>${escapeHtml(title)}`
+    + `<small>${escapeHtml(sub)}</small></span></div>`;
   const body = webNav()
-    + '<div class="wrap"><div class="hero"><div>'
+    + '<div class="wrap"><div class="lp-hero">'
+    + floatCard('fc-feed', 'feed', 'Feed', 'Posts and stories')
+    + floatCard('fc-reels', 'reels', 'Reels', 'Watch and upload')
+    + floatCard('fc-chat', 'chat', 'Group chat', 'Everyone together')
+    + floatCard('fc-call', 'call', 'Video calls', 'Face to face')
+    + '<div class="lp-badge"><span class="dot"></span>Free for Android</div>'
     + '<img class="logo" src="/logo.png" alt="Rivo ghost logo">'
-    + '<h1>Your people.<br>Your posts.<br><span class="green">Your Rivo.</span></h1>'
+    + '<h1>Your people.<br>Your posts.<br><span class="grad">Your Rivo.</span></h1>'
     + '<p class="lead">Rivo is a social app for sharing photos, reels and stories, '
     + 'chatting with friends, and calling them by voice or video — all in one place.</p>'
     + `<div class="cta-row">${downloadButton(settings)}`
@@ -752,25 +956,38 @@ function landingPage(settings) {
     + '<div class="chips"><span class="chip">Posts</span><span class="chip">Reels</span>'
     + '<span class="chip">Stories</span><span class="chip">Group chat</span>'
     + '<span class="chip">Voice and video calls</span></div>'
-    + '</div><div class="phones" aria-hidden="true">'
-    + '<div class="phone side"><div class="notch"></div><div class="ptitle"><img src="/logo.png" alt="">Feed</div>'
-    + '<div class="tile"></div><div class="bar"></div><div class="bar short"></div>'
-    + '<div class="tile alt"></div><div class="bar"></div></div>'
-    + '<div class="phone mid"><div class="notch"></div><div class="ptitle"><img src="/logo.png" alt="">Reels</div>'
-    + '<div class="tile" style="height:230px"><div class="play">'
-    + '<svg width="22" height="22" viewBox="0 0 24 24"><path d="M8 5l11 7-11 7z" fill="#fff"/></svg></div></div>'
-    + '<div class="bar green"></div><div class="bar short"></div></div>'
-    + '<div class="phone side"><div class="notch"></div><div class="ptitle"><img src="/logo.png" alt="">Chat</div>'
-    + '<div class="bubble">Hello!</div><div class="bubble me">Hi there</div>'
-    + '<div class="bubble">New reel is up</div><div class="bar" style="margin-top:26px"></div></div>'
+    + '<div class="fan" data-reveal>'
+    + fan.map(([cls, icon, title, text]) => `<div class="fan-card ${cls}">`
+      + `<div class="fc-icon">${WEB_ICONS[icon]}</div><h3>${escapeHtml(title)}</h3>`
+      + `<p>${escapeHtml(text)}</p>`
+      + '<img class="ghost-mark" src="/logo.png" alt="" aria-hidden="true"></div>').join('')
     + '</div></div>'
-    + '<section class="block" id="features"><h2>Everything in one app</h2>'
+    + '<section class="lp-section" id="features" data-reveal>'
+    + '<span class="lp-kicker">Features</span><h2>Everything in one app</h2>'
     + '<p class="sub">Real accounts, real posts, real chat. No demo content — what you see is what people share.</p>'
     + '<div class="grid">'
     + features.map(([icon, title, text]) => `<div class="card"><div class="icon">${WEB_ICONS[icon]}</div>`
       + `<h3>${escapeHtml(title)}</h3><p>${escapeHtml(text)}</p></div>`).join('')
     + '</div></section>'
-    + '<section class="block" id="verified"><div class="tick-card"><div>'
+    + '<section class="lp-section" data-reveal><div class="band band-violet">'
+    + '<span class="lp-kicker">Inside Rivo</span><h2>Made to be looked at</h2>'
+    + '<p class="sub">A dark glass design, bold type and colour everywhere — '
+    + 'your feed, your reels and your profile all feel like one place.</p>'
+    + '<div class="gallery">'
+    + `<div class="shot shot-a wide"><span class="fc-icon">${WEB_ICONS.feed}</span>`
+    + '<h3>Feed</h3><p>Photos and stories from the people you follow.</p></div>'
+    + `<div class="shot shot-b"><span class="fc-icon">${WEB_ICONS.reels}</span>`
+    + '<h3>Reels</h3><p>Full-screen short videos.</p></div>'
+    + `<div class="shot shot-c"><span class="fc-icon">${WEB_ICONS.chat}</span>`
+    + '<h3>Chat</h3><p>Groups for everyone.</p></div>'
+    + `<div class="shot shot-d"><span class="fc-icon">${WEB_ICONS.call}</span>`
+    + '<h3>Calls</h3><p>Voice and video.</p></div>'
+    + `<div class="shot shot-e"><span class="fc-icon">${WEB_ICONS.music}</span>`
+    + '<h3>Music</h3><p>Songs on your posts.</p></div>'
+    + '</div></div></section>'
+    + '<section class="lp-section" id="verified" data-reveal><div class="band band-blue">'
+    + '<div class="tick-card" style="background:none;border:0;padding:0">'
+    + '<div><span class="lp-kicker">Blue tick</span>'
     + `<h2>Get the blue tick ${WEB_ICONS.tick}</h2>`
     + '<p class="sub">Show everyone your account is really you. Pay with bKash or Nagad '
     + 'inside the app, send your transaction ID, and the tick is added after a quick manual check.</p>'
@@ -778,13 +995,40 @@ function landingPage(settings) {
     + '<li><strong>Blue tick</strong> next to your name everywhere in Rivo</li>'
     + '<li><strong>Bigger uploads</strong> — reels up to 25 MB instead of 12 MB</li>'
     + '<li><strong>Feed boost</strong> — your posts are shown first to your followers</li>'
+    + '<li><strong>Special frame and name colour</strong> on your profile</li>'
     + '</ul></div><div>'
     + `<div class="price">${escapeHtml(String(price))} BDT <small>/ 30 days</small></div>`
     + '<p class="note">One payment, 30 days of verified status. Renew any time; '
     + 'renewing early adds 30 more days.</p>'
     + `<div class="cta-row" style="margin-top:20px">${downloadButton(settings, 'Get Rivo and subscribe')}</div>`
+    + '</div></div></div></section>'
+    + '<section class="lp-section" data-reveal>'
+    + '<span class="lp-kicker">How it works</span><h2>Start in a minute</h2>'
+    + '<p class="sub">No demo accounts and no fake content — your Rivo is only your people.</p>'
+    + '<div class="steps">'
+    + '<div class="step"><div class="num">1</div><h3>Download Rivo</h3>'
+    + '<p>Get the free Android app from this page and install it.</p></div>'
+    + '<div class="step"><div class="num">2</div><h3>Create your account</h3>'
+    + '<p>Sign up with your email, pick a username and set your profile photo.</p></div>'
+    + '<div class="step"><div class="num">3</div><h3>Post, chat, call</h3>'
+    + '<p>Follow your friends, share reels and stories, and call them any time.</p></div>'
+    + '</div></section>'
+    + '<section class="lp-section" data-reveal><div class="band band-green">'
+    + '<span class="lp-kicker">Safety</span><h2>Your account, your control</h2>'
+    + '<p class="sub">Security and privacy are built in, not bolted on.</p>'
+    + '<div class="grid">'
+    + `<div class="card"><div class="icon">${WEB_ICONS.shield}</div><h3>Account security</h3>`
+    + '<p>Login alerts by email, a list of your signed-in devices, log out other sessions, '
+    + 'and optional two-step verification with an email code.</p></div>'
+    + `<div class="card"><div class="icon">${WEB_ICONS.feed}</div><h3>Post privacy</h3>`
+    + '<p>Every post can be public, followers-only or private — and you can change it later. '
+    + 'Delete your own posts any time.</p></div>'
+    + `<div class="card"><div class="icon">${WEB_ICONS.chat}</div><h3>Report and block</h3>`
+    + '<p>Report posts and accounts, block people you do not want to hear from, '
+    + 'and an admin reviews every report.</p></div>'
     + '</div></div></section>'
-    + '<section class="block" id="faq"><h2>Questions</h2><p class="sub">The short answers.</p>'
+    + '<section class="lp-section" id="faq" data-reveal>'
+    + '<span class="lp-kicker">FAQ</span><h2>Questions</h2><p class="sub">The short answers.</p>'
     + '<details><summary>Is Rivo free?</summary><p>Yes. Accounts, posts, reels, stories, chat and calls are free. '
     + `The optional blue tick costs ${escapeHtml(String(price))} BDT for 30 days.</p></details>`
     + '<details><summary>How do I pay for the blue tick?</summary><p>In the app, open Settings, choose the blue tick, '
@@ -796,13 +1040,26 @@ function landingPage(settings) {
     + 'using WebRTC. Both people need the app open and an internet connection.</p></details>'
     + '<details><summary>How do I delete my account?</summary><p>Ask the Rivo admin from inside the app and your '
     + 'account and content will be deleted. See the <a href="/privacy">privacy policy</a> for what data Rivo stores.</p></details>'
-    + '</section></div>'
+    + '</section>'
+    + '<section class="lp-section" data-reveal><div class="band band-coral cta-band">'
+    + '<img class="logo" src="/logo.png" alt="Rivo ghost logo">'
+    + '<h2>Your people are waiting.</h2>'
+    + '<p class="sub" style="margin-left:auto;margin-right:auto">Download Rivo for Android '
+    + 'and make the feed yours.</p>'
+    + `<div class="cta-row">${downloadButton(settings)}`
+    + '<a class="btn ghost" href="#features">See features</a></div>'
+    + (settings.apkUrl
+      ? `<p class="note">Android APK, version ${escapeHtml(settings.latestVersionName)}. Free to use.</p>`
+      : '<p class="note">The Android download is being prepared and will appear here.</p>')
+    + '</div></section></div>'
     + webFooter();
   return webPage({
     title: 'Rivo — posts, reels, chat and calls',
     description: 'Rivo is a social app for photos, reels, stories, group chat and voice/video calls, with an optional blue tick.',
     canonicalPath: '/',
     body,
+    bodyClass: 'landing',
+    script: true,
   });
 }
 
@@ -1022,14 +1279,15 @@ async function createApp(options = {}) {
     },
   });
   // Public website pages (landing, download, privacy, public profile):
-  // inline styles only, no scripts, images from self/data:/https:
-  // (avatars and post thumbnails can be https or data URIs).
+  // inline styles, one same-origin script (/site.js, scroll reveal on
+  // the landing page), images from self/data:/https: (avatars and
+  // post thumbnails can be https or data URIs).
   const webHelmet = helmet({
     crossOriginResourcePolicy: false,
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
-        scriptSrc: ["'none'"],
+        scriptSrc: ["'self'"],
         styleSrc: ["'self'", "'unsafe-inline'"],
         imgSrc: ["'self'", 'data:', 'https:'],
         fontSrc: ["'self'"],
@@ -1045,7 +1303,8 @@ async function createApp(options = {}) {
   app.use((req, res, next) => {
     if (req.path === '/admin' || req.path === '/admin/') return adminHelmet(req, res, next);
     if (req.path === '/' || req.path === '/download' || req.path === '/privacy'
-      || req.path.startsWith('/u/') || req.path.startsWith('/fonts/')) return webHelmet(req, res, next);
+      || req.path.startsWith('/u/') || req.path.startsWith('/fonts/')
+      || req.path === '/site.js') return webHelmet(req, res, next);
     return apiHelmet(req, res, next);
   });
   const corsOrigins = (process.env.CORS_ORIGIN || '*').split(',').map((s) => s.trim()).filter(Boolean);
@@ -1734,6 +1993,36 @@ async function createApp(options = {}) {
     return res.type('html').send(downloadPage(settings));
   }));
   app.get('/privacy', (req, res) => res.type('html').send(privacyPage()));
+  // Landing-page scroll reveal (same-origin, no tracking). Elements
+  // stay visible without JS; below-fold elements are hidden only by
+  // this script and revealed with IntersectionObserver.
+  const SITE_JS = `(function () {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    var els = Array.prototype.slice.call(document.querySelectorAll('[data-reveal]'));
+    if (!('IntersectionObserver' in window)) return;
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (entry.isIntersecting) {
+          entry.target.classList.add('in');
+          io.unobserve(entry.target);
+        }
+      });
+    }, { threshold: 0.12, rootMargin: '0px 0px -6% 0px' });
+    els.forEach(function (el) {
+      var rect = el.getBoundingClientRect();
+      if (rect.top > window.innerHeight * 0.92) {
+        el.classList.add('rv');
+        io.observe(el);
+      }
+    });
+  })();
+`;
+  app.get('/site.js', (req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.send(SITE_JS);
+  });
+
   app.get('/robots.txt', (req, res) => {
     res.type('text/plain').send(
       'User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\n'
