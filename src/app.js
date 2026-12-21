@@ -14,6 +14,9 @@ const { createDb } = require('./db');
 const USERNAME_RE = /^[a-z0-9_.]{3,30}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_IMAGE_CHARS = 2800000; // ~2.1 MB decoded base64 image
+const MAX_VIDEO_BYTES = 12 * 1024 * 1024; // 12 MB decoded reel video cap
+const VIDEO_MIME_TYPES = ['video/mp4', 'video/webm', 'video/quicktime'];
+const MAX_GROUP_MEMBERS_PER_REQUEST = 100;
 
 function fail(res, status, code, message) {
   return res.status(status).json({ error: message, code });
@@ -31,6 +34,7 @@ function publicUser(row, { includeEmail = false } = {}) {
     username: row.username,
     bio: row.bio || '',
     avatarUrl: row.avatar_url || null,
+    coverUrl: row.cover_url || null,
     createdAt: row.created_at,
   };
   if (includeEmail) user.email = row.email;
@@ -48,6 +52,8 @@ function publicPost(row) {
     imageUrl: row.image_url || null,
     mediaType: row.media_type,
     videoUrl: row.video_url || null,
+    mediaId: row.media_id ? Number(row.media_id) : null,
+    viewsCount: Number(row.views_count || 0),
     createdAt: row.created_at,
     likesCount: Number(row.likes_count || 0),
     commentsCount: Number(row.comments_count || 0),
@@ -93,6 +99,37 @@ function parseId(value) {
   return Number.isInteger(id) && id > 0 ? id : null;
 }
 
+function publicGroupMessage(row, senderRow) {
+  return {
+    id: Number(row.id),
+    groupId: Number(row.group_id),
+    senderId: Number(row.sender_id),
+    text: row.text,
+    createdAt: row.created_at,
+    sender: publicUser(senderRow),
+  };
+}
+
+/**
+ * Validate a memberIds array from a request body: must be an array of
+ * positive integer ids. Dedupes and drops `excludeId` (the caller, who
+ * is added separately / is already a member). Returns { ids } or
+ * { error }.
+ */
+function parseMemberIds(value, excludeId) {
+  if (!Array.isArray(value)) return { error: 'memberIds must be an array of user ids' };
+  if (value.length > MAX_GROUP_MEMBERS_PER_REQUEST) {
+    return { error: `memberIds must contain at most ${MAX_GROUP_MEMBERS_PER_REQUEST} ids` };
+  }
+  const ids = [];
+  for (const item of value) {
+    const id = parseId(item);
+    if (!id) return { error: 'memberIds must contain only valid user ids' };
+    if (id !== Number(excludeId) && !ids.includes(id)) ids.push(id);
+  }
+  return { ids };
+}
+
 /** Default Google ID-token verifier (real Google library). Tests may inject a fake. */
 async function defaultVerifyGoogleToken(idToken) {
   const clientIds = (process.env.GOOGLE_CLIENT_ID || '')
@@ -130,7 +167,10 @@ async function createApp(options = {}) {
   app.use(helmet({ crossOriginResourcePolicy: false }));
   const corsOrigins = (process.env.CORS_ORIGIN || '*').split(',').map((s) => s.trim()).filter(Boolean);
   app.use(cors({ origin: corsOrigins.includes('*') ? '*' : corsOrigins }));
-  app.use(express.json({ limit: '3mb' }));
+  // 18 MB so a 12 MB video sent as base64 (~16 MB of JSON) fits.
+  // Image values keep their own much smaller validation cap
+  // (MAX_IMAGE_CHARS); the decoded video cap is enforced in /api/media.
+  app.use(express.json({ limit: '18mb' }));
 
   const server = http.createServer(app);
   const io = new Server(server, {
@@ -168,12 +208,12 @@ async function createApp(options = {}) {
     return rows[0] || null;
   }
 
-  async function notify(userId, actorId, type, postId = null, messageId = null) {
+  async function notify(userId, actorId, type, postId = null, messageId = null, groupId = null) {
     if (Number(userId) === Number(actorId)) return null;
     const { rows } = await query(
-      `INSERT INTO notifications (user_id, actor_id, type, post_id, message_id)
-       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-      [userId, actorId, type, postId, messageId]
+      `INSERT INTO notifications (user_id, actor_id, type, post_id, message_id, group_id)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+      [userId, actorId, type, postId, messageId, groupId]
     );
     const row = rows[0];
     const actor = await getUserById(actorId);
@@ -182,6 +222,7 @@ async function createApp(options = {}) {
       type: row.type,
       postId: row.post_id ? Number(row.post_id) : null,
       messageId: row.message_id ? Number(row.message_id) : null,
+      groupId: row.group_id ? Number(row.group_id) : null,
       isRead: Boolean(row.is_read),
       createdAt: row.created_at,
       actor: publicUser(actor),
@@ -202,6 +243,132 @@ async function createApp(options = {}) {
     io.to(`user:${recipientId}`).emit('message:new', message);
     io.to(`user:${senderId}`).emit('message:new', message);
     await notify(recipientId, senderId, 'message', null, message.id);
+    return message;
+  }
+
+  // ---------- Group chat helpers ----------
+  async function getGroupById(id) {
+    const { rows } = await query('SELECT * FROM groups WHERE id = $1', [id]);
+    return rows[0] || null;
+  }
+
+  async function getGroupMembers(groupId) {
+    const { rows } = await query(
+      `SELECT u.* FROM group_members gm JOIN users u ON u.id = gm.user_id
+       WHERE gm.group_id = $1 ORDER BY gm.joined_at ASC, u.id ASC`,
+      [groupId]
+    );
+    return rows;
+  }
+
+  function publicGroup(row, memberRows, extra = {}) {
+    return {
+      id: Number(row.id),
+      name: row.name,
+      createdBy: Number(row.created_by),
+      memberCount: memberRows.length,
+      members: memberRows.map((r) => publicUser(r)),
+      createdAt: row.created_at,
+      ...extra,
+    };
+  }
+
+  /**
+   * Resolve a group the user belongs to. Returns { group } or sends the
+   * error response (400 bad id / 404 no such group / 403 not a member)
+   * and returns null.
+   */
+  async function requireGroupMember(req, res) {
+    const groupId = parseId(req.params.id);
+    if (!groupId) {
+      fail(res, 400, 'VALIDATION', 'Invalid group id');
+      return null;
+    }
+    const group = await getGroupById(groupId);
+    if (!group) {
+      fail(res, 404, 'NOT_FOUND', 'Group not found');
+      return null;
+    }
+    const { rows } = await query(
+      'SELECT group_id FROM group_members WHERE group_id = $1 AND user_id = $2',
+      [groupId, req.userId]
+    );
+    if (rows.length === 0) {
+      fail(res, 403, 'FORBIDDEN', 'You are not a member of this group');
+      return null;
+    }
+    return { group };
+  }
+
+  async function isGroupMember(groupId, userId) {
+    const { rows } = await query(
+      'SELECT group_id FROM group_members WHERE group_id = $1 AND user_id = $2',
+      [groupId, userId]
+    );
+    return rows.length > 0;
+  }
+
+  // All ids must exist. Dynamic placeholders (not ANY($1)) because
+  // pg-mem cannot cast an array parameter to int[].
+  async function usersExist(ids) {
+    if (ids.length === 0) return true;
+    const placeholders = ids.map((_, i) => `$${i + 1}`).join(', ');
+    const { rows } = await query(`SELECT id FROM users WHERE id IN (${placeholders})`, ids);
+    return rows.length === ids.length;
+  }
+
+  async function addGroupMembers(groupId, userIds) {
+    for (const userId of userIds) {
+      // ON CONFLICT DO NOTHING: already-members are ignored.
+      await query(
+        `INSERT INTO group_members (group_id, user_id) VALUES ($1, $2)
+         ON CONFLICT DO NOTHING`,
+        [groupId, userId]
+      );
+    }
+  }
+
+  // Unread = messages after my last_read_at (all of them if I have
+  // never read) not sent by me.
+  async function groupUnreadCount(userId, groupId = null) {
+    const params = groupId ? [userId, groupId] : [userId];
+    const { rows } = await query(
+      `SELECT COUNT(*) AS c FROM group_messages gm
+       JOIN group_members me ON me.group_id = gm.group_id AND me.user_id = $1
+       WHERE gm.sender_id <> $1
+         AND (me.last_read_at IS NULL OR gm.created_at > me.last_read_at)
+         ${groupId ? 'AND gm.group_id = $2' : ''}`,
+      params
+    );
+    return Number(rows[0].c);
+  }
+
+  async function markGroupRead(groupId, userId) {
+    await query(
+      'UPDATE group_members SET last_read_at = now() WHERE group_id = $1 AND user_id = $2',
+      [groupId, userId]
+    );
+  }
+
+  async function sendGroupMessage(senderId, group, text) {
+    const { rows } = await query(
+      `INSERT INTO group_messages (group_id, sender_id, text)
+       VALUES ($1, $2, $3) RETURNING *`,
+      [group.id, senderId, text]
+    );
+    const sender = await getUserById(senderId);
+    const message = publicGroupMessage(rows[0], sender);
+    const members = await getGroupMembers(group.id);
+    const payload = { message, groupId: Number(group.id), groupName: group.name };
+    for (const member of members) {
+      io.to(`user:${member.id}`).emit('group:message:new', payload);
+    }
+    for (const member of members) {
+      if (Number(member.id) !== Number(senderId)) {
+        await notify(member.id, senderId, 'group_message', null, null, group.id);
+      }
+    }
+    await markGroupRead(group.id, senderId);
     return message;
   }
 
@@ -283,6 +450,10 @@ async function createApp(options = {}) {
   app.use('/api', rateLimit({
     windowMs: 15 * 60 * 1000,
     max: Number(process.env.API_RATE_LIMIT_MAX || 1000),
+    // Video playback (GET /api/media/:id, token-protected) makes many
+    // Range requests per view and must not eat the API budget — on a
+    // shared/mobile IP that would break playback for everyone.
+    skip: (req) => req.method === 'GET' && /^\/media\/\d+$/.test(req.path),
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many requests, try again later', code: 'RATE_LIMITED' },
@@ -421,18 +592,22 @@ async function createApp(options = {}) {
   app.patch('/api/me', auth, wrap(async (req, res) => {
     const me = await getUserById(req.userId);
     if (!me) return fail(res, 404, 'NOT_FOUND', 'User not found');
-    let { name, bio, avatarUrl } = req.body;
+    let { name, bio, avatarUrl, coverUrl } = req.body;
     name = name === undefined ? me.name : (typeof name === 'string' ? name.trim() : '');
     bio = bio === undefined ? me.bio : (typeof bio === 'string' ? bio.trim() : null);
     avatarUrl = avatarUrl === undefined ? me.avatar_url : avatarUrl;
+    coverUrl = coverUrl === undefined ? me.cover_url : coverUrl;
     if (name.length < 1 || name.length > 60) return fail(res, 400, 'VALIDATION', 'name must be 1-60 characters');
     if (bio === null || bio.length > 300) return fail(res, 400, 'VALIDATION', 'bio must be at most 300 characters');
     if (avatarUrl !== null && avatarUrl !== '' && !isValidImageValue(avatarUrl)) {
       return fail(res, 400, 'VALIDATION', 'avatarUrl must be an http(s) URL or a small base64 data image');
     }
+    if (coverUrl !== null && coverUrl !== '' && !isValidImageValue(coverUrl)) {
+      return fail(res, 400, 'VALIDATION', 'coverUrl must be an http(s) URL or a small base64 data image');
+    }
     const { rows } = await query(
-      'UPDATE users SET name = $1, bio = $2, avatar_url = $3 WHERE id = $4 RETURNING *',
-      [name, bio, avatarUrl || null, req.userId]
+      'UPDATE users SET name = $1, bio = $2, avatar_url = $3, cover_url = $4 WHERE id = $5 RETURNING *',
+      [name, bio, avatarUrl || null, coverUrl || null, req.userId]
     );
     return res.json({ user: publicUser(rows[0], { includeEmail: true }) });
   }));
@@ -510,19 +685,34 @@ async function createApp(options = {}) {
     const caption = typeof req.body.caption === 'string' ? req.body.caption.trim() : '';
     const mediaType = req.body.mediaType === 'reel' ? 'reel' : 'image';
     const imageUrl = req.body.imageUrl || null;
-    const videoUrl = req.body.videoUrl || null;
+    let videoUrl = req.body.videoUrl || null;
+    let mediaId = null;
     if (caption.length > 2200) return fail(res, 400, 'VALIDATION', 'caption must be at most 2200 characters');
     if (mediaType === 'image' && !isValidImageValue(imageUrl)) {
       return fail(res, 400, 'VALIDATION', 'imageUrl is required (http(s) URL or small base64 data image)');
     }
-    if (mediaType === 'reel' && !isValidHttpUrl(videoUrl)) {
-      return fail(res, 400, 'VALIDATION', 'videoUrl (http/https) is required for a reel');
+    if (mediaType === 'reel' && req.body.mediaId !== undefined && req.body.mediaId !== null) {
+      // Reel from an uploaded video (POST /api/media). Takes precedence
+      // over videoUrl when both are sent.
+      mediaId = parseId(req.body.mediaId);
+      if (!mediaId) return fail(res, 400, 'VALIDATION', 'mediaId is not valid');
+      const media = await query(
+        'SELECT id, owner_id, access_token FROM media WHERE id = $1',
+        [mediaId]
+      );
+      if (!media.rows[0]) return fail(res, 400, 'VALIDATION', 'mediaId does not exist');
+      if (Number(media.rows[0].owner_id) !== req.userId) {
+        return fail(res, 403, 'FORBIDDEN', 'That media belongs to another user');
+      }
+      videoUrl = `/api/media/${mediaId}?t=${media.rows[0].access_token}`;
+    } else if (mediaType === 'reel' && !isValidHttpUrl(videoUrl)) {
+      return fail(res, 400, 'VALIDATION', 'videoUrl (http/https) or mediaId is required for a reel');
     }
     if (imageUrl && !isValidImageValue(imageUrl)) return fail(res, 400, 'VALIDATION', 'imageUrl is not valid or too large');
     const { rows } = await query(
-      `INSERT INTO posts (user_id, caption, image_url, media_type, video_url)
-       VALUES ($1, $2, $3, $4, $5) RETURNING id`,
-      [req.userId, caption, imageUrl, mediaType, videoUrl]
+      `INSERT INTO posts (user_id, caption, image_url, media_type, video_url, media_id)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+      [req.userId, caption, imageUrl, mediaType, videoUrl, mediaId]
     );
     const sql = `${postSelect.replaceAll('$ME', '$2')} WHERE p.id = $1`;
     const found = await query(sql, [rows[0].id, req.userId]);
@@ -534,6 +724,15 @@ async function createApp(options = {}) {
     const sql = `${postSelect.replaceAll('$ME', '$1')}
       WHERE p.user_id = $1 OR p.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1)
       ORDER BY p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
+    const { rows } = await query(sql, [req.userId, limit, offset]);
+    return res.json({ posts: rows.map(publicPost), limit, offset });
+  }));
+
+  app.get('/api/me/liked-posts', auth, wrap(async (req, res) => {
+    const { limit, offset } = pagination(req);
+    const sql = `${postSelect.replaceAll('$ME', '$1')}
+      JOIN likes lk ON lk.post_id = p.id AND lk.user_id = $1
+      ORDER BY lk.created_at DESC, p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
     const { rows } = await query(sql, [req.userId, limit, offset]);
     return res.json({ posts: rows.map(publicPost), limit, offset });
   }));
@@ -585,6 +784,17 @@ async function createApp(options = {}) {
     if (rows.length > 0) await notify(post.user_id, req.userId, 'like', postId);
     const count = await query('SELECT COUNT(*) AS c FROM likes WHERE post_id = $1', [postId]);
     return res.json({ liked: true, likesCount: Number(count.rows[0].c) });
+  }));
+
+  app.post('/api/posts/:id/view', auth, wrap(async (req, res) => {
+    const postId = parseId(req.params.id);
+    if (!postId) return fail(res, 400, 'VALIDATION', 'Invalid post id');
+    const { rows } = await query(
+      'UPDATE posts SET views_count = COALESCE(views_count, 0) + 1 WHERE id = $1 RETURNING views_count',
+      [postId]
+    );
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    return res.json({ viewsCount: Number(rows[0].views_count) });
   }));
 
   app.delete('/api/posts/:id/like', auth, wrap(async (req, res) => {
@@ -639,6 +849,120 @@ async function createApp(options = {}) {
     });
   }));
 
+  // ---------- Media upload / playback (reel videos) ----------
+  // Videos are stored as BYTEA in Postgres (12 MB decoded cap). The
+  // playback URL carries an unguessable access token because a video
+  // element cannot send an Authorization header.
+  app.post('/api/media', auth, wrap(async (req, res) => {
+    const kind = req.body.kind;
+    if (kind !== 'video') return fail(res, 400, 'VALIDATION', "kind must be 'video'");
+    let dataBase64 = typeof req.body.dataBase64 === 'string' ? req.body.dataBase64.trim() : '';
+    let mimeType = typeof req.body.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
+    const dataUri = /^data:([^;,]+);base64,(.*)$/s.exec(dataBase64);
+    if (dataUri) {
+      const uriMime = dataUri[1].trim().toLowerCase();
+      if (mimeType && mimeType !== uriMime) {
+        return fail(res, 400, 'VALIDATION', 'mimeType does not match the data URI type');
+      }
+      mimeType = uriMime;
+      dataBase64 = dataUri[2];
+    }
+    if (!VIDEO_MIME_TYPES.includes(mimeType)) {
+      return fail(res, 400, 'VALIDATION', `mimeType must be one of: ${VIDEO_MIME_TYPES.join(', ')}`);
+    }
+    // Tolerate whitespace/newlines (some encoders insert them), then
+    // require a strict base64 charset.
+    const compact = dataBase64.replace(/\s+/g, '');
+    if (!compact || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+      return fail(res, 400, 'VALIDATION', 'dataBase64 must be valid base64');
+    }
+    const padding = compact.endsWith('==') ? 2 : compact.endsWith('=') ? 1 : 0;
+    const approxBytes = Math.floor((compact.length * 3) / 4) - padding;
+    if (approxBytes > MAX_VIDEO_BYTES) {
+      return fail(res, 413, 'TOO_LARGE', 'Video is too large (max 12 MB)');
+    }
+    const buffer = Buffer.from(compact, 'base64');
+    if (buffer.length === 0) return fail(res, 400, 'VALIDATION', 'dataBase64 must not be empty');
+    if (buffer.length > MAX_VIDEO_BYTES) {
+      return fail(res, 413, 'TOO_LARGE', 'Video is too large (max 12 MB)');
+    }
+    // Reject non-canonical base64 that Buffer.from silently tolerated.
+    if (buffer.toString('base64').replace(/=+$/, '') !== compact.replace(/=+$/, '')) {
+      return fail(res, 400, 'VALIDATION', 'dataBase64 must be valid base64');
+    }
+    const accessToken = crypto.randomBytes(24).toString('hex');
+    // decode(..., 'base64') stores the true binary bytes in the BYTEA
+    // column on real PostgreSQL; db.js registers the same function for
+    // pg-mem, whose raw-Buffer parameter handling corrupts binary data.
+    const { rows } = await query(
+      `INSERT INTO media (owner_id, kind, mime_type, size_bytes, access_token, data)
+       VALUES ($1, $2, $3, $4, $5, decode($6, 'base64'))
+       RETURNING id, size_bytes, mime_type, access_token`,
+      [req.userId, kind, mimeType, buffer.length, accessToken, buffer.toString('base64')]
+    );
+    const row = rows[0];
+    return res.status(201).json({
+      mediaId: Number(row.id),
+      url: `/api/media/${Number(row.id)}?t=${row.access_token}`,
+      sizeBytes: Number(row.size_bytes),
+      mimeType: row.mime_type,
+    });
+  }));
+
+  app.get('/api/media/:id', wrap(async (req, res) => {
+    const mediaId = parseId(req.params.id);
+    if (!mediaId) return fail(res, 404, 'NOT_FOUND', 'Media not found');
+    const { rows } = await query(
+      'SELECT id, mime_type, size_bytes, access_token, data FROM media WHERE id = $1',
+      [mediaId]
+    );
+    const row = rows[0];
+    if (!row) return fail(res, 404, 'NOT_FOUND', 'Media not found');
+    const token = typeof req.query.t === 'string' ? req.query.t : '';
+    const expected = Buffer.from(String(row.access_token));
+    const given = Buffer.from(token);
+    if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+      return fail(res, 403, 'FORBIDDEN', 'Invalid media access token');
+    }
+    const data = Buffer.isBuffer(row.data) ? row.data : Buffer.from(row.data);
+    const total = data.length;
+    res.setHeader('Content-Type', row.mime_type);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+
+    const range = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+    if (range && match && (match[1] !== '' || match[2] !== '')) {
+      let start;
+      let end;
+      if (match[1] === '') {
+        // Suffix range: last N bytes.
+        const suffix = Number(match[2]);
+        if (suffix === 0) {
+          res.setHeader('Content-Range', `bytes */${total}`);
+          return fail(res, 416, 'RANGE_NOT_SATISFIABLE', 'Range not satisfiable');
+        }
+        start = Math.max(0, total - suffix);
+        end = total - 1;
+      } else {
+        start = Number(match[1]);
+        end = match[2] === '' ? total - 1 : Math.min(Number(match[2]), total - 1);
+      }
+      if (start > end || start >= total) {
+        res.setHeader('Content-Range', `bytes */${total}`);
+        return fail(res, 416, 'RANGE_NOT_SATISFIABLE', 'Range not satisfiable');
+      }
+      const chunk = data.subarray(start, end + 1);
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${total}`,
+        'Content-Length': chunk.length,
+      });
+      return res.end(chunk);
+    }
+    res.writeHead(200, { 'Content-Length': total });
+    return res.end(data);
+  }));
+
   // ---------- Stories (24h) ----------
   app.post('/api/stories', auth, wrap(async (req, res) => {
     const imageUrl = req.body.imageUrl || null;
@@ -668,6 +992,26 @@ async function createApp(options = {}) {
          AND (s.user_id = $1 OR s.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1))
        ORDER BY s.created_at DESC LIMIT 100`,
       [req.userId]
+    );
+    return res.json({
+      stories: rows.map((r) => ({
+        id: Number(r.id), imageUrl: r.image_url, caption: r.caption,
+        createdAt: r.created_at, expiresAt: r.expires_at,
+        author: { id: Number(r.user_id), name: r.author_name, username: r.author_username, avatarUrl: r.author_avatar_url || null },
+      })),
+    });
+  }));
+
+  // Profile tab: one user's active stories (follow not required).
+  app.get('/api/users/:id/stories', auth, wrap(async (req, res) => {
+    const userId = parseId(req.params.id);
+    if (!userId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    const { rows } = await query(
+      `SELECT s.*, u.name AS author_name, u.username AS author_username, u.avatar_url AS author_avatar_url
+       FROM stories s JOIN users u ON u.id = s.user_id
+       WHERE s.expires_at > now() AND s.user_id = $1
+       ORDER BY s.created_at DESC LIMIT 100`,
+      [userId]
     );
     return res.json({
       stories: rows.map((r) => ({
@@ -709,7 +1053,8 @@ async function createApp(options = {}) {
       'SELECT COUNT(*) AS c FROM messages WHERE recipient_id = $1 AND is_read = false',
       [req.userId]
     );
-    return res.json({ unreadCount: Number(rows[0].c) });
+    const groupUnread = await groupUnreadCount(req.userId);
+    return res.json({ unreadCount: Number(rows[0].c) + groupUnread });
   }));
 
   app.get('/api/messages/:userId', auth, wrap(async (req, res) => {
@@ -753,6 +1098,153 @@ async function createApp(options = {}) {
     return res.status(201).json({ message });
   }));
 
+  // ---------- Group chat ----------
+  app.post('/api/groups', auth, wrap(async (req, res) => {
+    const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
+    if (name.length < 1 || name.length > 60) {
+      return fail(res, 400, 'VALIDATION', 'name must be 1-60 characters');
+    }
+    const parsed = parseMemberIds(req.body.memberIds, req.userId);
+    if (parsed.error) return fail(res, 400, 'VALIDATION', parsed.error);
+    if (parsed.ids.length < 1) {
+      return fail(res, 400, 'VALIDATION', 'At least one other member is required');
+    }
+    if (!(await usersExist(parsed.ids))) {
+      return fail(res, 400, 'VALIDATION', 'memberIds contains a user that does not exist');
+    }
+    const { rows } = await query(
+      'INSERT INTO groups (name, created_by) VALUES ($1, $2) RETURNING *',
+      [name, req.userId]
+    );
+    const group = rows[0];
+    await addGroupMembers(group.id, [req.userId, ...parsed.ids]);
+    const members = await getGroupMembers(group.id);
+    return res.status(201).json({ group: publicGroup(group, members) });
+  }));
+
+  app.get('/api/groups', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT g.* FROM groups g
+       JOIN group_members gm ON gm.group_id = g.id AND gm.user_id = $1`,
+      [req.userId]
+    );
+    const groups = [];
+    for (const group of rows) {
+      const members = await getGroupMembers(group.id);
+      const last = await query(
+        `SELECT * FROM group_messages WHERE group_id = $1
+         ORDER BY created_at DESC, id DESC LIMIT 1`,
+        [group.id]
+      );
+      let lastMessage = null;
+      if (last.rows[0]) {
+        const sender = await getUserById(last.rows[0].sender_id);
+        lastMessage = publicGroupMessage(last.rows[0], sender);
+      }
+      const unreadCount = await groupUnreadCount(req.userId, group.id);
+      groups.push(publicGroup(group, members, { lastMessage, unreadCount }));
+    }
+    // Most recent activity first (last message, else group creation).
+    groups.sort((a, b) => {
+      const aTime = new Date(a.lastMessage ? a.lastMessage.createdAt : a.createdAt).getTime();
+      const bTime = new Date(b.lastMessage ? b.lastMessage.createdAt : b.createdAt).getTime();
+      return bTime - aTime || b.id - a.id;
+    });
+    return res.json({ groups });
+  }));
+
+  app.get('/api/groups/:id', auth, wrap(async (req, res) => {
+    const found = await requireGroupMember(req, res);
+    if (!found) return undefined;
+    const members = await getGroupMembers(found.group.id);
+    return res.json({ group: publicGroup(found.group, members) });
+  }));
+
+  app.get('/api/groups/:id/messages', auth, wrap(async (req, res) => {
+    const found = await requireGroupMember(req, res);
+    if (!found) return undefined;
+    const group = found.group;
+    const members = await getGroupMembers(group.id);
+    const { rows } = await query(
+      `SELECT * FROM group_messages WHERE group_id = $1
+       ORDER BY created_at DESC, id DESC LIMIT 100`,
+      [group.id]
+    );
+    // Sender may have left the group, so resolve senders beyond the
+    // current member list too.
+    const senderCache = new Map(members.map((m) => [Number(m.id), m]));
+    const messages = [];
+    for (const row of rows.reverse()) {
+      if (!senderCache.has(Number(row.sender_id))) {
+        senderCache.set(Number(row.sender_id), await getUserById(row.sender_id));
+      }
+      messages.push(publicGroupMessage(row, senderCache.get(Number(row.sender_id))));
+    }
+    await markGroupRead(group.id, req.userId);
+    return res.json({
+      group: {
+        id: Number(group.id),
+        name: group.name,
+        memberCount: members.length,
+        members: members.map((m) => publicUser(m)),
+      },
+      messages,
+    });
+  }));
+
+  app.post('/api/groups/:id/messages', auth, wrap(async (req, res) => {
+    const found = await requireGroupMember(req, res);
+    if (!found) return undefined;
+    const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+    if (text.length < 1 || text.length > 2000) {
+      return fail(res, 400, 'VALIDATION', 'text must be 1-2000 characters');
+    }
+    const message = await sendGroupMessage(req.userId, found.group, text);
+    return res.status(201).json({ message });
+  }));
+
+  app.post('/api/groups/:id/members', auth, wrap(async (req, res) => {
+    const found = await requireGroupMember(req, res);
+    if (!found) return undefined;
+    const parsed = parseMemberIds(req.body.memberIds, req.userId);
+    if (parsed.error) return fail(res, 400, 'VALIDATION', parsed.error);
+    if (!Array.isArray(req.body.memberIds) || req.body.memberIds.length === 0) {
+      return fail(res, 400, 'VALIDATION', 'memberIds must be a non-empty array of user ids');
+    }
+    if (!(await usersExist(parsed.ids))) {
+      return fail(res, 400, 'VALIDATION', 'memberIds contains a user that does not exist');
+    }
+    await addGroupMembers(found.group.id, parsed.ids);
+    const members = await getGroupMembers(found.group.id);
+    return res.json({ group: publicGroup(found.group, members) });
+  }));
+
+  app.delete('/api/groups/:id/members/me', auth, wrap(async (req, res) => {
+    const found = await requireGroupMember(req, res);
+    if (!found) return undefined;
+    await query(
+      'DELETE FROM group_members WHERE group_id = $1 AND user_id = $2',
+      [found.group.id, req.userId]
+    );
+    const { rows } = await query(
+      'SELECT COUNT(*) AS c FROM group_members WHERE group_id = $1',
+      [found.group.id]
+    );
+    if (Number(rows[0].c) === 0) {
+      // Last member left: delete the group (messages/members/
+      // notifications cascade).
+      await query('DELETE FROM groups WHERE id = $1', [found.group.id]);
+    }
+    return res.json({ ok: true, left: true });
+  }));
+
+  app.post('/api/groups/:id/read', auth, wrap(async (req, res) => {
+    const found = await requireGroupMember(req, res);
+    if (!found) return undefined;
+    await markGroupRead(found.group.id, req.userId);
+    return res.json({ ok: true });
+  }));
+
   // ---------- Notifications ----------
   app.get('/api/notifications', auth, wrap(async (req, res) => {
     const { rows } = await query(
@@ -772,6 +1264,7 @@ async function createApp(options = {}) {
         type: r.type,
         postId: r.post_id ? Number(r.post_id) : null,
         messageId: r.message_id ? Number(r.message_id) : null,
+        groupId: r.group_id ? Number(r.group_id) : null,
         isRead: Boolean(r.is_read),
         createdAt: r.created_at,
         actor: { id: Number(r.actor_id), name: r.actor_name, username: r.actor_username, avatarUrl: r.actor_avatar_url || null },
@@ -849,7 +1342,7 @@ async function createApp(options = {}) {
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
     if (err && err.type === 'entity.too.large') {
-      return fail(res, 413, 'TOO_LARGE', 'Request body too large (max 3 MB; use a smaller image)');
+      return fail(res, 413, 'TOO_LARGE', 'Request body too large (videos are capped at 12 MB; use a smaller file)');
     }
     if (err && err.type === 'entity.parse.failed') {
       return fail(res, 400, 'BAD_JSON', 'Request body is not valid JSON');
@@ -904,6 +1397,43 @@ async function createApp(options = {}) {
       const recipientId = parseId(payload && payload.recipientId);
       if (recipientId) io.to(`user:${recipientId}`).emit('typing:stop', { fromUserId: userId });
     });
+
+    // ---------- Group chat realtime ----------
+    socket.on('group:message:send', async (payload, ack) => {
+      try {
+        const groupId = parseId(payload && payload.groupId);
+        const text = payload && typeof payload.text === 'string' ? payload.text.trim() : '';
+        if (!groupId) throw new Error('Invalid groupId');
+        if (text.length < 1 || text.length > 2000) throw new Error('text must be 1-2000 characters');
+        const group = await getGroupById(groupId);
+        if (!group) throw new Error('Group not found');
+        if (!(await isGroupMember(groupId, userId))) {
+          throw new Error('You are not a member of this group');
+        }
+        const message = await sendGroupMessage(userId, group, text);
+        if (typeof ack === 'function') ack({ ok: true, message });
+      } catch (err) {
+        if (typeof ack === 'function') ack({ ok: false, error: err.message });
+      }
+    });
+
+    async function relayGroupTyping(event, payload) {
+      try {
+        const groupId = parseId(payload && payload.groupId);
+        if (!groupId) return;
+        if (!(await isGroupMember(groupId, userId))) return; // silent drop
+        const members = await getGroupMembers(groupId);
+        for (const member of members) {
+          if (Number(member.id) !== userId) {
+            io.to(`user:${member.id}`).emit(event, { groupId, fromUserId: userId });
+          }
+        }
+      } catch (err) {
+        console.error('[rivo] group typing relay failed:', err.message);
+      }
+    }
+    socket.on('group:typing:start', (payload) => relayGroupTyping('group:typing:start', payload));
+    socket.on('group:typing:stop', (payload) => relayGroupTyping('group:typing:stop', payload));
 
     // ---------- Voice/video call signaling (WebRTC) ----------
     // Client emits call:invite/accept/reject/end/signal; see API.md.

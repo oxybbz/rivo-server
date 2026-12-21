@@ -28,8 +28,26 @@ async function createDb() {
     });
     mode = 'postgres';
   } else {
-    const { newDb } = require('pg-mem');
+    const { newDb, DataType } = require('pg-mem');
     const mem = newDb();
+    // pg-mem has no native encode()/decode(), and passing a raw Buffer
+    // parameter for a BYTEA column corrupts non-UTF8 bytes (it is
+    // stringified). Real PostgreSQL has encode/decode built in, so the
+    // app inserts media with decode($base64, 'base64'); registering the
+    // same functions here makes the exact same SQL round-trip binary
+    // data correctly on pg-mem too. Only affects the local fallback.
+    mem.public.registerFunction({
+      name: 'decode',
+      args: [DataType.text, DataType.text],
+      returns: DataType.bytea,
+      implementation: (value, format) => (value == null ? null : Buffer.from(value, format)),
+    });
+    mem.public.registerFunction({
+      name: 'encode',
+      args: [DataType.bytea, DataType.text],
+      returns: DataType.text,
+      implementation: (value, format) => (value == null ? null : Buffer.from(value).toString(format)),
+    });
     const pgAdapter = mem.adapters.createPg();
     pool = new pgAdapter.Pool();
     mode = 'pg-mem (in-memory, local only)';
@@ -120,6 +138,62 @@ async function createDb() {
     CREATE INDEX IF NOT EXISTS idx_stories_expires ON stories(expires_at);
     CREATE INDEX IF NOT EXISTS idx_calls_caller_created ON calls(caller_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_calls_callee_created ON calls(callee_id, created_at DESC);
+
+    -- v2.2 additions. The live database already has real user data, so
+    -- every change here is backward-compatible: new tables use
+    -- CREATE TABLE IF NOT EXISTS and new columns on existing tables use
+    -- ALTER TABLE ... ADD COLUMN IF NOT EXISTS (supported by both real
+    -- PostgreSQL and pg-mem). Existing rows get NULL / the column
+    -- default; nothing is dropped, renamed, or rewritten.
+
+    -- Uploaded media (reel videos). data is the raw file bytes (BYTEA).
+    CREATE TABLE IF NOT EXISTS media (
+      id SERIAL PRIMARY KEY,
+      owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      access_token TEXT NOT NULL,
+      data BYTEA NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS idx_media_owner ON media(owner_id, created_at DESC);
+
+    -- Group chat. Separate from the 1-to-1 messages table, which is
+    -- not altered.
+    CREATE TABLE IF NOT EXISTS groups (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS group_members (
+      group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      joined_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      last_read_at TIMESTAMPTZ,
+      PRIMARY KEY (group_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS group_messages (
+      id SERIAL PRIMARY KEY,
+      group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+      sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      text TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members(user_id);
+    CREATE INDEX IF NOT EXISTS idx_group_messages_group ON group_messages(group_id, created_at DESC);
+
+    -- New columns on existing tables (cover photo, reel media/views,
+    -- group notifications). media/groups must exist before these FKs.
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS cover_url TEXT;
+    ALTER TABLE posts ADD COLUMN IF NOT EXISTS media_id INTEGER REFERENCES media(id) ON DELETE SET NULL;
+    ALTER TABLE posts ADD COLUMN IF NOT EXISTS views_count INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE notifications ADD COLUMN IF NOT EXISTS group_id INTEGER REFERENCES groups(id) ON DELETE CASCADE;
+    -- Real PostgreSQL fills existing rows with the DEFAULT 0 above, so
+    -- this backfill matches nothing there; it only guards any row that
+    -- somehow has a NULL views_count. (Reads/increments also COALESCE.)
+    UPDATE posts SET views_count = 0 WHERE views_count IS NULL;
   `);
 
   return {
