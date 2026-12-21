@@ -1530,10 +1530,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 8, name 2.5, apkUrl GitHub release v2.5)',
-      r.status === 200 && r.data.latestVersionCode === 8
-      && r.data.latestVersionName === '2.5'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v2.5/rivo.apk'
+    check('app-version defaults (code 9, name 2.6, apkUrl GitHub release v2.6)',
+      r.status === 200 && r.data.latestVersionCode === 9
+      && r.data.latestVersionName === '2.6'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v2.6/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price 99, not verified, no pending',
@@ -1778,6 +1778,18 @@ async function main() {
     check('landing has no external CDN assets',
       !/<script[^>]+src="https?:\/\//.test(pageHtml)
       && !/<link[^>]+rel="stylesheet"/.test(pageHtml));
+    check('landing reference design: fan cards, floating cards, bands, footer columns',
+      pageHtml.includes('class="landing"') && pageHtml.includes('fan-card fan-3')
+      && pageHtml.includes('float-card fc-reels') && pageHtml.includes('band band-blue')
+      && pageHtml.includes('foot-grid') && pageHtml.includes('Admin login')
+      && pageHtml.includes('data-reveal') && pageHtml.includes('/site.js')
+      && pageHtml.includes('Your Rivo.'));
+    raw = await fetch(`${base}/site.js`);
+    pageHtml = await raw.text();
+    check('/site.js serves same-origin reveal script with reduced-motion guard',
+      raw.status === 200 && pageHtml.includes('IntersectionObserver')
+      && pageHtml.includes('prefers-reduced-motion')
+      && (raw.headers.get('content-type') || '').includes('javascript'));
     raw = await fetch(`${base}/download`, { redirect: 'manual' });
     await raw.arrayBuffer();
     check('/download redirects to apkUrl when published',
