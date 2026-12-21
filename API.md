@@ -5,14 +5,17 @@ Base URL: local `http://localhost:3000`, deployed e.g.
 
 - Requests/responses are JSON. Send `Content-Type: application/json`.
 - **Auth:** every endpoint except register/login/Google/forgot-password/
-  reset-password/health and the `/admin` page needs
+  reset-password/health, the website pages and the `/admin` page needs
   `Authorization: Bearer <token>` where `<token>` is the JWT returned by
   register/login/Google (expires in 7 days by default). Tokens carry a
-  `tv` (token version) claim: banning a user or changing/resetting their
-  password bumps the version and revokes all earlier tokens
-  (`401 TOKEN_REVOKED`, or `401 ACCOUNT_BANNED` while banned). Tokens
-  issued before `tv` existed count as version 0 and keep working until
-  the first bump. Socket.io connections enforce the same checks.
+  `tv` (token version) claim and a `jti` login-session id: banning a
+  user or changing/resetting their password bumps the version and
+  revokes all earlier tokens (`401 TOKEN_REVOKED`, or
+  `401 ACCOUNT_BANNED` while banned), and revoking a session blocks
+  just that device (`401 SESSION_REVOKED`). Legacy tokens without
+  `tv`/`jti` keep working (missing `tv` counts as 0) until the first
+  bump. Socket.io connections enforce the same checks. Auth endpoints
+  are rate limited per IP.
 - **Errors:** `{ "error": "human message", "code": "MACHINE_CODE" }` with
   HTTP 400 validation, 401 auth, 403 forbidden (not admin / banned login),
   404 not found, 409 conflict, 413 body too large, 429 rate limited,
@@ -25,10 +28,13 @@ Base URL: local `http://localhost:3000`, deployed e.g.
 ```jsonc
 // user (email only included for yourself)
 { "id": 1, "name": "Alice A", "username": "alice", "bio": "",
-  "avatarUrl": null, "coverUrl": null, "createdAt": "2026-12-21T...",
-  "email": "alice@example.com", "isAdmin": false,  // isAdmin only on your own object
+  "avatarUrl": null, "coverUrl": null, "verified": false,  // blue tick
+  "createdAt": "2026-12-21T...",
+  "email": "alice@example.com", "isAdmin": false,  // own object only:
+  "verifiedUntil": null,                            // own object only
   // on profile/search/follow lists also:
   "postsCount": 3, "followersCount": 10, "followingCount": 5, "isFollowing": true }
+// Every user/author/actor/partner object everywhere carries "verified".
 
 // post
 { "id": 1, "caption": "First Rivo post!", "imageUrl": "https://.../photo.jpg",
@@ -36,9 +42,13 @@ Base URL: local `http://localhost:3000`, deployed e.g.
   "videoUrl": null,               // set for reels; uploaded reels use
                                   // "/api/media/<id>?t=<token>" (relative)
   "mediaId": null,                // set for uploaded-video reels
+  "privacy": "public",            // "public" | "followers" | "private"
+  "music": null,                  // or { id, title, artist, streamUrl }
   "viewsCount": 0,
-  "createdAt": "...", "likesCount": 1, "commentsCount": 2, "likedByMe": false,
-  "author": { "id": 2, "name": "Bob B", "username": "bob", "avatarUrl": null } }
+  "createdAt": "...", "likesCount": 1, "commentsCount": 2,
+  "likedByMe": false, "savedByMe": false,
+  "author": { "id": 2, "name": "Bob B", "username": "bob",
+              "avatarUrl": null, "verified": false } }
 
 // message
 { "id": 1, "senderId": 1, "recipientId": 2, "text": "Hello!",
@@ -76,6 +86,10 @@ Body: `{ "email": "alice@example.com", "password": "..." }`
   accounts, which have no password).
 - `403 ACCOUNT_BANNED` if the account is banned (checked only after the
   password matches, so bans are not revealed to password guessers).
+- With email two-step on: `200 { "twoStepRequired": true, "email" }`
+  and a code is emailed; finish with `POST /api/auth/login/verify`
+  (see Account security). Send `X-Device-Name` for a friendly session
+  device label.
 
 ## Auth — Google
 
@@ -135,13 +149,20 @@ Body: `{ "currentPassword": "...", "newPassword": "at-least-8-chars" }`
 Body (any subset): `{ "name": "...", "bio": "max 300 chars", "avatarUrl": "https://... or data:image/...;base64,... or null", "coverUrl": "https://... or data:image/...;base64,... or null" }`
 `coverUrl` is the profile cover photo; `null` or `""` clears it (same
 for `avatarUrl`). `200 { "user": {...} }`
+`@username` mentions in the bio are stored and linked by clients and
+the public profile page; they do not send notifications.
 
 ### `GET /api/users/search?q=bob` — auth
 Searches username + name (case-insensitive), excludes yourself, max 30.
 `200 { "users": [{user with counts + isFollowing}] }` (empty `q` → empty list)
 
 ### `GET /api/users/:username` — auth
-`200 { "user": {user with counts, isFollowing, isMe} }` · `404` if no such user.
+`200 { "user": {user with counts, isFollowing, isMe, isBlocked} }` · `404` if no such user.
+
+### `GET /api/search?q=zebra&limit&offset` — auth
+Combined search: `{ "users": [...], "posts": [...], "limit", "offset" }`.
+Post results enforce privacy and blocks; user results hide blocked
+accounts (either direction).
 
 ### `POST /api/users/:id/follow` — auth
 Follow user `:id` (idempotent). `200 { "following": true }`
@@ -155,15 +176,22 @@ Creates a `follow` notification for them (first time only).
 `200 { "users": [{user with counts + isFollowing}] }` (newest first, max 100)
 
 ### `GET /api/users/:id/posts?limit&offset` — auth
-That user's posts/reels, newest first. `200 { "posts": [{post}], "limit", "offset" }`
+That user's posts/reels, newest first, privacy-filtered for you.
+`200 { "posts": [{post}], "limit", "offset" }`
 
 ### `GET /api/users/:id/stories` — auth
 That user's active (unexpired) stories, newest first, same story shape
-as `GET /api/stories`. No follow required (profile tab).
+as `GET /api/stories`. Public stories need no follow (profile tab);
+followers/private stories follow the privacy rule.
 `200 { "stories": [{story}] }`
 
 ### `GET /api/me/liked-posts?limit&offset` — auth
-Posts you liked, newest like first. `200 { "posts": [{post}], "limit", "offset" }`
+Posts you liked, newest like first, privacy-filtered (a post that
+became private disappears). `200 { "posts": [{post}], "limit", "offset" }`
+
+### `GET /api/me/saved-posts?limit&offset` — auth
+Posts you saved, newest save first, privacy-filtered. Same shape.
+(`GET /api/me/saved` is an alias.)
 
 ## Posts, feed, reels
 
@@ -192,15 +220,43 @@ another user. Uploaded reels return `videoUrl` as the relative
 `/api/media/<id>?t=<token>` — prepend the base URL to play.
 `201 { "post": {post} }`
 
+Optional on any post: `"privacy": "public" | "followers" | "private"`
+(default `public`; followers = author + their followers, private =
+author only) and `"musicId": 3` (library track or your own upload;
+`403` for another user's own track). Privacy is enforced in feed,
+profile posts, reels, search, `GET /api/posts/:id`, liked, saved and
+the public profile page; admins moderate private posts only via
+`/api/admin/*`. `@username` mentions in the caption notify each
+mentioned existing user once (`mention` notification with `postId`;
+no self-notify).
+
 ### `GET /api/feed?limit&offset` — auth
-Posts + reels from accounts you follow and yourself, newest first.
+Posts + reels from accounts you follow and yourself, privacy- and
+block-filtered. **Feed boost:** verified authors' posts come first,
+then newest first within each group.
 `200 { "posts": [{post}], "limit", "offset" }`
 
 ### `GET /api/reels?limit&offset` — auth
-All reels (discovery), newest first. Same response shape as feed.
+All reels you may see (discovery), newest first, privacy- and
+block-filtered. Same response shape as feed.
 
 ### `GET /api/posts/:id` — auth
-`200 { "post": {post} }` · `404` if missing.
+`200 { "post": {post} }` · `404` if missing **or not visible to you**
+(private/followers posts look identical to missing ones).
+
+### `PATCH /api/posts/:id` — auth, owner only
+Body (any subset): `{ "privacy": "private", "caption": "new caption" }`
+`200 { "post": {post} }` · `403` not your post. New `@mentions` in an
+edited caption notify once (already-notified users are not repeated).
+
+### `DELETE /api/posts/:id` — auth, owner or admin
+Deletes the post and, when unreferenced, its uploaded media.
+`200 { "ok": true, "deletedPostId": 1 }` · `403` not yours.
+
+### `POST /api/posts/:id/save` — auth
+Save/bookmark a post you can see. `200 { "saved": true }`
+### `DELETE /api/posts/:id/save` — auth
+`200 { "saved": false }`
 
 ### `POST /api/posts/:id/view` — auth
 Count one view (call when a reel starts playing).
@@ -222,8 +278,9 @@ Body: `{ "text": "1-1000 chars" }` → `201 { "comment": {...} }`
 
 ## Media (reel video upload / playback)
 
-Videos are stored in Postgres (BYTEA). **Decoded cap 12 MB** — compress
-on the device before uploading. See README for the storage warning.
+Videos are stored in Postgres (BYTEA). **Decoded cap 12 MB** (**25 MB**
+for blue-tick subscribers) — compress on the device before uploading.
+See README for the storage warning.
 
 ### `POST /api/media` — auth
 Body:
@@ -235,7 +292,8 @@ Body:
   (and match the data-URI type if one is sent).
 - `201 { "mediaId": 12, "url": "/api/media/12?t=<access-token>",
   "sizeBytes": 123456, "mimeType": "video/mp4" }`
-- `413 TOO_LARGE` if the decoded video is over 12 MB.
+- `413 TOO_LARGE` if the decoded video is over your cap (12 MB, or
+  25 MB when verified); the error message names the cap.
 - Then create the reel with `POST /api/posts` + `mediaId` (above).
 
 ### `GET /api/media/:id?t=<access-token>` — no auth header, token required
@@ -250,8 +308,11 @@ token, `404` unknown id, `416` unsatisfiable range.
 ## Stories (24-hour)
 
 ### `POST /api/stories` — auth
-Body: `{ "imageUrl": "https://... or data:image/...;base64,...", "caption": "optional, max 300" }`
-`201 { "story": { "id", "imageUrl", "caption", "createdAt", "expiresAt", "author": {user} } }`
+Body: `{ "imageUrl": "https://... or data:image/...;base64,...", "caption": "optional, max 300", "privacy": "public", "musicId": 3 }`
+(`privacy`/`musicId` optional, same rules as posts; caption mentions
+notify with `postId: null`.)
+`201 { "story": { "id", "imageUrl", "caption", "privacy", "music",
+"createdAt", "expiresAt", "author": {user} } }`
 `expiresAt` is 24 hours after creation.
 
 ### `GET /api/stories` — auth
@@ -329,12 +390,13 @@ Mark the group read. `200 { "ok": true }`
 ## Notifications
 
 Types: `like`, `comment`, `follow`, `message`, `group_message`,
-`announcement`. You never get notified about your own actions (except
-announcements, which go to every non-banned user including the admin).
-`groupId` is set for `group_message` and `null` otherwise.
-`title`/`body`/`text` are set for `announcement` (`text` is
-title + newline + body, for clients rendering a single field) and
-`null` otherwise.
+`announcement`, `mention`, `subscription`. You never get notified
+about your own actions (except announcements, which go to every
+non-banned user including the admin, and subscription decisions).
+`groupId` is set for `group_message` and `null` otherwise; `postId`
+is set for like/comment/mention-on-a-post. `title`/`body`/`text` are
+set for `announcement` and `subscription` (`text` is title + newline
++ body, for clients rendering a single field) and `null` otherwise.
 
 ### `GET /api/notifications` — auth
 `200 { "unreadCount": 2, "notifications": [
@@ -414,7 +476,9 @@ sender only and relay nothing.
 | server → other party | `call:signal` | `{ callId, from: { id, name, username }, fromUserId, data }` |
 | server → sender | `call:error` | `{ code, error, callId? }` — e.g. self-call, bad `kind`, not a participant |
 
-Rules: you cannot call yourself; `kind` must be `voice` or `video`; only
+Rules: you cannot call yourself; `kind` must be `voice` or `video`;
+calling across a block is refused with ack/`call:error` code
+`BLOCKED`; only
 the two participants can accept/reject/end/signal a call, and only the
 callee can accept/reject (the caller cancels with `call:end`).
 `call:signal` is relayed only to the other participant, while ringing or
@@ -423,6 +487,166 @@ last socket disconnects mid-call, the other party gets
 `call:ended` with `reason: "disconnect"` and the call is cleaned up.
 There is no server ring timeout — the app should time out and send
 `call:end`.
+
+
+## Music
+
+Tracks are stored in Postgres (BYTEA), **8 MB decoded cap**. The
+library (tracks with no owner, added by admins with a licence note)
+ships **empty** — no track is seeded without a verifiable licence.
+Users can also upload their own audio; own uploads are visible only
+to the uploader. A track can be attached to a post/story with
+`musicId` when it is a library track or your own upload.
+
+### `GET /api/music?q=` — auth
+Library tracks + your own uploads, optionally filtered by title/artist.
+`200 { "tracks": [{ "id", "title", "artist", "streamUrl", "own" }] }`
+(`streamUrl` is relative; prepend the base URL.)
+
+### `POST /api/music/upload` — auth
+Body: `{ "title": "1-120", "artist": "max 120", "mime": "mp3",
+"dataBase64": "<raw base64 or data URI>" }`
+`mime` accepts `mp3 | m4a | aac | ogg | wav` or the matching `audio/*`
+type (`audio/mpeg`, `audio/mp4`, `audio/aac`, `audio/ogg`,
+`audio/wav`). `201 { "track": {...} }` · `413 TOO_LARGE` over 8 MB.
+
+### `GET /api/music/:id/stream?t=<access-token>` — no auth header, token required
+Streams audio bytes with HTTP Range support, exactly like
+`GET /api/media/:id` (`206`/`200`/`403`/`404`/`416`).
+
+### `DELETE /api/music/:id` — auth
+Deletes your own uploaded track (posts/stories using it keep working
+without music). `200 { "ok": true, "deletedTrackId" }` · `404` if not yours.
+
+## Blue-tick subscription
+
+Verified = paid subscription active (`verifiedUntil` in the future),
+or permanently for admins and the `ADMIN_USERNAME` owner. Payment is
+manual: the user pays the bKash/Nagad number shown by
+`GET /api/subscription`, submits the transaction ID, and an admin
+approves it in the panel. Approval grants **30 days** (stacked on the
+current expiry when renewing) and sends a `subscription`
+notification. Verified perks: blue tick everywhere, **25 MB** reel
+uploads (vs 12 MB), and feed boost (verified authors' posts first,
+then newest first).
+
+### `GET /api/subscription` — auth
+`200 { "price": 99, "currency": "BDT", "durationDays": 30,
+"payment": { "bkash": "01...", "nagad": "01..." },
+"verified": false, "verifiedUntil": null, "pendingRequest": null }`
+`pendingRequest`, when present: `{ id, method, trxid, senderNumber,
+amount, status, note, createdAt, reviewedAt }`.
+
+### `POST /api/subscription/request` — auth
+Body: `{ "method": "bkash" | "nagad", "trxid": "...", "senderNumber": "01..." }`
+`201 { "request": {...}, "pendingRequest": {...} }`
+- `409 DUPLICATE_TRXID` — that transaction ID was already submitted
+  by someone (pending or approved; rejected ones free the ID again).
+- `409 PENDING_EXISTS` — you already have a pending request.
+
+### `GET /api/app-version` — no auth
+`200 { "latestVersionCode": 8, "latestVersionName": "2.5",
+"apkUrl": "", "releaseNotes": "", "forceUpdate": false }`
+(`apkUrl` empty = download not published yet.) Values come from the
+admin Settings tab.
+
+## Reports
+
+### `POST /api/reports` — auth
+Body: `{ "targetType": "post" | "user", "targetId": 1,
+"reason": "spam", "note": "optional, max 500" }`
+`reason` must be one of: `spam`, `harassment`, `hate_speech`,
+`violence`, `nudity_sexual`, `scam_fraud`, `impersonation`,
+`copyright`, `self_harm`, `other`.
+`201 { "report": { id, targetType, targetId, reason, note, status: "open", createdAt } }`
+`409 DUPLICATE_REPORT` if you already have an open report on the same
+target; you cannot report yourself or your own post.
+
+## Blocks
+
+### `POST /api/users/:id/block` — auth
+Blocks the user and unfollows in both directions.
+`200 { "blocked": true }`
+While blocked (either direction): follow, 1-to-1 message send (REST
+and socket), and call invite are refused with `403 BLOCKED`
+(socket call ack code `BLOCKED`), and the blocker's feed, reels and
+search hide the blocked user's posts. Group chat is unaffected.
+
+### `DELETE /api/users/:id/block` — auth
+`200 { "blocked": false }` (follows are not restored automatically).
+
+### `GET /api/me/blocked` — auth
+`200 { "users": [{user}] }`, newest block first.
+
+## Account security: sessions, login alerts, email two-step
+
+Every register/login/Google login creates a **session**; the JWT
+carries its id as `jti`. Send `X-Device-Name: <label>` on login for a
+friendly device name (otherwise the User-Agent is parsed). Legacy
+tokens without `jti` keep working under the `tv` rules.
+
+**Login alerts** (default on): signing in from a device+IP combo never
+seen for the account (not the first session after registering) emails
+the account holder via Brevo with device, time and IP.
+**Email two-step** (default off, email code only — no TOTP): when on,
+password login returns a challenge and emails a 6-digit code
+(hashed, 10 minutes, 5 attempts, one code per minute).
+
+### `POST /api/auth/login/verify` — no auth, rate limited
+Body: `{ "email": "...", "code": "123456" }` →
+`200 { "token", "user" }` (creates a session; code is single-use) ·
+`400 INVALID_CODE` / `400 EXPIRED_CODE`.
+When two-step is on, `POST /api/auth/login` instead returns
+`200 { "twoStepRequired": true, "email": "..." }` with no token.
+
+### `GET /api/me/sessions` — auth
+`200 { "sessions": [{ "id", "device", "ip", "createdAt",
+"lastActiveAt", "current" }] }` — active sessions only, newest first.
+With a legacy token, a synthetic
+`{ "id": "legacy", "device": "This device (older login)", "current": true }`
+entry is included first.
+
+### `DELETE /api/me/sessions/:id` — auth
+Revoke one of your sessions; that device's token stops working
+(`401 SESSION_REVOKED`). `200 { "ok": true, "revokedSessionId" }` ·
+`404` unknown/not yours/already revoked.
+
+### `POST /api/me/sessions/logout-others` — auth
+Revoke every session except the current one.
+`200 { "ok": true, "revokedCount": 2 }`
+
+### `POST /api/me/sessions/logout-all` — auth
+Revoke all sessions **and** bump `token_version`, so the current and
+any legacy tokens die too. The client should then log out locally.
+`200 { "ok": true, "revokedCount": 3 }`
+
+### `GET /api/me/security` — auth
+`200 { "loginAlerts": true, "twoStepEmail": false }`
+
+### `PATCH /api/me/security` — auth
+Body (any subset): `{ "loginAlerts": false }`,
+`{ "twoStepEmail": true, "password": "<current password>" }`.
+Toggling `twoStepEmail` in either direction requires the correct
+current `password` (`401 BAD_CREDENTIALS` otherwise; Google-only
+accounts must set a password first). `200 { loginAlerts, twoStepEmail }`
+
+Ban, password reset and admin password reset revoke all sessions;
+change-password revokes the other sessions and keeps the current one.
+
+## Website (public, no auth)
+
+- `GET /` — landing page (features, blue tick, FAQ, download button;
+  honest "Download coming soon" while `apkUrl` is empty).
+- `GET /download` — redirects to the settings `apkUrl` when set,
+  otherwise a "not published yet" page (`?page=1` forces the page).
+- `GET /privacy` — privacy policy.
+- `GET /u/:username` — public profile card (avatar, blue tick, bio
+  with @mentions linked, counts, recent **public** post thumbnails).
+  Banned/nonexistent profiles get an honest 404 page.
+- `GET /logo.png`, `GET /favicon.png` — the ghost logo
+  (`src/logo.png`), or 404 until that file is deployed.
+- `GET /sitemap.xml`, `GET /robots.txt`.
+
 
 ## Admin
 
@@ -434,20 +658,23 @@ recovery admin, removable only by changing the env var). Every
 default 30) and `?offset=`, and return `total`.
 
 **Panel:** `GET /admin` serves a self-contained admin web page (no
-external assets): log in with a Rivo admin account, then Dashboard /
-Users / Posts / Groups / Announcement tabs. The token is kept in
+external assets): log in with a Rivo admin account (email two-step is
+supported), then Dashboard / Users / Posts / Groups / Payments /
+Reports / Music / Settings / Announcement tabs. The token is kept in
 `sessionStorage`; a non-admin login is rejected by the stats check.
 
 ### `GET /api/admin/stats` — admin
 `200 { "stats": { "users", "bannedUsers", "admins", "posts", "reels",
 "groups", "messages", "groupMessages", "totalMessages",
 "activeStories", "mediaFiles", "mediaBytes" (sum of stored video
-bytes), "newUsersToday" (UTC day), "newUsers7d" } }`
+bytes), "newUsersToday" (UTC day), "newUsers7d", "verifiedUsers",
+"pendingPayments", "openReports", "musicTracks" (library) } }`
 
 ### `GET /api/admin/users?q=&limit=&offset=` — admin
 Search matches name/username/email. Each user: `{ id, name, username,
 email, avatarUrl, createdAt, postsCount, followersCount, isAdmin
-(effective, incl. env), isEnvAdmin, banned }`, newest first.
+(effective, incl. env), isEnvAdmin, verified, verifiedUntil, banned }`,
+newest first.
 
 ### `POST /api/admin/users/:id/ban` — admin
 Body `{ "banned": true|false }`. Banning revokes the user's tokens and
@@ -472,8 +699,9 @@ notifications/group memberships/groups they created/calls cascade.
 ### `GET /api/admin/posts?q=&type=&limit=&offset=` — admin
 `q` matches caption/author name/username; `type` is `image`, `reel`,
 or `all`. Each post: `{ id, caption, type, mediaType, imageUrl,
-videoUrl, mediaId, likesCount, commentsCount, viewsCount, createdAt,
-author: { id, name, username, avatarUrl } }`, newest first.
+videoUrl, mediaId, privacy, music, likesCount, commentsCount,
+viewsCount, createdAt, author: { id, name, username, avatarUrl,
+verified } }`, newest first. Admins see private posts here.
 
 ### `DELETE /api/admin/posts/:id` — admin
 Deletes the post and, when no other post references it, its uploaded
@@ -485,6 +713,53 @@ creator: { id, name, username } }`, newest first.
 
 ### `DELETE /api/admin/groups/:id` — admin
 Deletes the group; members/messages/notifications cascade.
+
+### `GET /api/admin/payments?status=&limit=&offset=` — admin
+Blue-tick payment requests, pending first. `status` is
+`pending | approved | rejected`. Each: `{ id, method, trxid,
+senderNumber, amount, status, note, createdAt, reviewedAt,
+user: { id, name, username, email, avatarUrl, verified, verifiedUntil } }`.
+
+### `POST /api/admin/payments/:id/approve` — admin
+Sets `verified_until = max(now, current) + 30 days`, marks approved,
+notifies the user (`subscription`). `409 ALREADY_REVIEWED` if not pending.
+
+### `POST /api/admin/payments/:id/reject` — admin
+Body `{ "note": "optional, shown to the user" }`. Marks rejected and
+notifies the user. The transaction ID becomes reusable.
+
+### `GET /api/admin/reports?status=&limit=&offset=` — admin
+Reports, open first. `status` is `open | dismissed`. Each:
+`{ id, targetType, targetId, reason, note, status, createdAt,
+reporter: {user}, target: {user} | {post summary} | null }`
+(`target` is null when it was since deleted).
+
+### `POST /api/admin/reports/:id/dismiss` — admin
+`200 { "ok": true, "report": {...} }`. To act instead, use
+`DELETE /api/admin/posts/:id` or `POST /api/admin/users/:id/ban`,
+then dismiss (the panel does this in one tap).
+
+### `GET /api/admin/music` — admin
+Library tracks: `{ "tracks": [{ id, title, artist, streamUrl, own:
+false, mimeType, sizeBytes, licence, createdAt }] }`.
+
+### `POST /api/admin/music` — admin
+Body: `{ "title", "artist", "mime", "dataBase64", "licence" }` —
+`licence` is **required** (where the track may legally be used).
+Same mime/8 MB rules as user uploads. `201 { "track": {...} }`
+
+### `DELETE /api/admin/music/:id` — admin
+Deletes a track (library or user upload, for moderation).
+
+### `GET /api/admin/settings` — admin
+`200 { "settings": { "subscriptionPrice": 99, "paymentBkash": "",
+"paymentNagad": "", "latestVersionCode": 8, "latestVersionName":
+"2.5", "apkUrl": "", "releaseNotes": "", "forceUpdate": false },
+...same fields at top level }` (defaults shown).
+
+### `PATCH /api/admin/settings` — admin
+Any subset of the settings fields; validated (`apkUrl` empty or
+http(s), price/version numbers in range). Returns the same shape.
 
 ### `POST /api/admin/announcement` — admin
 Body `{ "title": "1-120 chars", "body": "1-2000 chars" }`. Inserts an
@@ -510,11 +785,11 @@ const socket = io(BASE_URL, { auth: { token: "<jwt>" } });
 | server → client | `group:message:new` | `{ message: {group message}, groupId, groupName }` — sent to every member |
 | client → server | `group:typing:start` / `group:typing:stop` | `{ groupId }` (membership checked; silently dropped for non-members) |
 | server → client | `group:typing:start` / `group:typing:stop` | `{ groupId, fromUserId }` — relayed to the other members |
-| server → client | `notification:new` | `{ id, type, title, body, text, postId, messageId, groupId, isRead, createdAt, actor }` (title/body/text set for announcements) |
+| server → client | `notification:new` | `{ id, type, title, body, text, postId, messageId, groupId, isRead, createdAt, actor }` (title/body/text set for announcements/subscription) |
 | client → server | `call:invite` / `call:accept` / `call:reject` / `call:end` / `call:signal` | voice/video signaling — see "Voice/video calls" above |
 | server → client | `call:incoming` / `call:ringing` / `call:accepted` / `call:rejected` / `call:ended` / `call:signal` / `call:busy` / `call:offline` / `call:error` | see "Voice/video calls" above |
 
-Connections without a valid JWT are rejected, as are banned users and
-revoked (stale `tv`) tokens. Messages sent while the
+Connections without a valid JWT are rejected, as are banned users,
+revoked (stale `tv`) tokens and revoked sessions. Messages sent while the
 recipient is offline are stored and appear via `GET /api/messages/:userId`
 and the unread counts — realtime is a bonus, not the only delivery path.

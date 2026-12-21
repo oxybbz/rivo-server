@@ -1,11 +1,16 @@
 # Rivo Server
 
 Backend for **Rivo**, the Instagram-like Android social app. Real multi-user
-accounts, profiles (avatar + cover photo), follows, posts, reels
-(including real video upload), stories, likes, comments, realtime
-1-to-1 and group chat, notifications, voice/video call signaling
-(WebRTC), an admin panel with moderation (ban/delete/announcements),
-and forgot-password by emailed code.
+accounts, profiles (avatar + cover photo), follows, posts and stories
+with per-post privacy (public / followers / private), @mentions, reels
+(including real video upload), music tracks on posts/stories, likes,
+comments, saved posts, realtime 1-to-1 and group chat, notifications,
+voice/video call signaling (WebRTC), blocks and reports, a blue-tick
+subscription paid manually via bKash/Nagad, account security (login
+sessions, login-alert email, email two-step sign-in), a public
+website with profile pages, an admin panel with moderation
+(ban/delete/announcements/payments/reports/music/settings), and
+forgot-password by emailed code.
 
 - **Stack:** Node.js + Express + Socket.io (realtime chat) + JWT auth +
   bcrypt password hashing (`bcryptjs`) + PostgreSQL (`pg`)
@@ -41,9 +46,9 @@ See [.env.example](.env.example). Summary:
 | `JWT_EXPIRES_IN` | no | Default `7d`. |
 | `DATABASE_URL` | for real data | Postgres connection string (Neon). Empty = in-memory local fallback. |
 | `GOOGLE_CLIENT_ID` | for Google login | OAuth 2.0 Web client ID; comma-separate multiple IDs. Empty = Google endpoint returns 503. |
-| `ADMIN_USERNAME` | for admin panel | Rivo username that is always an admin (case-insensitive). Set to the owner's username; more admins can be granted in the panel. |
-| `BREVO_API_KEY` | for forgot-password email | Brevo API key (Settings -> SMTP & API). Empty = no reset email is sent (warning logged). |
-| `EMAIL_FROM` | for forgot-password email | Sender address verified in Brevo. |
+| `ADMIN_USERNAME` | for admin panel | Rivo username that is always an admin (case-insensitive) and permanently blue-tick verified. Set to the owner's username; more admins can be granted in the panel. |
+| `BREVO_API_KEY` | for email | Brevo API key (Settings -> SMTP & API). Used for password-reset codes, login alerts and two-step sign-in codes. Empty = no email is sent (warning logged). |
+| `EMAIL_FROM` | for email | Sender address verified in Brevo. |
 | `AUTH_RATE_LIMIT_MAX` / `FORGOT_RATE_LIMIT_MAX` / `API_RATE_LIMIT_MAX` | no | Per-IP 15-minute rate-limit overrides. Defaults 30 / 5 / 1000. |
 | `CORS_ORIGIN` | no | Comma-separated origins, or `*` (default). Restrict if a website client is added. |
 | `STUN_URL` | no | Comma-separated STUN URLs for calls. Default: public Google STUN. |
@@ -114,7 +119,9 @@ do/decide later. No deployment has been made from this folder.
 ## Reel video storage — read this (Neon free 1 GB)
 
 Uploaded reel videos are stored **inside Postgres** as BYTEA
-(`POST /api/media`, see API.md), capped at **12 MB decoded per video**.
+(`POST /api/media`, see API.md), capped at **12 MB decoded per video**
+(**25 MB for blue-tick subscribers**). Music tracks are BYTEA too,
+capped at 8 MB.
 That is simple and works today, but it eats the database:
 
 - **Neon free is 1 GB storage per project.** At the 12 MB cap that is
@@ -126,7 +133,7 @@ That is simple and works today, but it eats the database:
   every reel view streams the file out of the database.
 - The app should compress/resize videos on the device before upload
   (short vertical reels at modest bitrate are usually 1–4 MB), and
-  treat 12 MB as a hard ceiling, not a target.
+  treat the cap as a hard ceiling, not a target.
 - Before real growth, move media to object storage (e.g. Cloudflare R2
   / S3) + CDN and keep only URLs in Postgres. The `media` table and
   token-URL shape are designed so that swap does not change the app API.
@@ -135,11 +142,15 @@ That is simple and works today, but it eats the database:
 
 Open **`/admin`** on the deployed server (e.g.
 `https://<your-service>.onrender.com/admin`) and log in with a Rivo
-admin account. The panel is one self-contained page
-(`src/admin.html`, no external assets) with Dashboard stats, user
-search with ban/unban, make/remove admin, temporary-password reset
-(shown once) and delete, post search/delete, group list/delete, and
-announcements to all non-banned users.
+admin account (email two-step sign-in is supported). The panel is one
+self-contained page (`src/admin.html`, no external assets) with
+Dashboard stats, user search with ban/unban, make/remove admin,
+temporary-password reset (shown once) and delete, post search/delete,
+group list/delete, **Payments** (approve/reject blue-tick requests),
+**Reports** (dismiss / delete post / ban user), **Music** (upload
+licensed library tracks), **Settings** (subscription price, bKash/Nagad
+numbers, latest app version + APK URL), and announcements to all
+non-banned users.
 
 Who is an admin:
 
@@ -149,7 +160,7 @@ Who is an admin:
   database admins are lost. Change/remove the env var to change it.
 - Anyone granted admin in the panel (`users.is_admin` in the database).
 
-Moderation effects: banning revokes the user's login tokens and drops
+Moderation effects: banning revokes the user's login tokens/sessions and drops
 their realtime sockets immediately, and banned users cannot log in
 (email or Google) until unbanned. Deleting a user cascades their
 posts, media, stories, messages, follows, notifications, group
@@ -168,6 +179,47 @@ API key, and set `BREVO_API_KEY` + `EMAIL_FROM` on Render. Without
 them the endpoint still answers generically but sends nothing (the
 server logs a warning) — so set them before telling users. Resetting
 or changing a password revokes all existing login tokens.
+
+## Blue tick, music, privacy, website (v2.5)
+
+- **Blue tick:** users pay the price in Settings (default **99 BDT /
+  30 days**) to the bKash/Nagad number shown in the app, submit the
+  transaction ID, and an admin approves/rejects it in the panel's
+  Payments tab. Duplicate transaction IDs and second pending requests
+  are refused. Admins and the `ADMIN_USERNAME` owner are verified
+  permanently. Perks: tick everywhere, 25 MB reel uploads, and feed
+  boost (verified authors' posts first, then newest first — a simple
+  ordering, not a ranking algorithm).
+- **Music:** the library **ships empty** — add tracks in the panel's
+  Music tab only with a licence note saying Rivo may use them. Users
+  can upload their own audio (visible only to them) and attach library
+  or own tracks to posts/stories. Streaming is token + Range, like video.
+- **Privacy/mentions/blocks/reports:** posts and stories are public,
+  followers-only, or private, enforced in feed/profile/reels/search/
+  liked/saved/single-post/public-profile. @mentions notify. Blocking
+  unfollows both ways and refuses follow/message/call across the
+  block. Reports land in the panel's Reports tab.
+- **Website:** `/` landing page, `/download` (redirects to the
+  Settings APK URL once set; honest "coming soon" before that),
+  `/privacy`, `/u/<username>` public profiles (public posts only),
+  `/logo.png` + `/favicon.png` (served from `src/logo.png`; 404 until
+  that file is deployed), sitemap/robots. Self-contained, no CDN.
+
+## Account security (sessions, alerts, two-step)
+
+Every login creates a **session** (device label from the app's
+`X-Device-Name` header or the User-Agent, plus IP); the JWT carries
+the session id, so users can list devices and revoke one, all others,
+or all (`/api/me/sessions...`). Legacy tokens without a session id
+keep working until a token-version bump. **Login alerts** (default
+on) email the user when a never-seen device+IP signs in. **Email
+two-step** (default off; toggling needs the current password) emails
+a 6-digit code at password login — email only, no TOTP/authenticator
+app. All three emails (reset, alert, two-step) are English, branded,
+and sent via Brevo; set `BREVO_API_KEY` + `EMAIL_FROM` or alerts and
+codes silently do not arrive (two-step users would be locked out of
+password login until email works or an admin resets them — test
+Brevo before enabling it for real users).
 
 ## Google login setup (later, owner action)
 
@@ -236,9 +288,13 @@ to deploy or test this, and it does not block deployment.
 - Passwords hashed with bcrypt (cost 12), never stored or returned in plain
   text; login errors don't reveal whether an email exists.
 - JWT auth (7-day expiry by default) on every endpoint except register,
-  login, Google login, forgot/reset password and health; Socket.io
-  connections require the same JWT. Tokens carry a version claim, so
-  bans and password changes/resets revoke existing sessions at once.
+  login, Google login, forgot/reset password, health and the public
+  website; Socket.io connections require the same JWT. Tokens carry a
+  version claim plus a login-session id, so bans and password
+  changes/resets revoke existing sessions at once and a single device
+  can be revoked on its own. Login alerts and optional email two-step
+  sign-in are built in (see above); passwords/codes/tokens are never
+  logged.
 - Admin endpoints require an admin account (`ADMIN_USERNAME` env or
   database flag); non-admins get 403. The admin panel escapes all user
   content and keeps its token in `sessionStorage`.
@@ -248,9 +304,11 @@ to deploy or test this, and it does not block deployment.
   5 / 15 min / IP plus a per-account cooldown) and the API overall
   (token-protected video playback is exempt, since Range requests would
   otherwise exhaust the budget).
-- Helmet security headers, configurable CORS, input validation on every
-  field, request body capped at 18 MB (so a 12 MB base64 video fits),
-  image values and decoded videos size-capped separately.
+- Helmet security headers (stricter CSP on the website, inline-only
+  allowance for the admin panel), configurable CORS, input validation
+  on every field, request body capped at 36 MB (so a 25 MB subscriber
+  base64 video fits), image values and decoded video/audio size-capped
+  separately.
 - Parameterized SQL everywhere (no string-built queries with user input).
 - Google ID tokens verified server-side against `GOOGLE_CLIENT_ID`;
   unverified Google emails are rejected.
@@ -258,13 +316,21 @@ to deploy or test this, and it does not block deployment.
 ## Limitations / next steps (not in v1)
 
 - **Media storage is Postgres:** post/story images are URLs or small
-  base64 strings, and uploaded reel videos are BYTEA rows capped at
-  12 MB each. Fine to start; move to object storage (e.g. Cloudflare
-  R2 / S3) + CDN before many users — see "Reel video storage" above.
-  Externally hosted reel `videoUrl`s are still accepted.
-- **No email verification** on register, no user-facing account
-  deletion or block/report tools yet (admins can ban/delete from the
-  panel). Forgot-password needs Brevo env vars to actually send mail.
+  base64 strings, uploaded reel videos are BYTEA rows capped at
+  12 MB each (25 MB verified), music at 8 MB. Fine to start; move to
+  object storage (e.g. Cloudflare R2 / S3) + CDN before many users —
+  see "Reel video storage" above. Externally hosted reel `videoUrl`s
+  are still accepted. (Local pg-mem note: uploads over 4 MB are
+  appended in chunks; pg-mem's bytea concatenation can mangle
+  non-UTF8 bytes locally, while production Postgres is exact.)
+- **Music library is empty** until an admin adds licensed tracks;
+  there is no bundled catalogue.
+- **Blue-tick payment is manual** (bKash/Nagad transaction ID checked
+  by an admin) — no payment gateway, no automatic renewal.
+- **No email verification** on register and no self-service account
+  deletion yet (admins can ban/delete from the panel; the privacy
+  page tells users to ask the admin). Email features need Brevo env
+  vars to actually send mail.
 - **No push notifications** (Firebase Cloud Messaging) — notifications are
   in-app + realtime only while connected.
 - **Single server instance:** Socket.io rooms and active-call state are
@@ -277,8 +343,9 @@ to deploy or test this, and it does not block deployment.
   `call:end` (disconnect also cleans a call up).
 - Stories are filtered by `expires_at` on read; expired rows aren't deleted
   yet (add a periodic cleanup job).
-- No analytics beyond the admin dashboard counts, and no content
-  ranking — feed is newest-first from followed accounts + own posts.
+- No analytics beyond the admin dashboard counts. Feed ordering is
+  simple: verified authors first, then newest first, from followed
+  accounts + own posts.
 
 ## Project layout
 
@@ -291,6 +358,7 @@ rivo-server/
     server.js       # entry point (npm start)
     app.js          # Express app, all routes, Socket.io handlers
     admin.html      # self-contained admin panel page (GET /admin)
+    logo.png        # ghost logo, served at /logo.png (app builder owns it)
     db.js           # Postgres (pg) or pg-mem local fallback + schema
   test/
     smoke.js        # npm test — full local end-to-end check
