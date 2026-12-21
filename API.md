@@ -522,30 +522,31 @@ without music). `200 { "ok": true, "deletedTrackId" }` · `404` if not yours.
 
 Verified = paid subscription active (`verifiedUntil` in the future),
 or permanently for admins and the `ADMIN_USERNAME` owner. Payment is
-manual: the user pays the bKash/Nagad number shown by
+manual: the user pays the Binance Pay/USDT number shown by
 `GET /api/subscription`, submits the transaction ID, and an admin
-approves it in the panel. Approval grants **30 days** (stacked on the
+approves it in the panel. Approval grants the plan days (**30/60/365**, stacked on the
 current expiry when renewing) and sends a `subscription`
 notification. Verified perks: blue tick everywhere, **25 MB** reel
 uploads (vs 12 MB), and feed boost (verified authors' posts first,
 then newest first).
 
 ### `GET /api/subscription` — auth
-`200 { "price": 99, "currency": "BDT", "durationDays": 30,
-"payment": { "bkash": "01...", "nagad": "01..." },
+`200 { "price": 0.99, "currency": "USD", "durationDays": 30,
+"plans": [{ "months": 1, "days": 30, "price": 0.99 }, { "months": 2, "days": 60, "price": 1.79 }, { "months": 12, "days": 365, "price": 7.99 }],
+"payment": { "binancePayId": "...", "usdtAddress": "...", "usdtNetwork": "TRC20" },
 "verified": false, "verifiedUntil": null, "pendingRequest": null }`
 `pendingRequest`, when present: `{ id, method, trxid, senderNumber,
 amount, status, note, createdAt, reviewedAt }`.
 
 ### `POST /api/subscription/request` — auth
-Body: `{ "method": "bkash" | "nagad", "trxid": "...", "senderNumber": "01..." }`
+Body: `{ "method": "binance" | "usdt", "trxid": "...", "sender": "<Binance ID or wallet>", "months": 1 | 2 | 12 }`
 `201 { "request": {...}, "pendingRequest": {...} }`
 - `409 DUPLICATE_TRXID` — that transaction ID was already submitted
   by someone (pending or approved; rejected ones free the ID again).
 - `409 PENDING_EXISTS` — you already have a pending request.
 
 ### `GET /api/app-version` — no auth
-`200 { "latestVersionCode": 8, "latestVersionName": "2.5",
+`200 { "latestVersionCode": 10, "latestVersionName": "2.7",
 "apkUrl": "", "releaseNotes": "", "forceUpdate": false }`
 (`apkUrl` empty = download not published yet.) Values come from the
 admin Settings tab.
@@ -752,9 +753,10 @@ Same mime/8 MB rules as user uploads. `201 { "track": {...} }`
 Deletes a track (library or user upload, for moderation).
 
 ### `GET /api/admin/settings` — admin
-`200 { "settings": { "subscriptionPrice": 99, "paymentBkash": "",
-"paymentNagad": "", "latestVersionCode": 8, "latestVersionName":
-"2.5", "apkUrl": "", "releaseNotes": "", "forceUpdate": false },
+`200 { "settings": { "subscriptionPrice": 0.99, "subscriptionPrice2Months": 1.79,
+"subscriptionPrice12Months": 7.99, "binancePayId": "",
+"usdtAddress": "", "usdtNetwork": "TRC20", "latestVersionCode": 10,
+"latestVersionName": "2.7", "apkUrl": "", "releaseNotes": "", "forceUpdate": false },
 ...same fields at top level }` (defaults shown).
 
 ### `PATCH /api/admin/settings` — admin

@@ -6,7 +6,7 @@ with per-post privacy (public / followers / private), @mentions, reels
 (including real video upload), music tracks on posts/stories, likes,
 comments, saved posts, realtime 1-to-1 and group chat, notifications,
 voice/video call signaling (WebRTC), blocks and reports, a blue-tick
-subscription paid manually via bKash/Nagad, account security (login
+subscription paid manually via Binance Pay/USDT, account security (login
 sessions, login-alert email, email two-step sign-in), a public
 website with profile pages, an admin panel with moderation
 (ban/delete/announcements/payments/reports/music/settings), and
@@ -148,7 +148,7 @@ Dashboard stats, user search with ban/unban, make/remove admin,
 temporary-password reset (shown once) and delete, post search/delete,
 group list/delete, **Payments** (approve/reject blue-tick requests),
 **Reports** (dismiss / delete post / ban user), **Music** (upload
-licensed library tracks), **Settings** (subscription price, bKash/Nagad
+licensed library tracks), **Settings** (subscription price, Binance Pay/USDT
 numbers, latest app version + APK URL), and announcements to all
 non-banned users.
 
@@ -182,8 +182,8 @@ or changing a password revokes all existing login tokens.
 
 ## Blue tick, music, privacy, website (v2.5)
 
-- **Blue tick:** users pay the price in Settings (default **99 BDT /
-  30 days**) to the bKash/Nagad number shown in the app, submit the
+- **Blue tick:** users pay the price in Settings (plans **$0.99 / 1 month, $1.79 / 2 months,
+  $7.99 / 12 months**) to the Binance Pay ID or USDT address shown in the app, submit the
   transaction ID, and an admin approves/rejects it in the panel's
   Payments tab. Duplicate transaction IDs and second pending requests
   are refused. Admins and the `ADMIN_USERNAME` owner are verified
@@ -325,7 +325,7 @@ to deploy or test this, and it does not block deployment.
   non-UTF8 bytes locally, while production Postgres is exact.)
 - **Music library is empty** until an admin adds licensed tracks;
   there is no bundled catalogue.
-- **Blue-tick payment is manual** (bKash/Nagad transaction ID checked
+- **Blue-tick payment is manual** (Binance Pay/USDT transaction ID checked
   by an admin) — no payment gateway, no automatic renewal.
 - **No email verification** on register and no self-service account
   deletion yet (admins can ban/delete from the panel; the privacy
