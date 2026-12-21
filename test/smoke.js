@@ -21,6 +21,11 @@
  * admin panel page + CSP, and forgot/reset/change password with an
  * injected mailer capturing the reset codes.
  *
+ * v2.5 additions: post/story privacy, mentions, music, blue-tick
+ * subscription + settings + app-version, reports, blocks, website +
+ * public profiles, sessions/login-alerts/email two-step, and local
+ * call-signaling timing.
+ *
  * Run: npm test
  */
 
@@ -108,6 +113,12 @@ async function main() {
         group_id INTEGER, is_read BOOLEAN NOT NULL DEFAULT false,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now()
       );
+      CREATE TABLE stories (
+        id SERIAL PRIMARY KEY, user_id INTEGER NOT NULL,
+        image_url TEXT, caption TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        expires_at TIMESTAMPTZ NOT NULL
+      );
       INSERT INTO users (name, username, email, password_hash)
         VALUES ('Old User', 'olduser', 'old@example.com', 'x');
       INSERT INTO posts (user_id, caption) VALUES (1, 'old post');
@@ -137,6 +148,25 @@ async function main() {
       oldPost.rows.length === 1 && oldPost.rows[0].caption === 'old post'
       && Number(oldPost.rows[0].views_count) === 0
       && oldPost.rows[0].media_id === null);
+    check('old-schema migration defaults post privacy public, no music',
+      oldPost.rows[0].privacy === 'public' && oldPost.rows[0].music_id === null);
+    check('old-schema migration defaults verified_until null, alerts on, two-step off',
+      migrated.rows[0].verified_until === null
+      && migrated.rows[0].login_alerts === true
+      && migrated.rows[0].two_step_email === false);
+    // v2.5 tables exist and accept rows after migration.
+    await oldQuery(
+      `INSERT INTO settings (key, value) VALUES ('subscriptionPrice', '99')`
+    );
+    await oldQuery(
+      `INSERT INTO sessions (id, user_id, device_label, ip)
+       VALUES ('old-session-1', 1, 'Old phone', '127.0.0.1')`
+    );
+    const oldSettings = await oldQuery('SELECT * FROM settings');
+    const oldSessions = await oldQuery('SELECT * FROM sessions');
+    check('old-schema migration creates settings + sessions tables',
+      oldSettings.rows.length === 1 && oldSessions.rows.length === 1
+      && oldSessions.rows[0].revoked_at === null);
     await oldPool.end();
   }
 
@@ -149,12 +179,13 @@ async function main() {
   const base = `http://127.0.0.1:${server.address().port}`;
   console.log(`[smoke] server at ${base}`);
 
-  async function req(method, path, { token, body } = {}) {
+  async function req(method, path, { token, body, headers } = {}) {
     const res = await fetch(`${base}${path}`, {
       method,
       headers: {
         'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(headers || {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
@@ -320,10 +351,18 @@ async function main() {
       ackRes.ok === false && ackRes.code === 'OFFLINE' && offlineEvt.toUserId === dave.user.id);
 
     // Invite: Alice -> Bob video, Bob gets call:incoming, Alice gets callId
-    const incomingPromise = waitEvent(bobSocket, 'call:incoming');
+    let callSignalingMs = null;
+    const inviteStartedAt = Date.now();
+    const incomingPromise = waitEvent(bobSocket, 'call:incoming').then((evt) => {
+      callSignalingMs = Date.now() - inviteStartedAt;
+      return evt;
+    });
     const ringingPromise = waitEvent(aliceSocket, 'call:ringing');
     ackRes = await emitAck(aliceSocket, 'call:invite', { toUserId: bob.user.id, kind: 'video' });
     const incoming = await incomingPromise;
+    console.log(`  [smoke] call signaling invite->incoming: ${callSignalingMs} ms (local)`);
+    check('call signaling invite->incoming is fast locally (<1000 ms)',
+      callSignalingMs !== null && callSignalingMs < 1000);
     const ringing = await ringingPromise;
     check('invite ack + call:ringing give caller the callId',
       ackRes.ok === true && Boolean(ackRes.callId) && ringing.callId === ackRes.callId);
@@ -1101,6 +1140,12 @@ async function main() {
     check('reset email contains 6-digit code + 10 minute note',
       /^\d{6}$/.test(resetCode) && resetMail.text.includes(resetCode)
       && resetMail.text.includes('10 minutes'));
+    check('reset email is English-only rich HTML with ghost logo + code box',
+      resetMail.html.includes('https://rivo-server-r5sl.onrender.com/logo.png')
+      && resetMail.html.includes(resetCode)
+      && resetMail.html.includes('Security note')
+      && !/[\u0980-\u09FF]/.test(resetMail.html)
+      && !/[\u0980-\u09FF]/.test(resetMail.text));
     r = await req('POST', '/api/auth/forgot-password', { body: { email: 'resetuser@example.com' } });
     check('forgot cooldown: second request generic, no new email',
       r.status === 200 && r.data.ok === true && sentEmails.length === emailsBefore + 1);
@@ -1203,6 +1248,831 @@ async function main() {
       body: { email: 'changeuser@example.com', password: 'changed-password-1' },
     });
     check('login with changed password', r.status === 200);
+
+
+    // ---------- v2.5: privacy, mentions, music, subscription ----------
+    const nina = await registerUser('nina');
+    const omar = await registerUser('omar');
+    const pete = await registerUser('pete');
+    const quinn = await registerUser('quinn');
+    check('new user verified false + verifiedUntil null on own object',
+      nina.user.verified === false && nina.user.verifiedUntil === null);
+    r = await req('GET', '/api/users/bossadmin', { token: nina.token });
+    check('env admin owner is verified (permanent blue tick)',
+      r.status === 200 && r.data.user.verified === true);
+    r = await req('GET', '/api/me', { token: boss.token });
+    check('owner me verified true, verifiedUntil null (permanent)',
+      r.data.user.verified === true && r.data.user.verifiedUntil === null);
+
+    await req('POST', `/api/users/${nina.user.id}/follow`, { token: omar.token });
+    async function makePost(token, body) {
+      const res = await req('POST', '/api/posts', { token, body });
+      assert.strictEqual(res.status, 201, `makePost ${JSON.stringify(body.caption)}`);
+      return res.data.post;
+    }
+    const pubPost = await makePost(nina.token, {
+      caption: 'zebrapublic hello', imageUrl: 'https://example.com/zebra.jpg', privacy: 'public',
+    });
+    const folPost = await makePost(nina.token, {
+      caption: 'zebrafollowers hello', imageUrl: 'https://example.com/zebra2.jpg', privacy: 'followers',
+    });
+    const privPost = await makePost(nina.token, {
+      caption: 'zebraprivate hello', imageUrl: 'https://example.com/zebra3.jpg', privacy: 'private',
+    });
+    check('post object carries privacy + music null + author.verified',
+      pubPost.privacy === 'public' && folPost.privacy === 'followers'
+      && privPost.privacy === 'private' && pubPost.music === null
+      && pubPost.author.verified === false);
+    r = await req('POST', '/api/posts', {
+      token: nina.token,
+      body: { caption: 'bad privacy', imageUrl: 'https://example.com/x.jpg', privacy: 'friends' },
+    });
+    check('invalid privacy rejected 400', r.status === 400);
+
+    r = await req('GET', `/api/users/${nina.user.id}/posts`, { token: pete.token });
+    check('profile posts: stranger sees public only',
+      r.data.posts.some((p) => p.id === pubPost.id)
+      && !r.data.posts.some((p) => p.id === folPost.id)
+      && !r.data.posts.some((p) => p.id === privPost.id));
+    r = await req('GET', `/api/users/${nina.user.id}/posts`, { token: omar.token });
+    check('profile posts: follower sees public + followers, not private',
+      r.data.posts.some((p) => p.id === folPost.id)
+      && !r.data.posts.some((p) => p.id === privPost.id));
+    r = await req('GET', `/api/users/${nina.user.id}/posts`, { token: nina.token });
+    check('profile posts: author sees all three',
+      [pubPost.id, folPost.id, privPost.id].every((id) => r.data.posts.some((p) => p.id === id)));
+    r = await req('GET', `/api/posts/${privPost.id}`, { token: pete.token });
+    check('GET private post as stranger 404', r.status === 404);
+    r = await req('GET', `/api/posts/${folPost.id}`, { token: pete.token });
+    check('GET followers post as stranger 404', r.status === 404);
+    r = await req('GET', `/api/posts/${folPost.id}`, { token: omar.token });
+    check('GET followers post as follower 200', r.status === 200 && r.data.post.id === folPost.id);
+    r = await req('GET', `/api/posts/${privPost.id}`, { token: boss.token });
+    check('GET private post as admin via normal endpoint 404 (moderation is /admin)',
+      r.status === 404);
+    r = await req('GET', '/api/feed', { token: omar.token });
+    check('feed: follower sees followers post, not private',
+      r.data.posts.some((p) => p.id === folPost.id)
+      && !r.data.posts.some((p) => p.id === privPost.id));
+
+    const pubReel = await makePost(nina.token, {
+      caption: 'zebra reel public', mediaType: 'reel',
+      videoUrl: 'https://example.com/zebra.mp4', privacy: 'public',
+    });
+    const privReel = await makePost(nina.token, {
+      caption: 'zebra reel private', mediaType: 'reel',
+      videoUrl: 'https://example.com/zebra-priv.mp4', privacy: 'private',
+    });
+    r = await req('GET', '/api/reels', { token: pete.token });
+    check('reels: stranger sees public reel, not private reel',
+      r.data.posts.some((p) => p.id === pubReel.id)
+      && !r.data.posts.some((p) => p.id === privReel.id));
+    r = await req('GET', '/api/search?q=zebra', { token: pete.token });
+    check('search: stranger finds public post only',
+      r.data.posts.some((p) => p.id === pubPost.id)
+      && !r.data.posts.some((p) => p.id === folPost.id)
+      && !r.data.posts.some((p) => p.id === privPost.id));
+    r = await req('GET', '/api/search?q=zebra', { token: omar.token });
+    check('search: follower finds followers post, not private',
+      r.data.posts.some((p) => p.id === folPost.id)
+      && !r.data.posts.some((p) => p.id === privPost.id));
+
+    // Liked/saved respect privacy changes.
+    await req('POST', `/api/posts/${folPost.id}/like`, { token: omar.token });
+    r = await req('PATCH', `/api/posts/${folPost.id}`, {
+      token: pete.token, body: { privacy: 'public' },
+    });
+    check('PATCH post by non-owner 403', r.status === 403);
+    r = await req('PATCH', `/api/posts/${folPost.id}`, {
+      token: nina.token, body: { privacy: 'private' },
+    });
+    check('PATCH own post privacy to private', r.status === 200 && r.data.post.privacy === 'private');
+    r = await req('GET', '/api/me/liked-posts', { token: omar.token });
+    check('liked-posts hides post after it became private',
+      !r.data.posts.some((p) => p.id === folPost.id));
+    await req('PATCH', `/api/posts/${folPost.id}`, {
+      token: nina.token, body: { privacy: 'followers' },
+    });
+    r = await req('POST', `/api/posts/${pubPost.id}/save`, { token: omar.token });
+    check('save post', r.status === 200 && r.data.saved === true);
+    r = await req('GET', '/api/me/saved-posts', { token: omar.token });
+    check('saved-posts contains saved post with savedByMe',
+      r.data.posts.some((p) => p.id === pubPost.id && p.savedByMe === true));
+    r = await req('DELETE', `/api/posts/${pubPost.id}/save`, { token: omar.token });
+    check('unsave post', r.status === 200 && r.data.saved === false);
+
+    // Delete post: owner + admin, not strangers.
+    r = await req('DELETE', `/api/posts/${pubPost.id}`, { token: pete.token });
+    check('DELETE post by stranger 403', r.status === 403);
+    const disposableOwn = await makePost(nina.token, {
+      caption: 'delete me own', imageUrl: 'https://example.com/del.jpg',
+    });
+    r = await req('DELETE', `/api/posts/${disposableOwn.id}`, { token: nina.token });
+    check('DELETE own post', r.status === 200 && r.data.ok === true);
+    r = await req('GET', `/api/posts/${disposableOwn.id}`, { token: nina.token });
+    check('deleted own post gone 404', r.status === 404);
+    const disposableAdmin = await makePost(nina.token, {
+      caption: 'delete me admin', imageUrl: 'https://example.com/del2.jpg',
+    });
+    r = await req('DELETE', `/api/posts/${disposableAdmin.id}`, { token: boss.token });
+    check('DELETE post by admin via /api/posts/:id', r.status === 200 && r.data.ok === true);
+
+    // Mentions: post caption (dedupe, no self, unknown ignored),
+    // comment, story caption; bio mentions do not notify.
+    const mentionPost = await makePost(nina.token, {
+      caption: 'hi @omar @omar @nina @ghostuser99 look',
+      imageUrl: 'https://example.com/mention.jpg',
+    });
+    r = await req('GET', '/api/notifications', { token: omar.token });
+    const omarMentions = r.data.notifications.filter(
+      (n) => n.type === 'mention' && n.postId === mentionPost.id
+    );
+    check('caption mention notifies once per user with postId',
+      omarMentions.length === 1 && omarMentions[0].actor.username === 'nina'
+      && omarMentions[0].actor.verified === false);
+    r = await req('GET', '/api/notifications', { token: nina.token });
+    check('no self-mention notification',
+      !r.data.notifications.some((n) => n.type === 'mention' && n.postId === mentionPost.id));
+    await req('POST', `/api/posts/${pubPost.id}/comments`, {
+      token: pete.token, body: { text: 'hey @omar nice' },
+    });
+    r = await req('GET', '/api/notifications', { token: omar.token });
+    check('comment mention notifies with postId',
+      r.data.notifications.some((n) => n.type === 'mention' && n.postId === pubPost.id
+        && n.actor.username === 'pete'));
+    r = await req('POST', '/api/stories', {
+      token: nina.token,
+      body: {
+        imageUrl: 'https://example.com/story-mention.jpg',
+        caption: 'for @quinn', privacy: 'followers',
+      },
+    });
+    check('story create accepts privacy', r.status === 201 && r.data.story.privacy === 'followers'
+      && r.data.story.music === null && r.data.story.author.verified === false);
+    r = await req('GET', '/api/notifications', { token: quinn.token });
+    check('story caption mention notifies with postId null',
+      r.data.notifications.some((n) => n.type === 'mention' && n.postId === null
+        && n.actor.username === 'nina'));
+    r = await req('GET', `/api/users/${nina.user.id}/stories`, { token: pete.token });
+    check('followers story hidden from stranger profile stories',
+      !r.data.stories.some((st) => st.caption === 'for @quinn'));
+    r = await req('GET', '/api/notifications', { token: nina.token });
+    const ninaMentionCountBefore = r.data.notifications.filter((n) => n.type === 'mention').length;
+    await req('PATCH', '/api/me', { token: omar.token, body: { bio: 'friend of @nina' } });
+    r = await req('GET', '/api/notifications', { token: nina.token });
+    check('bio mention is stored, not notified',
+      r.data.notifications.filter((n) => n.type === 'mention').length === ninaMentionCountBefore);
+    r = await req('GET', '/api/users/omar', { token: nina.token });
+    check('bio mention text stored on profile', r.data.user.bio === 'friend of @nina');
+
+    // Music: empty library, own upload, admin library, streaming.
+    r = await req('GET', '/api/music', { token: nina.token });
+    check('music library ships empty (no unlicensed seed tracks)',
+      r.status === 200 && Array.isArray(r.data.tracks) && r.data.tracks.length === 0);
+    const ownAudio = Buffer.from('fake-mp3-bytes-for-nina-track-0123456789');
+    r = await req('POST', '/api/music/upload', {
+      token: nina.token,
+      body: {
+        title: 'Nina Song', artist: 'Nina', mime: 'mp3',
+        dataBase64: ownAudio.toString('base64'),
+      },
+    });
+    check('own music upload 201 own=true with streamUrl',
+      r.status === 201 && r.data.track.own === true
+      && r.data.track.streamUrl.startsWith(`/api/music/${r.data.track.id}/stream?t=`));
+    const ownTrack = r.data.track;
+    r = await req('GET', '/api/music?q=nina', { token: nina.token });
+    check('music search finds own track', r.data.tracks.some((t) => t.id === ownTrack.id));
+    r = await req('GET', '/api/music', { token: omar.token });
+    check('own track not visible to other users',
+      !r.data.tracks.some((t) => t.id === ownTrack.id));
+    raw = await fetch(`${base}${ownTrack.streamUrl}`, { headers: { Range: 'bytes=0-3' } });
+    const musicSlice = Buffer.from(await raw.arrayBuffer());
+    check('music stream Range 206 exact bytes',
+      raw.status === 206 && musicSlice.equals(ownAudio.subarray(0, 4))
+      && (raw.headers.get('content-type') || '').includes('audio/mpeg'));
+    raw = await fetch(`${base}/api/music/${ownTrack.id}/stream?t=wrong`);
+    await raw.arrayBuffer();
+    check('music stream wrong token 403', raw.status === 403);
+    r = await req('POST', '/api/music/upload', {
+      token: nina.token,
+      body: { title: 'Bad', artist: 'X', mime: 'audio/flac', dataBase64: ownAudio.toString('base64') },
+    });
+    check('music disallowed mime 400', r.status === 400);
+    const bigAudio = Buffer.alloc(8 * 1024 * 1024 + 1024, 0x63).toString('base64');
+    r = await req('POST', '/api/music/upload', {
+      token: nina.token,
+      body: { title: 'Big', artist: 'X', mime: 'audio/mpeg', dataBase64: bigAudio },
+    });
+    check('music oversize 413 mentioning 8 MB',
+      r.status === 413 && r.data.code === 'TOO_LARGE' && /8 MB/.test(r.data.error));
+    r = await req('POST', '/api/admin/music', {
+      token: boss.token,
+      body: {
+        title: 'Library Song', artist: 'Lib Artist', mime: 'audio/mpeg',
+        dataBase64: ownAudio.toString('base64'),
+      },
+    });
+    check('admin library track without licence 400', r.status === 400);
+    r = await req('POST', '/api/admin/music', {
+      token: pete.token,
+      body: {
+        title: 'Nope', artist: 'X', mime: 'mp3', licence: 'test',
+        dataBase64: ownAudio.toString('base64'),
+      },
+    });
+    check('non-admin library music 403', r.status === 403);
+    r = await req('POST', '/api/admin/music', {
+      token: boss.token,
+      body: {
+        title: 'Library Song', artist: 'Lib Artist', mime: 'audio/mpeg',
+        licence: 'Test fixture, generated bytes',
+        dataBase64: ownAudio.toString('base64'),
+      },
+    });
+    check('admin adds library track with licence',
+      r.status === 201 && r.data.track.own === false
+      && r.data.track.licence === 'Test fixture, generated bytes');
+    const libraryTrack = r.data.track;
+    r = await req('GET', '/api/music', { token: omar.token });
+    check('library track visible to everyone',
+      r.data.tracks.some((t) => t.id === libraryTrack.id && t.own === false));
+    const musicPost = await makePost(omar.token, {
+      caption: 'post with music', imageUrl: 'https://example.com/music.jpg',
+      musicId: libraryTrack.id,
+    });
+    check('post with musicId carries music object',
+      musicPost.music && musicPost.music.id === libraryTrack.id
+      && musicPost.music.title === 'Library Song'
+      && musicPost.music.streamUrl.includes('/stream?t='));
+    r = await req('POST', '/api/posts', {
+      token: omar.token,
+      body: {
+        caption: 'steal track', imageUrl: 'https://example.com/music2.jpg',
+        musicId: ownTrack.id,
+      },
+    });
+    check("post with another user's own track 403", r.status === 403);
+    r = await req('POST', '/api/stories', {
+      token: omar.token,
+      body: {
+        imageUrl: 'https://example.com/story-music.jpg', caption: 'tune',
+        musicId: libraryTrack.id,
+      },
+    });
+    check('story with musicId carries music object',
+      r.status === 201 && r.data.story.music
+      && r.data.story.music.id === libraryTrack.id);
+    r = await req('DELETE', `/api/admin/music/${libraryTrack.id}`, { token: boss.token });
+    check('admin deletes library track', r.status === 200 && r.data.ok === true);
+    r = await req('GET', `/api/posts/${musicPost.id}`, { token: omar.token });
+    check('post music null after track deletion', r.data.post.music === null);
+
+    // Subscription + settings + app version.
+    r = await req('GET', '/api/app-version');
+    check('app-version defaults (code 8, name 2.5, apkUrl empty)',
+      r.status === 200 && r.data.latestVersionCode === 8
+      && r.data.latestVersionName === '2.5' && r.data.apkUrl === ''
+      && r.data.forceUpdate === false);
+    r = await req('GET', '/api/subscription', { token: nina.token });
+    check('subscription defaults price 99, not verified, no pending',
+      r.status === 200 && r.data.price === 99 && r.data.verified === false
+      && r.data.verifiedUntil === null && r.data.pendingRequest === null
+      && r.data.payment.bkash === '' && r.data.payment.nagad === '');
+    r = await req('PATCH', '/api/admin/settings', {
+      token: pete.token, body: { subscriptionPrice: 1 },
+    });
+    check('non-admin settings patch 403', r.status === 403);
+    r = await req('PATCH', '/api/admin/settings', {
+      token: boss.token,
+      body: {
+        subscriptionPrice: 99, paymentBkash: '01700000000', paymentNagad: '01800000000',
+        latestVersionCode: 8, latestVersionName: '2.5',
+        apkUrl: 'https://example.com/rivo.apk',
+        releaseNotes: 'Blue tick, music and privacy.', forceUpdate: false,
+      },
+    });
+    check('admin saves settings',
+      r.status === 200 && r.data.settings.paymentBkash === '01700000000'
+      && r.data.settings.apkUrl === 'https://example.com/rivo.apk');
+    r = await req('GET', '/api/subscription', { token: nina.token });
+    check('subscription shows payment numbers from settings',
+      r.data.payment.bkash === '01700000000' && r.data.payment.nagad === '01800000000');
+    r = await req('GET', '/api/app-version');
+    check('app-version reflects settings', r.data.apkUrl === 'https://example.com/rivo.apk'
+      && r.data.releaseNotes === 'Blue tick, music and privacy.');
+
+    r = await req('POST', '/api/subscription/request', {
+      token: nina.token,
+      body: { method: 'bkash', trxid: 'TESTTRX001', senderNumber: '01711111111' },
+    });
+    check('subscription request 201 pending',
+      r.status === 201 && r.data.request.status === 'pending'
+      && r.data.request.amount === 99);
+    const ninaPaymentId = r.data.request.id;
+    r = await req('POST', '/api/subscription/request', {
+      token: omar.token,
+      body: { method: 'bkash', trxid: 'TESTTRX001', senderNumber: '01722222222' },
+    });
+    check('duplicate trxid from another user 409',
+      r.status === 409 && r.data.code === 'DUPLICATE_TRXID');
+    r = await req('POST', '/api/subscription/request', {
+      token: nina.token,
+      body: { method: 'nagad', trxid: 'TESTTRX099', senderNumber: '01711111111' },
+    });
+    check('second pending request for same user 409',
+      r.status === 409 && r.data.code === 'PENDING_EXISTS');
+    r = await req('GET', '/api/admin/payments?status=pending', { token: boss.token });
+    check('admin payments list shows pending with user info',
+      r.data.payments.some((p) => p.id === ninaPaymentId
+        && p.user.username === 'nina' && p.trxid === 'TESTTRX001'));
+    r = await req('GET', '/api/admin/payments', { token: pete.token });
+    check('non-admin payments list 403', r.status === 403);
+    const approveAt = Date.now();
+    r = await req('POST', `/api/admin/payments/${ninaPaymentId}/approve`, { token: boss.token, body: {} });
+    const firstUntil = r.data.user ? new Date(r.data.user.verifiedUntil).getTime() : 0;
+    check('admin approves payment, verifiedUntil about +30 days',
+      r.status === 200 && r.data.payment.status === 'approved'
+      && firstUntil > approveAt + 29 * 24 * 3600 * 1000
+      && firstUntil < approveAt + 31 * 24 * 3600 * 1000);
+    r = await req('GET', '/api/me', { token: nina.token });
+    check('approved user verified with verifiedUntil',
+      r.data.user.verified === true && Boolean(r.data.user.verifiedUntil));
+    r = await req('GET', '/api/notifications', { token: nina.token });
+    check('approval sends subscription notification',
+      r.data.notifications.some((n) => n.type === 'subscription'));
+    r = await req('POST', `/api/admin/payments/${ninaPaymentId}/approve`, { token: boss.token, body: {} });
+    check('approving reviewed payment 409', r.status === 409);
+
+    // Feed boost: verified author first even when their post is older.
+    await req('POST', `/api/users/${pete.user.id}/follow`, { token: omar.token });
+    await makePost(nina.token, {
+      caption: 'verified older post', imageUrl: 'https://example.com/boost1.jpg',
+    });
+    await makePost(pete.token, {
+      caption: 'unverified newer post', imageUrl: 'https://example.com/boost2.jpg',
+    });
+    r = await req('GET', '/api/feed', { token: omar.token });
+    check('feed boost puts verified author posts first',
+      r.data.posts.length > 0 && r.data.posts[0].author.username === 'nina'
+      && r.data.posts[0].author.verified === true);
+
+    // Subscriber media cap 25 MB vs 12 MB.
+    const bigVideo = Buffer.alloc(13 * 1024 * 1024, 0x62).toString('base64');
+    r = await req('POST', '/api/media', {
+      token: nina.token,
+      body: { kind: 'video', mimeType: 'video/mp4', dataBase64: bigVideo },
+    });
+    check('verified subscriber uploads 13 MB video', r.status === 201);
+    r = await req('POST', '/api/media', {
+      token: pete.token,
+      body: { kind: 'video', mimeType: 'video/mp4', dataBase64: bigVideo },
+    });
+    check('non-subscriber 13 MB video 413 mentioning 12 MB',
+      r.status === 413 && /12 MB/.test(r.data.error));
+
+    // Reject flow frees the trxid; renewal stacks +30 days.
+    r = await req('POST', '/api/subscription/request', {
+      token: quinn.token,
+      body: { method: 'nagad', trxid: 'TESTTRX002', senderNumber: '01833333333' },
+    });
+    const quinnPaymentId = r.data.request.id;
+    r = await req('POST', `/api/admin/payments/${quinnPaymentId}/reject`, {
+      token: boss.token, body: { note: 'Wrong amount' },
+    });
+    check('admin rejects payment with note',
+      r.status === 200 && r.data.payment.status === 'rejected'
+      && r.data.payment.note === 'Wrong amount');
+    r = await req('GET', '/api/notifications', { token: quinn.token });
+    check('rejection sends subscription notification with note',
+      r.data.notifications.some((n) => n.type === 'subscription'
+        && (n.body || '').includes('Wrong amount')));
+    r = await req('POST', '/api/subscription/request', {
+      token: quinn.token,
+      body: { method: 'nagad', trxid: 'TESTTRX002', senderNumber: '01833333333' },
+    });
+    check('rejected trxid can be resubmitted', r.status === 201);
+    r = await req('POST', '/api/subscription/request', {
+      token: nina.token,
+      body: { method: 'bkash', trxid: 'TESTTRX003', senderNumber: '01711111111' },
+    });
+    const ninaRenewalId = r.data.request.id;
+    r = await req('POST', `/api/admin/payments/${ninaRenewalId}/approve`, { token: boss.token, body: {} });
+    const renewedUntil = new Date(r.data.user.verifiedUntil).getTime();
+    check('renewal stacks 30 more days on current expiry',
+      renewedUntil > firstUntil + 29 * 24 * 3600 * 1000
+      && renewedUntil < firstUntil + 31 * 24 * 3600 * 1000);
+
+    // Reports.
+    r = await req('POST', '/api/reports', {
+      token: pete.token,
+      body: { targetType: 'post', targetId: pubPost.id, reason: 'spam', note: 'looks like spam' },
+    });
+    check('report post 201 open', r.status === 201 && r.data.report.status === 'open');
+    const reportId = r.data.report.id;
+    r = await req('POST', '/api/reports', {
+      token: pete.token,
+      body: { targetType: 'post', targetId: pubPost.id, reason: 'spam' },
+    });
+    check('duplicate open report 409', r.status === 409);
+    r = await req('POST', '/api/reports', {
+      token: pete.token,
+      body: { targetType: 'post', targetId: pubPost.id, reason: 'rude' },
+    });
+    check('report invalid reason 400', r.status === 400);
+    r = await req('POST', '/api/reports', {
+      token: pete.token,
+      body: { targetType: 'user', targetId: pete.user.id, reason: 'spam' },
+    });
+    check('report yourself 400', r.status === 400);
+    r = await req('GET', '/api/admin/reports?status=open', { token: boss.token });
+    check('admin reports list with reporter + target post',
+      r.data.reports.some((rep) => rep.id === reportId
+        && rep.reporter.username === 'pete'
+        && rep.target && rep.target.type === 'post'
+        && rep.target.author.username === 'nina'));
+    r = await req('POST', `/api/admin/reports/${reportId}/dismiss`, { token: boss.token, body: {} });
+    check('admin dismisses report', r.status === 200 && r.data.report.status === 'dismissed');
+    r = await req('POST', '/api/reports', {
+      token: pete.token,
+      body: { targetType: 'user', targetId: quinn.user.id, reason: 'harassment' },
+    });
+    check('report user 201', r.status === 201);
+    r = await req('GET', '/api/admin/reports?status=open', { token: boss.token });
+    check('admin reports list shows user target',
+      r.data.reports.some((rep) => rep.targetType === 'user'
+        && rep.target && rep.target.username === 'quinn'));
+
+    // Blocks.
+    const quinnPost = await makePost(quinn.token, {
+      caption: 'quinnunique post', imageUrl: 'https://example.com/quinn.jpg',
+    });
+    const quinnReel = await makePost(quinn.token, {
+      caption: 'quinnunique reel', mediaType: 'reel',
+      videoUrl: 'https://example.com/quinn.mp4',
+    });
+    await req('POST', `/api/users/${omar.user.id}/follow`, { token: quinn.token });
+    await req('POST', `/api/users/${quinn.user.id}/follow`, { token: omar.token });
+    r = await req('POST', `/api/users/${quinn.user.id}/block`, { token: omar.token });
+    check('block user', r.status === 200 && r.data.blocked === true);
+    r = await req('GET', `/api/users/${omar.user.id}/followers`, { token: omar.token });
+    check('block unfollows blocked -> blocker',
+      !r.data.users.some((u) => u.username === 'quinn'));
+    r = await req('GET', `/api/users/${quinn.user.id}/followers`, { token: quinn.token });
+    check('block unfollows blocker -> blocked',
+      !r.data.users.some((u) => u.username === 'omar'));
+    r = await req('GET', '/api/me/blocked', { token: omar.token });
+    check('blocked list contains quinn with verified flag',
+      r.data.users.some((u) => u.username === 'quinn' && u.verified === false));
+    r = await req('POST', `/api/users/${omar.user.id}/follow`, { token: quinn.token });
+    check('blocked user cannot follow blocker 403', r.status === 403 && r.data.code === 'BLOCKED');
+    r = await req('POST', '/api/messages', {
+      token: quinn.token, body: { recipientId: omar.user.id, text: 'hello?' },
+    });
+    check('blocked user cannot message blocker 403', r.status === 403);
+    r = await req('POST', '/api/messages', {
+      token: omar.token, body: { recipientId: quinn.user.id, text: 'hello?' },
+    });
+    check('blocker cannot message blocked user 403', r.status === 403);
+    r = await req('GET', '/api/reels', { token: omar.token });
+    check('blocker reels hide blocked user reel',
+      !r.data.posts.some((p) => p.id === quinnReel.id));
+    r = await req('GET', '/api/search?q=quinnunique', { token: omar.token });
+    check('blocker search hides blocked user posts',
+      !r.data.posts.some((p) => p.id === quinnPost.id));
+    r = await req('GET', '/api/users/search?q=quinn', { token: omar.token });
+    check('blocker user search hides blocked user',
+      !r.data.users.some((u) => u.username === 'quinn'));
+    r = await req('GET', '/api/feed', { token: omar.token });
+    check('blocker feed hides blocked user post',
+      !r.data.posts.some((p) => p.id === quinnPost.id));
+    const quinnSocket = ioClient(base, { auth: { token: quinn.token }, transports: ['websocket'] });
+    const omarSocket = ioClient(base, { auth: { token: omar.token }, transports: ['websocket'] });
+    await Promise.all([
+      new Promise((resolve, reject) => { quinnSocket.on('connect', resolve); quinnSocket.on('connect_error', reject); }),
+      new Promise((resolve, reject) => { omarSocket.on('connect', resolve); omarSocket.on('connect_error', reject); }),
+    ]);
+    ackRes = await emitAck(quinnSocket, 'message:send', { recipientId: omar.user.id, text: 'hi' });
+    check('blocked socket message refused', ackRes.ok === false);
+    ackRes = await emitAck(quinnSocket, 'call:invite', { toUserId: omar.user.id, kind: 'voice' });
+    check('blocked call invite refused BLOCKED',
+      ackRes.ok === false && ackRes.code === 'BLOCKED');
+    quinnSocket.close();
+    omarSocket.close();
+    r = await req('DELETE', `/api/users/${quinn.user.id}/block`, { token: omar.token });
+    check('unblock user', r.status === 200 && r.data.blocked === false);
+    r = await req('POST', `/api/users/${omar.user.id}/follow`, { token: quinn.token });
+    check('after unblock, follow works again', r.status === 200 && r.data.following === true);
+
+    // Website + public profiles.
+    raw = await fetch(`${base}/`);
+    let pageHtml = await raw.text();
+    check('landing page serves hero, logo, features, blue tick, FAQ, OG meta',
+      raw.status === 200 && pageHtml.includes('/logo.png')
+      && pageHtml.includes('Blue tick') && pageHtml.includes('99 BDT')
+      && pageHtml.includes('property="og:title"')
+      && pageHtml.includes('id="faq"') && pageHtml.includes('id="features"'));
+    check('landing download button uses settings apkUrl',
+      pageHtml.includes('https://example.com/rivo.apk'));
+    check('landing has no external CDN assets',
+      !/<script[^>]+src="https?:\/\//.test(pageHtml)
+      && !/<link[^>]+rel="stylesheet"/.test(pageHtml));
+    raw = await fetch(`${base}/download`, { redirect: 'manual' });
+    await raw.arrayBuffer();
+    check('/download redirects to apkUrl when published',
+      raw.status === 302 && raw.headers.get('location') === 'https://example.com/rivo.apk');
+    await req('PATCH', '/api/admin/settings', { token: boss.token, body: { apkUrl: '' } });
+    raw = await fetch(`${base}/`);
+    pageHtml = await raw.text();
+    check('landing shows honest Download coming soon when apkUrl empty',
+      pageHtml.includes('Download coming soon') && pageHtml.includes('disabled'));
+    raw = await fetch(`${base}/download`);
+    pageHtml = await raw.text();
+    check('/download page honest when not published',
+      raw.status === 200 && pageHtml.includes('not published yet'));
+    raw = await fetch(`${base}/privacy`);
+    pageHtml = await raw.text();
+    check('privacy page covers data, email, posts, deletion',
+      raw.status === 200 && pageHtml.includes('privacy policy')
+      && pageHtml.includes('email') && pageHtml.includes('delet'));
+    raw = await fetch(`${base}/robots.txt`);
+    pageHtml = await raw.text();
+    check('robots.txt disallows admin/api, points to sitemap',
+      raw.status === 200 && pageHtml.includes('Disallow: /admin')
+      && pageHtml.includes('sitemap.xml'));
+    raw = await fetch(`${base}/sitemap.xml`);
+    pageHtml = await raw.text();
+    check('sitemap lists public pages',
+      raw.status === 200 && pageHtml.includes('/privacy')
+      && pageHtml.includes('/download'));
+    raw = await fetch(`${base}/logo.png`);
+    await raw.arrayBuffer();
+    check('/logo.png serves PNG or honest 404 until logo deployed',
+      (raw.status === 200 && (raw.headers.get('content-type') || '').includes('image/png'))
+      || raw.status === 404);
+    raw = await fetch(`${base}/favicon.png`);
+    await raw.arrayBuffer();
+    check('/favicon.png same as logo', raw.status === 200 || raw.status === 404);
+
+    const eveRes = await req('POST', '/api/auth/register', {
+      body: {
+        name: '<b>Eve</b>', username: 'evev25',
+        email: 'evev25@example.com', password: 'evev25-password-1',
+      },
+    });
+    const eve = { token: eveRes.data.token, user: eveRes.data.user };
+    await req('PATCH', '/api/me', {
+      token: eve.token,
+      body: { bio: 'hi @omar <script>alert(1)</script>' },
+    });
+    await makePost(eve.token, {
+      caption: 'eve public thumb', imageUrl: 'https://example.com/eve.jpg',
+    });
+    await makePost(eve.token, {
+      caption: 'eve secret private', imageUrl: 'https://example.com/eve-priv.jpg',
+      privacy: 'private',
+    });
+    raw = await fetch(`${base}/u/evev25`);
+    pageHtml = await raw.text();
+    check('public profile escapes user content, links bio mentions',
+      raw.status === 200 && pageHtml.includes('&lt;script&gt;')
+      && !pageHtml.includes('<script>alert(1)</script>')
+      && pageHtml.includes('href="/u/omar"')
+      && pageHtml.includes('eve.jpg'));
+    check('public profile hides private posts',
+      !pageHtml.includes('eve secret private') && !pageHtml.includes('eve-priv.jpg'));
+    raw = await fetch(`${base}/u/nina`);
+    pageHtml = await raw.text();
+    check('verified public profile shows blue tick',
+      raw.status === 200 && pageHtml.includes('aria-label="Verified"')
+      && pageHtml.includes('@nina'));
+    raw = await fetch(`${base}/u/nosuchuser99`);
+    pageHtml = await raw.text();
+    check('nonexistent profile honest 404 page',
+      raw.status === 404 && pageHtml.includes('Profile not available'));
+    await req('POST', `/api/admin/users/${eve.user.id}/ban`, {
+      token: boss.token, body: { banned: true },
+    });
+    raw = await fetch(`${base}/u/evev25`);
+    await raw.text();
+    check('banned profile 404 page', raw.status === 404);
+
+    raw = await fetch(`${base}/admin`);
+    pageHtml = await raw.text();
+    check('admin panel has Payments/Reports/Music/Settings tabs + logo',
+      pageHtml.includes('data-tab="payments"') && pageHtml.includes('data-tab="reports"')
+      && pageHtml.includes('data-tab="music"') && pageHtml.includes('data-tab="settings"')
+      && pageHtml.includes('src="/logo.png"'));
+
+    // ---------- Account security: sessions, alerts, two-step ----------
+    const alertEmails = () => sentEmails.filter(
+      (m) => m.subject === 'New sign-in to your Rivo account'
+    );
+    const saraRes = await req('POST', '/api/auth/register', {
+      headers: { 'X-Device-Name': 'Sara Phone' },
+      body: {
+        name: 'Sara S', username: 'sara',
+        email: 'sara@example.com', password: 'sara-password-1',
+      },
+    });
+    const sara = { token: saraRes.data.token, user: saraRes.data.user, password: 'sara-password-1' };
+    check('register creates a session (no login alert)',
+      saraRes.status === 201 && alertEmails().length === 0);
+    r = await req('GET', '/api/me/sessions', { token: sara.token });
+    check('sessions list shows current device from X-Device-Name',
+      r.data.sessions.length === 1 && r.data.sessions[0].current === true
+      && r.data.sessions[0].device === 'Sara Phone'
+      && 'ip' in r.data.sessions[0] && Boolean(r.data.sessions[0].createdAt));
+    const saraPhoneSessionId = r.data.sessions[0].id;
+    r = await req('POST', '/api/auth/login', {
+      headers: { 'X-Device-Name': 'Sara Phone' },
+      body: { email: 'sara@example.com', password: sara.password },
+    });
+    check('login from seen device sends no alert',
+      r.status === 200 && Boolean(r.data.token) && alertEmails().length === 0);
+    const saraPhoneToken2 = r.data.token;
+    r = await req('POST', '/api/auth/login', {
+      headers: { 'X-Device-Name': 'Other Laptop' },
+      body: { email: 'sara@example.com', password: sara.password },
+    });
+    const saraLaptopToken = r.data.token;
+    check('login from new device sends login alert email',
+      r.status === 200 && alertEmails().length === 1
+      && alertEmails()[0].to === 'sara@example.com'
+      && alertEmails()[0].text.includes('Other Laptop')
+      && alertEmails()[0].html.includes('/logo.png')
+      && alertEmails()[0].text.includes('If this was not you'));
+    r = await req('GET', '/api/me/sessions', { token: saraLaptopToken });
+    const laptopSession = r.data.sessions.find((x) => x.device === 'Other Laptop');
+    check('sessions list marks requesting session current',
+      r.data.sessions.length === 3 && laptopSession && laptopSession.current === true
+      && r.data.sessions.filter((x) => x.current).length === 1);
+    r = await req('DELETE', `/api/me/sessions/${saraPhoneSessionId}`, { token: saraLaptopToken });
+    check('revoke one session', r.status === 200 && r.data.ok === true);
+    r = await req('GET', '/api/me', { token: sara.token });
+    check('revoked session token blocked 401 SESSION_REVOKED',
+      r.status === 401 && r.data.code === 'SESSION_REVOKED');
+    r = await req('GET', '/api/me', { token: saraLaptopToken });
+    check('other session token still works after revoke-one', r.status === 200);
+    r = await req('DELETE', `/api/me/sessions/${saraPhoneSessionId}`, { token: saraLaptopToken });
+    check('revoking already-revoked session 404', r.status === 404);
+
+    r = await req('POST', '/api/auth/login', {
+      headers: { 'X-Device-Name': 'Sara Tablet' },
+      body: { email: 'sara@example.com', password: sara.password },
+    });
+    const saraTabletToken = r.data.token;
+    r = await req('POST', '/api/me/sessions/logout-others', { token: saraTabletToken, body: {} });
+    check('logout-others revokes the rest', r.status === 200 && r.data.revokedCount >= 2);
+    r = await req('GET', '/api/me', { token: saraLaptopToken });
+    check('logout-others blocks other tokens', r.status === 401);
+    r = await req('GET', '/api/me', { token: saraTabletToken });
+    check('logout-others keeps current token', r.status === 200);
+
+    // Legacy token (no jti, tv matches) still works + legacy entry.
+    const saraLegacyToken = jwt.sign(
+      { id: sara.user.id, username: 'sara', tv: 0 }, 'smoke-test-secret', { expiresIn: '1h' }
+    );
+    r = await req('GET', '/api/me', { token: saraLegacyToken });
+    check('legacy token without jti still works', r.status === 200);
+    r = await req('GET', '/api/me/sessions', { token: saraLegacyToken });
+    check('legacy sessions list has legacy current entry',
+      r.data.sessions.some((x) => x.id === 'legacy' && x.current === true)
+      && r.data.sessions.filter((x) => x.id !== 'legacy').every((x) => x.current === false));
+
+    // Security settings + alert toggle.
+    r = await req('GET', '/api/me/security', { token: saraTabletToken });
+    check('security defaults loginAlerts true, twoStepEmail false',
+      r.data.loginAlerts === true && r.data.twoStepEmail === false);
+    r = await req('PATCH', '/api/me/security', {
+      token: saraTabletToken, body: { loginAlerts: false },
+    });
+    check('patch loginAlerts off', r.status === 200 && r.data.loginAlerts === false);
+    const alertsBeforeOff = alertEmails().length;
+    r = await req('POST', '/api/auth/login', {
+      headers: { 'X-Device-Name': 'Alert Off Device' },
+      body: { email: 'sara@example.com', password: sara.password },
+    });
+    check('no login alert when toggle off',
+      r.status === 200 && alertEmails().length === alertsBeforeOff);
+    const saraOffToken = r.data.token;
+    await req('PATCH', '/api/me/security', {
+      token: saraTabletToken, body: { loginAlerts: true },
+    });
+
+    // Two-step email: toggle needs password, challenge flow.
+    r = await req('PATCH', '/api/me/security', {
+      token: saraTabletToken, body: { twoStepEmail: true },
+    });
+    check('two-step toggle without password 401', r.status === 401);
+    r = await req('PATCH', '/api/me/security', {
+      token: saraTabletToken, body: { twoStepEmail: true, password: 'wrong-password' },
+    });
+    check('two-step toggle with wrong password 401', r.status === 401);
+    r = await req('PATCH', '/api/me/security', {
+      token: saraTabletToken, body: { twoStepEmail: true, password: sara.password },
+    });
+    check('two-step on with correct password',
+      r.status === 200 && r.data.twoStepEmail === true);
+    const codeEmailsBefore = sentEmails.filter(
+      (m) => m.subject === 'Your Rivo sign-in code'
+    ).length;
+    r = await req('POST', '/api/auth/login', {
+      headers: { 'X-Device-Name': 'Sara Tablet' },
+      body: { email: 'sara@example.com', password: sara.password },
+    });
+    check('login with two-step returns challenge, no token',
+      r.status === 200 && r.data.twoStepRequired === true
+      && r.data.email === 'sara@example.com' && !r.data.token);
+    const codeMail = sentEmails.filter(
+      (m) => m.subject === 'Your Rivo sign-in code'
+    ).pop();
+    check('two-step code emailed (English, logo)',
+      sentEmails.filter((m) => m.subject === 'Your Rivo sign-in code').length
+        === codeEmailsBefore + 1
+      && /^\d{6}$/.test(codeMail.code)
+      && codeMail.html.includes('/logo.png')
+      && !/[\u0980-\u09FF]/.test(codeMail.text));
+    const wrongLoginCode = String((parseInt(codeMail.code, 10) + 1) % 1000000).padStart(6, '0');
+    r = await req('POST', '/api/auth/login/verify', {
+      body: { email: 'sara@example.com', code: wrongLoginCode },
+    });
+    check('two-step wrong code 400 INVALID_CODE',
+      r.status === 400 && r.data.code === 'INVALID_CODE');
+    r = await req('POST', '/api/auth/login/verify', {
+      headers: { 'X-Device-Name': 'Sara Tablet' },
+      body: { email: 'sara@example.com', code: codeMail.code },
+    });
+    check('two-step right code returns token + user',
+      r.status === 200 && Boolean(r.data.token) && r.data.user.username === 'sara');
+    const saraVerifiedToken = r.data.token;
+    r = await req('POST', '/api/auth/login/verify', {
+      body: { email: 'sara@example.com', code: codeMail.code },
+    });
+    check('two-step code is single-use', r.status === 400);
+    r = await req('PATCH', '/api/me/security', {
+      token: saraVerifiedToken, body: { twoStepEmail: false, password: sara.password },
+    });
+    check('two-step off with password', r.status === 200 && r.data.twoStepEmail === false);
+    r = await req('POST', '/api/auth/login', {
+      headers: { 'X-Device-Name': 'Sara Tablet' },
+      body: { email: 'sara@example.com', password: sara.password },
+    });
+    check('normal login after two-step off',
+      r.status === 200 && Boolean(r.data.token) && !r.data.twoStepRequired);
+    const saraNormalToken = r.data.token;
+
+    // Change password revokes other sessions, keeps current.
+    r = await req('POST', '/api/auth/change-password', {
+      token: saraNormalToken,
+      body: { currentPassword: sara.password, newPassword: 'sara-new-password-1' },
+    });
+    check('change-password returns fresh token for current session',
+      r.status === 200 && Boolean(r.data.token));
+    const saraFreshToken = r.data.token;
+    sara.password = 'sara-new-password-1';
+    r = await req('GET', '/api/me', { token: saraFreshToken });
+    check('current session works after change-password', r.status === 200);
+    r = await req('GET', '/api/me', { token: saraVerifiedToken });
+    check('other session revoked after change-password', r.status === 401);
+    r = await req('GET', '/api/me', { token: saraLegacyToken });
+    check('legacy token revoked after change-password (tv bump)', r.status === 401);
+
+    // Logout-all kills current + others + legacy.
+    r = await req('POST', '/api/auth/login', {
+      headers: { 'X-Device-Name': 'Sara Phone' },
+      body: { email: 'sara@example.com', password: sara.password },
+    });
+    const saraSecondToken = r.data.token;
+    const saraLegacy2 = jwt.sign(
+      { id: sara.user.id, username: 'sara', tv: 1 }, 'smoke-test-secret', { expiresIn: '1h' }
+    );
+    r = await req('GET', '/api/me', { token: saraLegacy2 });
+    check('legacy token with current tv works before logout-all', r.status === 200);
+    r = await req('POST', '/api/me/sessions/logout-all', { token: saraFreshToken, body: {} });
+    check('logout-all ok', r.status === 200 && r.data.ok === true);
+    r = await req('GET', '/api/me', { token: saraFreshToken });
+    check('logout-all blocks current token', r.status === 401);
+    r = await req('GET', '/api/me', { token: saraSecondToken });
+    check('logout-all blocks other tokens', r.status === 401);
+    r = await req('GET', '/api/me', { token: saraLegacy2 });
+    check('logout-all blocks legacy token', r.status === 401);
+    r = await req('POST', '/api/auth/login', {
+      headers: { 'X-Device-Name': 'Sara Phone' },
+      body: { email: 'sara@example.com', password: sara.password },
+    });
+    check('login again after logout-all works', r.status === 200 && Boolean(r.data.token));
+
+    // Login rate limiting is present (headers on auth responses).
+    raw = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'sara@example.com', password: 'wrong-password' }),
+    });
+    await raw.arrayBuffer();
+    check('login endpoint is rate limited (RateLimit headers present)',
+      raw.status === 401
+      && Boolean(raw.headers.get('ratelimit-limit') || raw.headers.get('ratelimit')));
 
     console.log(`\n[smoke] ALL ${passed} CHECKS PASSED`);
   } finally {
