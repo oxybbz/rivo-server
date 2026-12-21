@@ -1,8 +1,10 @@
 # Rivo Server
 
 Backend for **Rivo**, the Instagram-like Android social app. Real multi-user
-accounts, profiles, follows, posts, reels, stories, likes, comments,
-realtime chat, notifications, and voice/video call signaling (WebRTC).
+accounts, profiles (avatar + cover photo), follows, posts, reels
+(including real video upload), stories, likes, comments, realtime
+1-to-1 and group chat, notifications, and voice/video call signaling
+(WebRTC).
 
 - **Stack:** Node.js + Express + Socket.io (realtime chat) + JWT auth +
   bcrypt password hashing (`bcryptjs`) + PostgreSQL (`pg`)
@@ -58,8 +60,10 @@ do/decide later. No deployment has been made from this folder.
    `postgresql://user:password@ep-....neon.tech/neondb?sslmode=require`).
    That is your `DATABASE_URL`. Keep it secret.
 3. Tables are created automatically on first server start
-   (`CREATE TABLE IF NOT EXISTS` in `src/db.js`) — no migration step needed
-   for v1.
+   (`CREATE TABLE IF NOT EXISTS` in `src/db.js`) — no migration step needed.
+   Later schema additions use backward-compatible
+   `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, so deploying a new server
+   version over the existing database keeps all current user data.
 
 ### 2. Render free web service (server)
 
@@ -101,6 +105,26 @@ do/decide later. No deployment has been made from this folder.
   app grows.
 - Free-tier limits change over time; re-check Render/Neon pricing pages
   before relying on these numbers.
+
+## Reel video storage — read this (Neon free 1 GB)
+
+Uploaded reel videos are stored **inside Postgres** as BYTEA
+(`POST /api/media`, see API.md), capped at **12 MB decoded per video**.
+That is simple and works today, but it eats the database:
+
+- **Neon free is 1 GB storage per project.** At the 12 MB cap that is
+  roughly **80 max-size videos total** (less once posts, messages, and
+  base64 images are counted; smaller/compressed videos stretch it
+  further). When the database fills up, uploads — and eventually
+  everything — start failing until space is freed or the plan upgraded.
+- Playback also uses Neon's **5 GB/month network transfer** allowance:
+  every reel view streams the file out of the database.
+- The app should compress/resize videos on the device before upload
+  (short vertical reels at modest bitrate are usually 1–4 MB), and
+  treat 12 MB as a hard ceiling, not a target.
+- Before real growth, move media to object storage (e.g. Cloudflare R2
+  / S3) + CDN and keep only URLs in Postgres. The `media` table and
+  token-URL shape are designed so that swap does not change the app API.
 
 ## Google login setup (later, owner action)
 
@@ -170,19 +194,23 @@ to deploy or test this, and it does not block deployment.
   text; login errors don't reveal whether an email exists.
 - JWT auth (7-day expiry by default) on every endpoint except register,
   login, Google login and health; Socket.io connections require the same JWT.
-- Rate limiting on auth endpoints (30 / 15 min / IP) and the API overall.
+- Rate limiting on auth endpoints (30 / 15 min / IP) and the API overall
+  (token-protected video playback is exempt, since Range requests would
+  otherwise exhaust the budget).
 - Helmet security headers, configurable CORS, input validation on every
-  field, request body capped at 3 MB, image values size-capped.
+  field, request body capped at 18 MB (so a 12 MB base64 video fits),
+  image values and decoded videos size-capped separately.
 - Parameterized SQL everywhere (no string-built queries with user input).
 - Google ID tokens verified server-side against `GOOGLE_CLIENT_ID`;
   unverified Google emails are rejected.
 
 ## Limitations / next steps (not in v1)
 
-- **No media storage:** post/story images are URLs or small base64 strings
-  stored in Postgres. Fine to start; move to object storage (e.g. Cloudflare
-  R2 / S3 / Neon object storage) + CDN before many users. Reel `videoUrl`
-  must already be hosted somewhere.
+- **Media storage is Postgres:** post/story images are URLs or small
+  base64 strings, and uploaded reel videos are BYTEA rows capped at
+  12 MB each. Fine to start; move to object storage (e.g. Cloudflare
+  R2 / S3) + CDN before many users — see "Reel video storage" above.
+  Externally hosted reel `videoUrl`s are still accepted.
 - **No password reset / email verification** (needs an email sender),
   no account deletion endpoint, no block/report/moderation tools — add
   before a public launch.

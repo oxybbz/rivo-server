@@ -18,20 +18,32 @@ Base URL: local `http://localhost:3000`, deployed e.g.
 ```jsonc
 // user (email only included for yourself)
 { "id": 1, "name": "Alice A", "username": "alice", "bio": "",
-  "avatarUrl": null, "createdAt": "2026-12-21T...", "email": "alice@example.com",
+  "avatarUrl": null, "coverUrl": null, "createdAt": "2026-12-21T...",
+  "email": "alice@example.com",
   // on profile/search/follow lists also:
   "postsCount": 3, "followersCount": 10, "followingCount": 5, "isFollowing": true }
 
 // post
 { "id": 1, "caption": "First Rivo post!", "imageUrl": "https://.../photo.jpg",
   "mediaType": "image",           // or "reel"
-  "videoUrl": null,               // set for reels
+  "videoUrl": null,               // set for reels; uploaded reels use
+                                  // "/api/media/<id>?t=<token>" (relative)
+  "mediaId": null,                // set for uploaded-video reels
+  "viewsCount": 0,
   "createdAt": "...", "likesCount": 1, "commentsCount": 2, "likedByMe": false,
   "author": { "id": 2, "name": "Bob B", "username": "bob", "avatarUrl": null } }
 
 // message
 { "id": 1, "senderId": 1, "recipientId": 2, "text": "Hello!",
   "isRead": false, "createdAt": "..." }   // realtime/REST-send also adds "sender": {user}
+
+// group (list entries also add "lastMessage" and "unreadCount")
+{ "id": 1, "name": "Study Group", "createdBy": 1, "memberCount": 3,
+  "members": [{user}, ...], "createdAt": "..." }
+
+// group message
+{ "id": 1, "groupId": 1, "senderId": 2, "text": "Hello group!",
+  "createdAt": "...", "sender": {user} }
 ```
 
 ---
@@ -81,8 +93,9 @@ unique username from their email) and returns the same JWT as email login:
 `200 { "user": {user with email, postsCount, followersCount, followingCount} }`
 
 ### `PATCH /api/me` — auth
-Body (any subset): `{ "name": "...", "bio": "max 300 chars", "avatarUrl": "https://... or data:image/...;base64,... or null" }`
-`200 { "user": {...} }`
+Body (any subset): `{ "name": "...", "bio": "max 300 chars", "avatarUrl": "https://... or data:image/...;base64,... or null", "coverUrl": "https://... or data:image/...;base64,... or null" }`
+`coverUrl` is the profile cover photo; `null` or `""` clears it (same
+for `avatarUrl`). `200 { "user": {...} }`
 
 ### `GET /api/users/search?q=bob` — auth
 Searches username + name (case-insensitive), excludes yourself, max 30.
@@ -105,6 +118,14 @@ Creates a `follow` notification for them (first time only).
 ### `GET /api/users/:id/posts?limit&offset` — auth
 That user's posts/reels, newest first. `200 { "posts": [{post}], "limit", "offset" }`
 
+### `GET /api/users/:id/stories` — auth
+That user's active (unexpired) stories, newest first, same story shape
+as `GET /api/stories`. No follow required (profile tab).
+`200 { "stories": [{story}] }`
+
+### `GET /api/me/liked-posts?limit&offset` — auth
+Posts you liked, newest like first. `200 { "posts": [{post}], "limit", "offset" }`
+
 ## Posts, feed, reels
 
 ### `POST /api/posts` — auth
@@ -113,14 +134,23 @@ Image post body:
 { "caption": "max 2200 chars", "imageUrl": "https://.../photo.jpg" }
 ```
 `imageUrl` may also be a small base64 data image
-(`data:image/jpeg;base64,...`, body limit 3 MB total).
+(`data:image/jpeg;base64,...`, image values are size-capped).
 
-Reel body:
+Reel body (uploaded video — see Media below):
+```json
+{ "caption": "...", "mediaType": "reel", "mediaId": 12,
+  "imageUrl": "https://.../poster.jpg" }
+```
+Reel body (externally hosted video, still supported):
 ```json
 { "caption": "...", "mediaType": "reel",
   "videoUrl": "https://.../reel.mp4", "imageUrl": "https://.../poster.jpg" }
 ```
-`videoUrl` (http/https) is required for reels; `imageUrl` poster is optional.
+A reel needs `mediaId` (your own uploaded media; takes precedence if
+both are sent) or an http/https `videoUrl`; `imageUrl` poster is
+optional. `400` if `mediaId` does not exist, `403` if it belongs to
+another user. Uploaded reels return `videoUrl` as the relative
+`/api/media/<id>?t=<token>` — prepend the base URL to play.
 `201 { "post": {post} }`
 
 ### `GET /api/feed?limit&offset` — auth
@@ -132,6 +162,10 @@ All reels (discovery), newest first. Same response shape as feed.
 
 ### `GET /api/posts/:id` — auth
 `200 { "post": {post} }` · `404` if missing.
+
+### `POST /api/posts/:id/view` — auth
+Count one view (call when a reel starts playing).
+`200 { "viewsCount": 42 }` · `404` if missing.
 
 ### `POST /api/posts/:id/like` — auth
 `200 { "liked": true, "likesCount": 1 }` (idempotent; notifies owner first time)
@@ -146,6 +180,33 @@ All reels (discovery), newest first. Same response shape as feed.
 ### `POST /api/posts/:id/comments` — auth
 Body: `{ "text": "1-1000 chars" }` → `201 { "comment": {...} }`
 (notifies the post owner)
+
+## Media (reel video upload / playback)
+
+Videos are stored in Postgres (BYTEA). **Decoded cap 12 MB** — compress
+on the device before uploading. See README for the storage warning.
+
+### `POST /api/media` — auth
+Body:
+```json
+{ "kind": "video", "mimeType": "video/mp4",
+  "dataBase64": "<raw base64, or data:video/mp4;base64,...>" }
+```
+- `mimeType` must be `video/mp4`, `video/webm`, or `video/quicktime`
+  (and match the data-URI type if one is sent).
+- `201 { "mediaId": 12, "url": "/api/media/12?t=<access-token>",
+  "sizeBytes": 123456, "mimeType": "video/mp4" }`
+- `413 TOO_LARGE` if the decoded video is over 12 MB.
+- Then create the reel with `POST /api/posts` + `mediaId` (above).
+
+### `GET /api/media/:id?t=<access-token>` — no auth header, token required
+Streams the video bytes. The token is in the URL because a video
+element cannot send an `Authorization` header; treat the full URL as
+the playable address (prepend the base URL). Supports HTTP Range
+(`Range: bytes=start-end`, open-ended and suffix ranges too) →
+`206` with `Content-Range`/`Accept-Ranges`/`Content-Length`/
+`Content-Type`; no Range → `200` full body. `403` wrong/missing
+token, `404` unknown id, `416` unsatisfiable range.
 
 ## Stories (24-hour)
 
@@ -167,7 +228,8 @@ Everyone can message everyone (no follow required).
 Sorted by most recent message.
 
 ### `GET /api/messages/unread-count` — auth
-`200 { "unreadCount": 3 }` (total across all conversations)
+`200 { "unreadCount": 3 }` (total across all 1-to-1 conversations
+**plus** group chats)
 
 ### `GET /api/messages/:userId` — auth
 History with that user (latest 100, oldest→newest). **Also marks their
@@ -183,15 +245,58 @@ Socket.io `message:new`, and creates a `message` notification.
 ### `POST /api/messages/:userId/read` — auth
 Mark all messages from `:userId` as read. `200 { "ok": true }`
 
+## Group chat
+
+Members only: non-members get `403 FORBIDDEN` on every group endpoint
+(`404` if the group does not exist). Unread counts are messages after
+your last read (opening the history or `POST .../read` marks read),
+excluding your own.
+
+### `POST /api/groups` — auth
+Body: `{ "name": "1-60 chars", "memberIds": [2, 3] }` — you are added
+automatically, duplicates and your own id in the list are ignored, at
+least one other member is required, and every id must exist (`400`
+otherwise). Max 100 ids per request.
+`201 { "group": {group} }`
+
+### `GET /api/groups` — auth
+Your groups, most recent activity first.
+`200 { "groups": [{group, "lastMessage": {group message} | null, "unreadCount": 1}] }`
+
+### `GET /api/groups/:id` — auth, member only
+`200 { "group": {group} }`
+
+### `GET /api/groups/:id/messages` — auth, member only
+Latest 100 messages, oldest→newest. **Also marks the group read.**
+`200 { "group": { "id", "name", "memberCount", "members": [{user}] },
+"messages": [{group message}] }`
+
+### `POST /api/groups/:id/messages` — auth, member only
+Body: `{ "text": "1-2000 chars" }` → `201 { "message": {group message} }`
+Delivered realtime to every member as Socket.io `group:message:new`
+and creates a `group_message` notification for the other members.
+
+### `POST /api/groups/:id/members` — auth, member only
+Body: `{ "memberIds": [4] }` — adds existing users (already-members
+ignored, unknown ids `400`). `200 { "group": {group} }`
+
+### `DELETE /api/groups/:id/members/me` — auth, member only
+Leave the group. If you were the last member, the group is deleted.
+`200 { "ok": true, "left": true }`
+
+### `POST /api/groups/:id/read` — auth, member only
+Mark the group read. `200 { "ok": true }`
+
 ## Notifications
 
-Types: `like`, `comment`, `follow`, `message`. You never get notified about
-your own actions.
+Types: `like`, `comment`, `follow`, `message`, `group_message`. You
+never get notified about your own actions. `groupId` is set for
+`group_message` and `null` otherwise.
 
 ### `GET /api/notifications` — auth
 `200 { "unreadCount": 2, "notifications": [
-  { "id", "type": "like", "postId": 1, "messageId": null, "isRead": false,
-    "createdAt": "...", "actor": {user} } ] }` (latest 50)
+  { "id", "type": "like", "postId": 1, "messageId": null, "groupId": null,
+    "isRead": false, "createdAt": "...", "actor": {user} } ] }` (latest 50)
 
 ### `POST /api/notifications/read` — auth
 Mark all read. `200 { "ok": true }`
@@ -289,7 +394,11 @@ const socket = io(BASE_URL, { auth: { token: "<jwt>" } });
 | server → client | `message:new` | `{message with sender}` — sent to recipient and to sender's other connections |
 | client → server | `typing:start` / `typing:stop` | `{ recipientId }` |
 | server → client | `typing:start` / `typing:stop` | `{ fromUserId }` |
-| server → client | `notification:new` | `{ id, type, postId, messageId, isRead, createdAt, actor }` |
+| client → server | `group:message:send` | `{ groupId, text }`, ack gets `{ ok: true, message }` or `{ ok: false, error }` (membership checked) |
+| server → client | `group:message:new` | `{ message: {group message}, groupId, groupName }` — sent to every member |
+| client → server | `group:typing:start` / `group:typing:stop` | `{ groupId }` (membership checked; silently dropped for non-members) |
+| server → client | `group:typing:start` / `group:typing:stop` | `{ groupId, fromUserId }` — relayed to the other members |
+| server → client | `notification:new` | `{ id, type, postId, messageId, groupId, isRead, createdAt, actor }` |
 | client → server | `call:invite` / `call:accept` / `call:reject` / `call:end` / `call:signal` | voice/video signaling — see "Voice/video calls" above |
 | server → client | `call:incoming` / `call:ringing` / `call:accepted` / `call:rejected` / `call:ended` / `call:signal` / `call:busy` / `call:offline` / `call:error` | see "Voice/video calls" above |
 
