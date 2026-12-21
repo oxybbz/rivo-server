@@ -647,7 +647,7 @@
         </div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>User</th><th>Method</th><th>Transaction ID</th><th>Sender number</th><th>Amount</th><th>Status</th><th>Date</th><th>Actions</th></tr></thead>
+            <thead><tr><th>User</th><th>Method</th><th>Transaction ID</th><th>Sender (Binance ID / wallet)</th><th>Amount</th><th>Status</th><th>Date</th><th>Actions</th></tr></thead>
             <tbody id="paymentsBody"></tbody>
           </table>
         </div>
@@ -746,11 +746,14 @@
       </div>
       <div class="card" style="margin-top:16px">
         <h2 style="font-size:20px;font-weight:800;margin-bottom:6px">Settings</h2>
-        <p class="muted" style="margin-bottom:14px">Blue-tick price and payment numbers shown in the app, plus the latest Android version for update checks.</p>
+        <p class="muted" style="margin-bottom:14px">Blue-tick USD price and Binance/USDT payment details shown in the app, plus the latest Android version for update checks.</p>
         <div class="settings-grid">
-          <div><label for="setPrice">Blue-tick price (BDT / 30 days)</label><input id="setPrice" type="number" min="0" step="1"></div>
-          <div><label for="setBkash">bKash number</label><input id="setBkash" type="text" maxlength="30" placeholder="01XXXXXXXXX"></div>
-          <div><label for="setNagad">Nagad number</label><input id="setNagad" type="text" maxlength="30" placeholder="01XXXXXXXXX"></div>
+          <div><label for="setPrice">Blue tick 1 month (USD)</label><input id="setPrice" type="number" min="0" step="0.01"></div>
+          <div><label for="setPrice2">Blue tick 2 months (USD)</label><input id="setPrice2" type="number" min="0" step="0.01"></div>
+          <div><label for="setPrice12">Blue tick 12 months (USD)</label><input id="setPrice12" type="number" min="0" step="0.01"></div>
+          <div><label for="setBinancePayId">Binance Pay ID</label><input id="setBinancePayId" type="text" maxlength="128" placeholder="Your Binance Pay ID"></div>
+          <div><label for="setUsdtAddress">USDT wallet address</label><input id="setUsdtAddress" type="text" maxlength="128" placeholder="Your USDT address"></div>
+          <div><label for="setUsdtNetwork">USDT network</label><input id="setUsdtNetwork" type="text" maxlength="30" placeholder="TRC20"></div>
           <div><label for="setVersionCode">Latest version code</label><input id="setVersionCode" type="number" min="1" step="1"></div>
           <div><label for="setVersionName">Latest version name</label><input id="setVersionName" type="text" maxlength="30" placeholder="2.5"></div>
           <div><label for="setApkUrl">APK download URL</label><input id="setApkUrl" type="url" placeholder="https://... (empty = coming soon)"></div>
@@ -1366,7 +1369,7 @@ function loadPayments() {
         + '<div><div class="nm">' + esc(p.user.name) + (p.user.verified ? '<span class="badge blue">verified</span>' : '') + '</div>'
         + '<div class="un">@' + esc(p.user.username) + ' · ' + esc(p.user.email) + '</div></div></div></td>'
         + '<td>' + esc(p.method) + '</td><td>' + esc(p.trxid) + '</td>'
-        + '<td>' + esc(p.senderNumber) + '</td><td>' + esc(p.amount) + ' BDT</td>'
+        + '<td>' + esc(p.senderNumber) + '</td><td>$' + esc(Number(p.amount).toFixed(2)) + ' USD · ' + esc(p.months || 1) + ' mo</td>'
         + '<td>' + badge + '</td><td>' + esc(fmtDate(p.createdAt)) + '</td>'
         + '<td>' + actions + '</td></tr>';
     }).join('');
@@ -1527,8 +1530,11 @@ function loadSettings() {
   api('GET', '/api/admin/settings').then(function (data) {
     var s = data.settings || data;
     $('setPrice').value = s.subscriptionPrice;
-    $('setBkash').value = s.paymentBkash || '';
-    $('setNagad').value = s.paymentNagad || '';
+    $('setPrice2').value = s.subscriptionPrice2Months;
+    $('setPrice12').value = s.subscriptionPrice12Months;
+    $('setBinancePayId').value = s.binancePayId || '';
+    $('setUsdtAddress').value = s.usdtAddress || '';
+    $('setUsdtNetwork').value = s.usdtNetwork || 'TRC20';
     $('setVersionCode').value = s.latestVersionCode;
     $('setVersionName').value = s.latestVersionName || '';
     $('setApkUrl').value = s.apkUrl || '';
@@ -1540,8 +1546,11 @@ $('settingsSave').addEventListener('click', function () {
   $('settingsSave').disabled = true;
   api('PATCH', '/api/admin/settings', {
     subscriptionPrice: Number($('setPrice').value),
-    paymentBkash: $('setBkash').value.trim(),
-    paymentNagad: $('setNagad').value.trim(),
+    subscriptionPrice2Months: Number($('setPrice2').value),
+    subscriptionPrice12Months: Number($('setPrice12').value),
+    binancePayId: $('setBinancePayId').value.trim(),
+    usdtAddress: $('setUsdtAddress').value.trim(),
+    usdtNetwork: $('setUsdtNetwork').value.trim() || 'TRC20',
     latestVersionCode: Number($('setVersionCode').value),
     latestVersionName: $('setVersionName').value.trim(),
     apkUrl: $('setApkUrl').value.trim(),

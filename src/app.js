@@ -48,12 +48,15 @@ const SITE_URL = 'https://rivo-server-r5sl.onrender.com';
 // Admin-editable settings (settings table) and their defaults, used
 // until an admin saves a value from the panel.
 const SETTINGS_DEFAULTS = {
-  subscriptionPrice: 99, // BDT per 30 days of blue tick
-  paymentBkash: '',
-  paymentNagad: '',
-  latestVersionCode: 9,
-  latestVersionName: '2.6',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v2.6/rivo.apk',
+  subscriptionPrice: 0.99, // USD, 1-month blue-tick plan
+  subscriptionPrice2Months: 1.79, // USD, 2-month plan
+  subscriptionPrice12Months: 7.99, // USD, 12-month plan
+  binancePayId: '',
+  usdtAddress: '',
+  usdtNetwork: 'TRC20',
+  latestVersionCode: 10,
+  latestVersionName: '2.7',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v2.7/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
 };
@@ -1009,7 +1012,7 @@ const WEB_ICONS = {
 };
 
 function landingPage(settings) {
-  const price = settings.subscriptionPrice;
+  const price = '$' + Number(settings.subscriptionPrice).toFixed(2);
   const features = [
     ['feed', 'Posts and stories', 'Share photos with captions, follow people, like and comment. Stories disappear after 24 hours. Choose who sees each post: everyone, your followers, or only you.'],
     ['reels', 'Reels', 'Upload short vertical videos and watch reels from the community, with view counts on every reel.'],
@@ -1080,7 +1083,7 @@ function landingPage(settings) {
     + '<div class="tick-card" style="background:none;border:0;padding:0">'
     + '<div><span class="lp-kicker">Blue tick</span>'
     + `<h2>Get the blue tick ${WEB_ICONS.tick}</h2>`
-    + '<p class="sub">Show everyone your account is really you. Pay with bKash or Nagad '
+    + '<p class="sub">Show everyone your account is really you. Pay in USD with Binance Pay or USDT '
     + 'inside the app, send your transaction ID, and the tick is added after a quick manual check.</p>'
     + '<ul class="ticks">'
     + '<li><strong>Blue tick</strong> next to your name everywhere in Rivo</li>'
@@ -1088,9 +1091,14 @@ function landingPage(settings) {
     + '<li><strong>Feed boost</strong> — your posts are shown first to your followers</li>'
     + '<li><strong>Special frame and name colour</strong> on your profile</li>'
     + '</ul></div><div>'
-    + `<div class="price">${escapeHtml(String(price))} BDT <small>/ 30 days</small></div>`
-    + '<p class="note">One payment, 30 days of verified status. Renew any time; '
-    + 'renewing early adds 30 more days.</p>'
+    + `<div class="price">${escapeHtml(price)} USD <small>/ 1 month</small></div>`
+    + '<ul class="ticks">'
+    + `<li><strong>1 month</strong> — ${escapeHtml(price)} USD</li>`
+    + `<li><strong>2 months</strong> — $${Number(settings.subscriptionPrice2Months).toFixed(2)} USD</li>`
+    + `<li><strong>12 months</strong> — $${Number(settings.subscriptionPrice12Months).toFixed(2)} USD (best value)</li>`
+    + '</ul>'
+    + '<p class="note">Pay with Binance Pay or USDT. Renew any time; '
+    + 'renewing early adds the plan days on top of your current expiry.</p>'
     + `<div class="cta-row" style="margin-top:20px">${downloadButton(settings, 'Get Rivo and subscribe')}</div>`
     + '</div></div></div></section>'
     + '<section class="lp-section" data-reveal>'
@@ -1121,9 +1129,9 @@ function landingPage(settings) {
     + '<section class="lp-section" id="faq" data-reveal>'
     + '<span class="lp-kicker">FAQ</span><h2>Questions</h2><p class="sub">The short answers.</p>'
     + '<details><summary>Is Rivo free?</summary><p>Yes. Accounts, posts, reels, stories, chat and calls are free. '
-    + `The optional blue tick costs ${escapeHtml(String(price))} BDT for 30 days.</p></details>`
+    + `The optional blue tick starts at ${escapeHtml(price)} USD for 1 month, with 2-month and 12-month plans in the app.</p></details>`
     + '<details><summary>How do I pay for the blue tick?</summary><p>In the app, open Settings, choose the blue tick, '
-    + 'pay the shown bKash or Nagad number, then submit your transaction ID and the number you paid from. '
+    + 'pay the exact USD amount to the shown Binance Pay ID or USDT address, then submit your transaction ID and your Binance ID or wallet address. '
     + 'An admin checks the payment and approves it; you get a notification in the app.</p></details>'
     + '<details><summary>Who can see my posts?</summary><p>You choose per post: everyone, only your followers, '
     + 'or only you. Private posts are visible to nobody else.</p></details>'
@@ -1192,8 +1200,8 @@ function privacyPage() {
     + '<li><strong>Messages:</strong> one-to-one and group chat messages, so conversations can be shown to their participants.</li>'
     + '<li><strong>Calls:</strong> call history metadata (who called whom, voice or video, time, and outcome). '
     + 'Call audio and video travel directly between phones (WebRTC) and are not recorded or stored by Rivo.</li>'
-    + '<li><strong>Blue-tick payments:</strong> if you request verification, the payment method (bKash or Nagad), '
-    + 'transaction ID, and the phone number you paid from, so an admin can check the payment.</li>'
+    + '<li><strong>Blue-tick payments:</strong> if you request verification, the payment method (Binance Pay or USDT), '
+    + 'transaction ID, and your Binance ID or wallet address, so an admin can check the payment.</li>'
     + '<li><strong>Safety:</strong> reports you send, accounts you block, and notifications.</li>'
     + '<li><strong>Technical:</strong> basic server logs and IP addresses used for security and rate limiting. '
     + 'This website sets no tracking cookies and runs no analytics.</li>'
@@ -1795,12 +1803,24 @@ async function createApp(options = {}) {
     if (stored.subscriptionPrice !== undefined) {
       const n = Number(stored.subscriptionPrice);
       if (Number.isFinite(n) && n >= 0) settings.subscriptionPrice = n;
+      // One-time BDT -> USD migration: the old default was 99 BDT.
+      // Until an admin saves a USD price (which writes the marker),
+      // a stored 99 means the old BDT price, so show $0.99 instead.
+      if (n === 99 && stored.subscriptionPriceCurrency !== 'USD') {
+        settings.subscriptionPrice = 0.99;
+      }
+    }
+    for (const key of ['subscriptionPrice2Months', 'subscriptionPrice12Months']) {
+      if (stored[key] !== undefined) {
+        const n = Number(stored[key]);
+        if (Number.isFinite(n) && n >= 0) settings[key] = n;
+      }
     }
     if (stored.latestVersionCode !== undefined) {
       const n = parseInt(stored.latestVersionCode, 10);
       if (Number.isInteger(n) && n >= 1) settings.latestVersionCode = n;
     }
-    for (const key of ['paymentBkash', 'paymentNagad', 'latestVersionName', 'apkUrl', 'releaseNotes']) {
+    for (const key of ['binancePayId', 'usdtAddress', 'usdtNetwork', 'latestVersionName', 'apkUrl', 'releaseNotes']) {
       if (typeof stored[key] === 'string') settings[key] = stored[key];
     }
     if (stored.forceUpdate !== undefined) settings.forceUpdate = stored.forceUpdate === 'true';
@@ -3824,6 +3844,7 @@ async function createApp(options = {}) {
       trxid: row.trxid,
       senderNumber: row.sender_number,
       amount: Number(row.amount),
+      months: Number(row.plan_months || 1),
       status: row.status,
       note: row.note || null,
       createdAt: row.created_at,
@@ -3852,9 +3873,18 @@ async function createApp(options = {}) {
     );
     return res.json({
       price: settings.subscriptionPrice,
-      currency: 'BDT',
+      currency: 'USD',
       durationDays: 30,
-      payment: { bkash: settings.paymentBkash, nagad: settings.paymentNagad },
+      plans: [
+        { months: 1, days: 30, price: settings.subscriptionPrice },
+        { months: 2, days: 60, price: settings.subscriptionPrice2Months },
+        { months: 12, days: 365, price: settings.subscriptionPrice12Months },
+      ],
+      payment: {
+        binancePayId: settings.binancePayId,
+        usdtAddress: settings.usdtAddress,
+        usdtNetwork: settings.usdtNetwork || 'TRC20',
+      },
       verified: isVerifiedUser(req.user),
       verifiedUntil: req.user.verified_until
         ? new Date(req.user.verified_until).toISOString()
@@ -3866,16 +3896,22 @@ async function createApp(options = {}) {
   app.post('/api/subscription/request', auth, wrap(async (req, res) => {
     const method = typeof req.body.method === 'string' ? req.body.method.trim().toLowerCase() : '';
     const trxid = typeof req.body.trxid === 'string' ? req.body.trxid.trim() : '';
-    const senderNumber = typeof req.body.senderNumber === 'string'
-      ? req.body.senderNumber.replace(/[\s-]/g, '') : '';
-    if (method !== 'bkash' && method !== 'nagad') {
-      return fail(res, 400, 'VALIDATION', "method must be 'bkash' or 'nagad'");
+    const months = req.body.months === undefined ? 1 : Number(req.body.months);
+    if (![1, 2, 12].includes(months)) {
+      return fail(res, 400, 'VALIDATION', 'months must be 1, 2 or 12');
     }
-    if (!/^[A-Za-z0-9-]{4,64}$/.test(trxid)) {
-      return fail(res, 400, 'VALIDATION', 'trxid must be 4-64 letters, numbers or dashes');
+    const senderRaw = typeof req.body.sender === 'string' ? req.body.sender
+      : (typeof req.body.senderNumber === 'string' ? req.body.senderNumber : '');
+    const senderNumber = senderRaw.trim();
+    if (method !== 'binance' && method !== 'usdt') {
+      return fail(res, 400, 'VALIDATION', "method must be 'binance' or 'usdt'");
     }
-    if (!/^\+?[0-9]{6,20}$/.test(senderNumber)) {
-      return fail(res, 400, 'VALIDATION', 'senderNumber must be a valid phone number');
+    if (!/^[A-Za-z0-9-]{4,128}$/.test(trxid)) {
+      return fail(res, 400, 'VALIDATION', 'trxid must be 4-128 letters, numbers or dashes');
+    }
+    if (!/^[A-Za-z0-9._-]{4,128}$/.test(senderNumber)) {
+      return fail(res, 400, 'VALIDATION',
+        'sender must be your Binance ID or wallet address (4-128 characters, no spaces)');
     }
     // One transaction id can fund one subscription: a trxid already
     // used by anyone (pending or approved) is refused. Rejected
@@ -3895,10 +3931,13 @@ async function createApp(options = {}) {
       return fail(res, 409, 'PENDING_EXISTS', 'You already have a pending subscription request');
     }
     const settings = await getSettings();
+    const planPrice = months === 12 ? settings.subscriptionPrice12Months
+      : months === 2 ? settings.subscriptionPrice2Months
+        : settings.subscriptionPrice;
     const { rows } = await query(
-      `INSERT INTO payment_requests (user_id, method, trxid, sender_number, amount)
-       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-      [req.userId, method, trxid, senderNumber, Math.round(settings.subscriptionPrice)]
+      `INSERT INTO payment_requests (user_id, method, trxid, sender_number, amount, plan_months)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+      [req.userId, method, trxid, senderNumber, planPrice, months]
     );
     const request = publicPayment(rows[0]);
     return res.status(201).json({ request, pendingRequest: request });
@@ -4391,11 +4430,13 @@ async function createApp(options = {}) {
     if (!payment) return undefined;
     const user = await getUserById(payment.user_id);
     if (!user) return fail(res, 404, 'NOT_FOUND', 'User not found');
-    // 30 days from now, or stacked on the current expiry when renewing.
+    // Plan days from now, or stacked on the current expiry when renewing.
+    const planMonths = Number(payment.plan_months || 1);
+    const planDays = planMonths === 12 ? 365 : planMonths * 30;
     const currentUntil = user.verified_until
       ? new Date(user.verified_until).getTime() : 0;
     const verifiedUntil = new Date(
-      Math.max(Date.now(), currentUntil) + 30 * 24 * 60 * 60 * 1000
+      Math.max(Date.now(), currentUntil) + planDays * 24 * 60 * 60 * 1000
     ).toISOString();
     await query('UPDATE users SET verified_until = $1 WHERE id = $2', [verifiedUntil, user.id]);
     const { rows } = await query(
@@ -4407,8 +4448,8 @@ async function createApp(options = {}) {
     await notify(user.id, req.userId, 'subscription', null, null, null, {
       allowSelf: true,
       title: 'Blue tick activated',
-      body: 'Your Rivo blue tick is active for 30 days. Thank you for subscribing.',
-      text: 'Blue tick activated\nYour Rivo blue tick is active for 30 days. Thank you for subscribing.',
+      body: `Your Rivo blue tick is active for ${planDays} days. Thank you for subscribing.`,
+      text: `Blue tick activated\nYour Rivo blue tick is active for ${planDays} days. Thank you for subscribing.`, 
     });
     return res.json({
       ok: true,
@@ -4585,18 +4626,25 @@ async function createApp(options = {}) {
   app.patch('/api/admin/settings', auth, requireAdmin, wrap(async (req, res) => {
     const updates = {};
     const body = req.body || {};
-    if (body.subscriptionPrice !== undefined) {
-      const price = Number(body.subscriptionPrice);
-      if (!Number.isFinite(price) || price < 0 || price > 100000) {
-        return fail(res, 400, 'VALIDATION', 'subscriptionPrice must be a number between 0 and 100000');
+    for (const key of ['subscriptionPrice', 'subscriptionPrice2Months',
+      'subscriptionPrice12Months']) {
+      if (body[key] !== undefined) {
+        const price = Number(body[key]);
+        if (!Number.isFinite(price) || price < 0 || price > 100000) {
+          return fail(res, 400, 'VALIDATION', `${key} must be a number between 0 and 100000`);
+        }
+        updates[key] = Math.round(price * 100) / 100;
+        updates.subscriptionPriceCurrency = 'USD';
       }
-      updates.subscriptionPrice = Math.round(price);
     }
-    for (const key of ['paymentBkash', 'paymentNagad']) {
+    for (const key of ['binancePayId', 'usdtAddress', 'usdtNetwork']) {
       if (body[key] !== undefined) {
         const value = typeof body[key] === 'string' ? body[key].trim() : null;
-        if (value === null || value.length > 30) {
-          return fail(res, 400, 'VALIDATION', `${key} must be at most 30 characters`);
+        const max = key === 'usdtNetwork' ? 30 : 128;
+        if (value === null || value.length > max
+          || (value !== '' && /\s/.test(value))) {
+          return fail(res, 400, 'VALIDATION',
+            `${key} must be at most ${max} characters with no spaces`);
         }
         updates[key] = value;
       }

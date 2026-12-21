@@ -305,7 +305,7 @@ const MIGRATIONS_SQL = `
     );
 
     -- Key/value settings edited from the admin panel (subscription
-    -- price, bKash/Nagad numbers, latest app version, APK URL...).
+    -- USD price, Binance/USDT payment details, latest app version...).
     -- Values are stored as text and typed in app.js; missing keys use
     -- the documented defaults, so no seed rows are required.
     CREATE TABLE IF NOT EXISTS settings (
@@ -314,7 +314,7 @@ const MIGRATIONS_SQL = `
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
 
-    -- Manual blue-tick payment requests (bKash/Nagad, verified by an
+    -- Manual blue-tick payment requests (Binance/USDT, verified by an
     -- admin against the transaction id). amount is the price snapshot
     -- at request time. Duplicate-trxid and one-pending rules are
     -- enforced in app.js (a partial unique index would also work on
@@ -325,13 +325,17 @@ const MIGRATIONS_SQL = `
       method TEXT NOT NULL,
       trxid TEXT NOT NULL,
       sender_number TEXT NOT NULL,
-      amount INTEGER NOT NULL,
+      amount NUMERIC(12,2) NOT NULL,
       status TEXT NOT NULL DEFAULT 'pending',
       note TEXT,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       reviewed_at TIMESTAMPTZ,
       reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL
     );
+    -- USD amounts need decimals ($0.99); older rows were whole BDT.
+    ALTER TABLE payment_requests ALTER COLUMN amount TYPE NUMERIC(12,2);
+    -- Subscription plan length (1, 2 or 12 months); old rows = 1.
+    ALTER TABLE payment_requests ADD COLUMN IF NOT EXISTS plan_months INTEGER NOT NULL DEFAULT 1;
     CREATE INDEX IF NOT EXISTS idx_payments_status ON payment_requests(status, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_payments_user ON payment_requests(user_id, created_at DESC);
 
