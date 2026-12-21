@@ -9,6 +9,11 @@
  * Google create/link flow (with an injected fake token verifier, since no
  * real Google client ID exists yet).
  *
+ * v2.2 additions: cover photo, group chat (3 members + outsider, REST +
+ * socket send/typing, unread counts, add/leave), real reel video upload
+ * (ffmpeg-generated mp4 when available, Range playback, oversize 413,
+ * view counts), liked-posts, and per-user stories.
+ *
  * Run: npm test
  */
 
@@ -359,6 +364,353 @@ async function main() {
     // Google-only user cannot password-login
     r = await req('POST', '/api/auth/login', { body: { email: 'carol@example.com', password: 'whatever-123' } });
     check('google-only account password login rejected', r.status === 401);
+
+    // ---------- v2.2: cover photo ----------
+    r = await req('PATCH', '/api/me', { token: alice.token, body: { coverUrl: 'https://example.com/cover.jpg' } });
+    check('PATCH coverUrl', r.status === 200 && r.data.user.coverUrl === 'https://example.com/cover.jpg');
+    r = await req('GET', '/api/users/alice', { token: bob.token });
+    check('profile shows coverUrl', r.status === 200 && r.data.user.coverUrl === 'https://example.com/cover.jpg');
+    r = await req('PATCH', '/api/me', { token: alice.token, body: { coverUrl: 'not-a-url' } });
+    check('invalid coverUrl rejected 400', r.status === 400);
+    r = await req('PATCH', '/api/me', { token: alice.token, body: { coverUrl: null } });
+    check('coverUrl null clears', r.status === 200 && r.data.user.coverUrl === null);
+    await req('PATCH', '/api/me', { token: alice.token, body: { coverUrl: 'https://example.com/cover.jpg' } });
+
+    // publicPost defaults for a plain image post
+    r = await req('GET', `/api/posts/${postId}`, { token: alice.token });
+    check('image post viewsCount 0 + mediaId null',
+      r.data.post.viewsCount === 0 && r.data.post.mediaId === null);
+
+    // ---------- v2.2: group chat (3 members + 1 outsider) ----------
+    const groupUsers = {};
+    for (const name of ['gina', 'hank', 'iris', 'jack']) {
+      r = await req('POST', '/api/auth/register', {
+        body: {
+          name: `${name} G`, username: name,
+          email: `${name}@example.com`, password: `${name}-password-1`,
+        },
+      });
+      check(`register ${name} 201 (coverUrl null default)`,
+        r.status === 201 && r.data.user.coverUrl === null);
+      groupUsers[name] = { token: r.data.token, user: r.data.user };
+    }
+    const { gina, hank, iris, jack } = groupUsers;
+
+    r = await req('POST', '/api/groups', { token: gina.token, body: { name: 'No members', memberIds: [] } });
+    check('group with no other member rejected 400', r.status === 400);
+    r = await req('POST', '/api/groups', { token: gina.token, body: { name: 'Bad member', memberIds: [999999] } });
+    check('group with nonexistent member rejected 400', r.status === 400);
+    r = await req('POST', '/api/groups', { token: gina.token, body: { name: '   ', memberIds: [hank.user.id] } });
+    check('group with empty name rejected 400', r.status === 400);
+
+    r = await req('POST', '/api/groups', {
+      token: gina.token,
+      body: { name: 'Study Group', memberIds: [hank.user.id, iris.user.id, gina.user.id, hank.user.id] },
+    });
+    check('create group 201, creator auto-added, deduped to 3 members',
+      r.status === 201 && r.data.group.memberCount === 3
+      && r.data.group.createdBy === gina.user.id
+      && r.data.group.members.map((m) => m.username).sort().join(',') === 'gina,hank,iris'
+      && r.data.group.members.every((m) => 'coverUrl' in m));
+    const groupId = r.data.group.id;
+
+    r = await req('GET', '/api/groups', { token: hank.token });
+    const hankGroup = r.data.groups.find((g) => g.id === groupId);
+    check('group list: lastMessage null, unread 0',
+      Boolean(hankGroup) && hankGroup.lastMessage === null && hankGroup.unreadCount === 0
+      && hankGroup.memberCount === 3);
+    r = await req('GET', `/api/groups/${groupId}`, { token: iris.token });
+    check('member can GET group', r.status === 200 && r.data.group.name === 'Study Group');
+    r = await req('GET', `/api/groups/${groupId}`, { token: jack.token });
+    check('outsider GET group 403', r.status === 403);
+    r = await req('GET', `/api/groups/${groupId}/messages`, { token: jack.token });
+    check('outsider GET group messages 403', r.status === 403);
+    r = await req('POST', `/api/groups/${groupId}/messages`, { token: jack.token, body: { text: 'let me in' } });
+    check('outsider POST group message 403', r.status === 403);
+    r = await req('GET', '/api/groups/999999', { token: gina.token });
+    check('nonexistent group 404', r.status === 404);
+
+    const groupSockets = {};
+    for (const [name, person] of Object.entries(groupUsers)) {
+      const socket = ioClient(base, { auth: { token: person.token }, transports: ['websocket'] });
+      groupSockets[name] = socket;
+      await new Promise((resolve, reject) => { socket.on('connect', resolve); socket.on('connect_error', reject); });
+    }
+    check('group sockets connected', Object.values(groupSockets).every((s) => s.connected));
+
+    // Outsider socket send is refused in the ack
+    ackRes = await emitAck(groupSockets.jack, 'group:message:send', { groupId, text: 'sneaky' });
+    check('outsider socket group:message:send refused', ackRes.ok === false);
+
+    // Gina sends via REST; Hank + Iris (+ Gina) get group:message:new
+    const hankGroupMsg = waitEvent(groupSockets.hank, 'group:message:new');
+    const irisGroupMsg = waitEvent(groupSockets.iris, 'group:message:new');
+    r = await req('POST', `/api/groups/${groupId}/messages`, { token: gina.token, body: { text: 'Hello group!' } });
+    check('member sends group message REST 201',
+      r.status === 201 && r.data.message.text === 'Hello group!'
+      && r.data.message.groupId === groupId && r.data.message.sender.username === 'gina');
+    const hankEvt = await hankGroupMsg;
+    const irisEvt = await irisGroupMsg;
+    check('other members receive socket group:message:new',
+      hankEvt.groupId === groupId && hankEvt.groupName === 'Study Group'
+      && hankEvt.message.text === 'Hello group!' && irisEvt.message.sender.username === 'gina');
+
+    r = await req('GET', '/api/notifications', { token: hank.token });
+    check('group_message notification with groupId',
+      r.data.notifications.some((n) => n.type === 'group_message'
+        && n.groupId === groupId && n.actor.username === 'gina'));
+    r = await req('GET', '/api/notifications', { token: bob.token });
+    check('non-group notifications have groupId null',
+      r.data.notifications.length > 0 && r.data.notifications.every((n) => n.groupId === null));
+
+    r = await req('GET', '/api/groups', { token: hank.token });
+    const hankGroup2 = r.data.groups.find((g) => g.id === groupId);
+    check('group list lastMessage + unread 1 for hank',
+      hankGroup2.lastMessage.text === 'Hello group!'
+      && hankGroup2.lastMessage.sender.username === 'gina' && hankGroup2.unreadCount === 1);
+    r = await req('GET', '/api/messages/unread-count', { token: hank.token });
+    check('unread-count includes group unread (hank = 1)', r.data.unreadCount === 1);
+    r = await req('GET', '/api/messages/unread-count', { token: gina.token });
+    check('sender unread-count 0', r.data.unreadCount === 0);
+
+    // Iris sends via socket; Hank receives it
+    const hankGroupMsg2 = waitEvent(groupSockets.hank, 'group:message:new');
+    ackRes = await emitAck(groupSockets.iris, 'group:message:send', { groupId, text: 'Hi from Iris' });
+    check('socket group:message:send ack ok', ackRes.ok === true && ackRes.message.text === 'Hi from Iris');
+    const hankEvt2 = await hankGroupMsg2;
+    check('hank receives iris socket group message', hankEvt2.message.sender.username === 'iris');
+
+    // Hank reads history: 2 messages ascending, unread cleared
+    r = await req('GET', `/api/groups/${groupId}/messages`, { token: hank.token });
+    check('group history latest ascending + group shape',
+      r.status === 200 && r.data.messages.length === 2
+      && r.data.messages[0].text === 'Hello group!' && r.data.messages[1].text === 'Hi from Iris'
+      && r.data.group.id === groupId && r.data.group.memberCount === 3
+      && r.data.group.members.length === 3);
+    r = await req('GET', '/api/messages/unread-count', { token: hank.token });
+    check('reading group history clears group unread', r.data.unreadCount === 0);
+
+    // New message after read -> unread again; POST read clears it
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    await req('POST', `/api/groups/${groupId}/messages`, { token: gina.token, body: { text: 'Third message' } });
+    r = await req('GET', '/api/groups', { token: hank.token });
+    check('unread back to 1 after new group message',
+      r.data.groups.find((g) => g.id === groupId).unreadCount === 1);
+    r = await req('POST', `/api/groups/${groupId}/read`, { token: hank.token });
+    check('POST group read ok', r.status === 200 && r.data.ok === true);
+    r = await req('GET', '/api/messages/unread-count', { token: hank.token });
+    check('group read clears unread-count', r.data.unreadCount === 0);
+
+    // Typing relay: member typing reaches others, outsider is dropped
+    const hankTyping = waitEvent(groupSockets.hank, 'group:typing:start');
+    groupSockets.gina.emit('group:typing:start', { groupId });
+    const typingEvt = await hankTyping;
+    check('group:typing:start relayed to other members',
+      typingEvt.groupId === groupId && typingEvt.fromUserId === gina.user.id);
+    let outsiderTypingRelayed = false;
+    groupSockets.hank.once('group:typing:start', () => { outsiderTypingRelayed = true; });
+    groupSockets.jack.emit('group:typing:start', { groupId });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    check('outsider group typing silently dropped', outsiderTypingRelayed === false);
+
+    // Add the outsider as a member; already-members ignored
+    r = await req('POST', `/api/groups/${groupId}/members`, {
+      token: gina.token, body: { memberIds: [jack.user.id, hank.user.id] },
+    });
+    check('add member -> memberCount 4',
+      r.status === 200 && r.data.group.memberCount === 4
+      && r.data.group.members.some((m) => m.username === 'jack'));
+    r = await req('POST', `/api/groups/${groupId}/members`, {
+      token: gina.token, body: { memberIds: [999999] },
+    });
+    check('add nonexistent member rejected 400', r.status === 400);
+    r = await req('GET', `/api/groups/${groupId}/messages`, { token: jack.token });
+    check('added member can read history (3 messages)',
+      r.status === 200 && r.data.messages.length === 3);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    await req('POST', `/api/groups/${groupId}/messages`, { token: hank.token, body: { text: 'Welcome Jack' } });
+    r = await req('GET', '/api/messages/unread-count', { token: jack.token });
+    check('new member unread-count tracks group (jack = 1)', r.data.unreadCount === 1);
+
+    // Leave: Iris leaves and is then blocked
+    r = await req('DELETE', `/api/groups/${groupId}/members/me`, { token: iris.token });
+    check('leave group ok', r.status === 200 && r.data.ok === true && r.data.left === true);
+    r = await req('GET', `/api/groups/${groupId}/messages`, { token: iris.token });
+    check('ex-member blocked 403 after leaving', r.status === 403);
+    r = await req('GET', `/api/groups/${groupId}`, { token: gina.token });
+    check('memberCount 3 after leave', r.data.group.memberCount === 3);
+
+    // Last members leaving deletes the group; list sorted by activity
+    r = await req('POST', '/api/groups', {
+      token: hank.token, body: { name: 'Temp Group', memberIds: [gina.user.id] },
+    });
+    const tempGroupId = r.data.group.id;
+    r = await req('GET', '/api/groups', { token: hank.token });
+    check('group list sorted by last activity desc (newest first)',
+      r.data.groups.length === 2 && r.data.groups[0].id === tempGroupId);
+    await req('DELETE', `/api/groups/${tempGroupId}/members/me`, { token: hank.token });
+    r = await req('DELETE', `/api/groups/${tempGroupId}/members/me`, { token: gina.token });
+    check('last member leave ok', r.status === 200 && r.data.left === true);
+    r = await req('GET', `/api/groups/${tempGroupId}`, { token: gina.token });
+    check('empty group deleted (404)', r.status === 404);
+
+    for (const socket of Object.values(groupSockets)) socket.close();
+
+    // ---------- v2.2: real reel video upload ----------
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const { execFileSync } = require('child_process');
+    let videoBuffer = null;
+    const tmpMp4 = path.join(os.tmpdir(), `rivo-smoke-${process.pid}.mp4`);
+    try {
+      execFileSync('ffmpeg', [
+        '-y', '-f', 'lavfi', '-i', 'color=c=red:s=64x64:d=0.5:r=10',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', tmpMp4,
+      ], { stdio: 'ignore' });
+      videoBuffer = fs.readFileSync(tmpMp4);
+      fs.unlinkSync(tmpMp4);
+    } catch {
+      videoBuffer = null;
+    }
+    if (!videoBuffer || videoBuffer.length === 0) {
+      // Fallback: small bytes with an mp4 ftyp header.
+      videoBuffer = Buffer.concat([
+        Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(64, 7),
+      ]);
+      console.log('  (ffmpeg unavailable, using fallback mp4 bytes)');
+    }
+    check('test video bytes ready', videoBuffer.length > 0);
+
+    r = await req('POST', '/api/media', {
+      token: gina.token,
+      body: { kind: 'video', mimeType: 'video/mp4', dataBase64: videoBuffer.toString('base64') },
+    });
+    check('upload video 201 with token url',
+      r.status === 201 && Number.isInteger(r.data.mediaId)
+      && r.data.url.startsWith(`/api/media/${r.data.mediaId}?t=`)
+      && r.data.sizeBytes === videoBuffer.length && r.data.mimeType === 'video/mp4');
+    const mediaId = r.data.mediaId;
+    const mediaUrl = r.data.url;
+
+    r = await req('POST', '/api/media', {
+      token: gina.token,
+      body: {
+        kind: 'video', mimeType: 'video/webm',
+        dataBase64: `data:video/webm;base64,${Buffer.from('fake-webm-bytes').toString('base64')}`,
+      },
+    });
+    check('upload via data URI accepted', r.status === 201 && r.data.mimeType === 'video/webm');
+    r = await req('POST', '/api/media', {
+      token: gina.token,
+      body: { kind: 'video', mimeType: 'video/avi', dataBase64: videoBuffer.toString('base64') },
+    });
+    check('disallowed mime rejected 400', r.status === 400);
+    r = await req('POST', '/api/media', {
+      token: gina.token,
+      body: { kind: 'video', mimeType: 'video/mp4', dataBase64: '!!!not-base64!!!' },
+    });
+    check('invalid base64 rejected 400', r.status === 400);
+    r = await req('POST', '/api/media', {
+      body: { kind: 'video', mimeType: 'video/mp4', dataBase64: videoBuffer.toString('base64') },
+    });
+    check('media upload requires auth 401', r.status === 401);
+
+    // Oversize: >12 MB decoded, generated programmatically
+    const oversize = Buffer.alloc(12 * 1024 * 1024 + 1024, 0x61).toString('base64');
+    r = await req('POST', '/api/media', {
+      token: gina.token,
+      body: { kind: 'video', mimeType: 'video/mp4', dataBase64: oversize },
+    });
+    check('oversize video 413 TOO_LARGE mentioning 12 MB',
+      r.status === 413 && r.data.code === 'TOO_LARGE' && /12 MB/.test(r.data.error));
+
+    // Create reel from mediaId; other user / missing media refused
+    r = await req('POST', '/api/posts', {
+      token: hank.token, body: { caption: 'stolen reel', mediaType: 'reel', mediaId },
+    });
+    check("reel with another user's mediaId 403", r.status === 403);
+    r = await req('POST', '/api/posts', {
+      token: gina.token, body: { caption: 'ghost reel', mediaType: 'reel', mediaId: 999999 },
+    });
+    check('reel with nonexistent mediaId 400', r.status === 400);
+    r = await req('POST', '/api/posts', {
+      token: gina.token, body: { caption: 'My uploaded reel', mediaType: 'reel', mediaId },
+    });
+    check('create reel with mediaId 201',
+      r.status === 201 && r.data.post.mediaType === 'reel'
+      && r.data.post.mediaId === mediaId
+      && r.data.post.videoUrl.startsWith('/api/media/')
+      && r.data.post.viewsCount === 0);
+    const mediaReelId = r.data.post.id;
+    r = await req('GET', '/api/reels', { token: hank.token });
+    check('reels list returns uploaded reel with /api/media/ url',
+      r.data.posts.some((p) => p.id === mediaReelId && p.videoUrl.startsWith('/api/media/'))
+      && r.data.posts.some((p) => p.videoUrl === 'https://example.com/reel1.mp4'));
+
+    // Playback: full + Range + wrong token (raw fetch, no auth header)
+    let raw = await fetch(`${base}${mediaUrl}`);
+    const fullBytes = Buffer.from(await raw.arrayBuffer());
+    check('GET media full 200 exact bytes + content type',
+      raw.status === 200 && fullBytes.equals(videoBuffer)
+      && (raw.headers.get('content-type') || '').includes('video/mp4')
+      && raw.headers.get('accept-ranges') === 'bytes');
+    raw = await fetch(`${base}${mediaUrl}`, { headers: { Range: 'bytes=0-9' } });
+    const rangeBytes = Buffer.from(await raw.arrayBuffer());
+    check('GET media Range 206 correct slice + headers',
+      raw.status === 206 && rangeBytes.equals(videoBuffer.subarray(0, 10))
+      && raw.headers.get('content-range') === `bytes 0-9/${videoBuffer.length}`
+      && raw.headers.get('content-length') === '10');
+    const midStart = Math.floor(videoBuffer.length / 2);
+    raw = await fetch(`${base}${mediaUrl}`, { headers: { Range: `bytes=${midStart}-` } });
+    const tailBytes = Buffer.from(await raw.arrayBuffer());
+    check('GET media open-ended Range 206 to end',
+      raw.status === 206 && tailBytes.equals(videoBuffer.subarray(midStart)));
+    raw = await fetch(`${base}/api/media/${mediaId}?t=wrong-token`);
+    await raw.arrayBuffer();
+    check('GET media wrong token rejected 403', raw.status === 403);
+    raw = await fetch(`${base}/api/media/${mediaId}`);
+    await raw.arrayBuffer();
+    check('GET media no token rejected 403', raw.status === 403);
+    raw = await fetch(`${base}/api/media/999999?t=whatever`);
+    await raw.arrayBuffer();
+    check('GET missing media 404', raw.status === 404);
+
+    // Views
+    r = await req('POST', `/api/posts/${mediaReelId}/view`, { token: hank.token });
+    check('view increment returns viewsCount 1', r.status === 200 && r.data.viewsCount === 1);
+    r = await req('POST', `/api/posts/${mediaReelId}/view`, { token: jack.token });
+    check('view increment returns viewsCount 2', r.data.viewsCount === 2);
+    r = await req('GET', `/api/posts/${mediaReelId}`, { token: gina.token });
+    check('post shows viewsCount 2', r.data.post.viewsCount === 2);
+    r = await req('POST', '/api/posts/999999/view', { token: gina.token });
+    check('view missing post 404', r.status === 404);
+
+    // ---------- v2.2: profile tabs (liked posts + user stories) ----------
+    await req('POST', `/api/posts/${mediaReelId}/like`, { token: alice.token });
+    r = await req('GET', '/api/me/liked-posts', { token: alice.token });
+    check('liked-posts newest like first, includes older like',
+      r.status === 200 && r.data.posts.length >= 2
+      && r.data.posts[0].id === mediaReelId
+      && r.data.posts.some((p) => p.id === postId)
+      && r.data.posts[0].likedByMe === true);
+    r = await req('GET', '/api/me/liked-posts?limit=1&offset=1', { token: alice.token });
+    check('liked-posts pagination limit/offset',
+      r.data.posts.length === 1 && r.data.limit === 1 && r.data.offset === 1
+      && r.data.posts[0].id === postId);
+
+    r = await req('GET', `/api/users/${bob.user.id}/stories`, { token: alice.token });
+    check('user stories endpoint returns bob active story',
+      r.status === 200 && r.data.stories.length === 1
+      && r.data.stories[0].author.username === 'bob');
+    await req('POST', '/api/stories', {
+      token: gina.token, body: { imageUrl: 'https://example.com/gina-story.jpg', caption: 'gina' },
+    });
+    r = await req('GET', `/api/users/${gina.user.id}/stories`, { token: hank.token });
+    check('user stories visible without following',
+      r.data.stories.length === 1 && r.data.stories[0].caption === 'gina');
+    r = await req('GET', `/api/users/${jack.user.id}/stories`, { token: gina.token });
+    check('user with no stories returns empty list', r.status === 200 && r.data.stories.length === 0);
 
     console.log(`\n[smoke] ALL ${passed} CHECKS PASSED`);
   } finally {
