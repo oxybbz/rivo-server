@@ -1911,7 +1911,7 @@ async function main() {
     check('public profile is reference-style card (checker cover, avatar, follow, stats)',
       pageHtml.includes('class="pcard"')
       && pageHtml.includes('class="pcover pcover-checker"')
-      && pageHtml.includes('class="cover-ghost-mark" src="/logo.png"')
+      && pageHtml.includes('class="cover-ghost-mark" src="/logo.png?v=3"')
       && pageHtml.includes('class="pavatar-fallback"')
       && pageHtml.includes('class="follow-btn" href="/u/evev25">Follow in Rivo app</a>')
       && pageHtml.includes('class="pstats"')
@@ -1920,7 +1920,7 @@ async function main() {
       && pageHtml.includes('Open in Rivo app')
       && pageHtml.includes('href="/download">Download Rivo</a>')
       && pageHtml.includes('body class="profile-page"')
-      && pageHtml.includes('class="brand" href="/"><img src="/logo.png"'));
+      && pageHtml.includes('class="brand" href="/"><img src="/logo.png?v=3"'));
     await req('PATCH', '/api/me', {
       token: eve.token, body: { coverUrl: 'https://example.com/eve-cover.jpg' },
     });
@@ -1950,7 +1950,7 @@ async function main() {
     check('admin panel has Payments/Reports/Music/Settings tabs + logo',
       pageHtml.includes('data-tab="payments"') && pageHtml.includes('data-tab="reports"')
       && pageHtml.includes('data-tab="music"') && pageHtml.includes('data-tab="settings"')
-      && pageHtml.includes('src="/logo.png"')
+      && pageHtml.includes('src="/logo.png?v=3"')
       && pageHtml.includes('/fonts/Inter-ExtraBold.woff2')
       && pageHtml.includes("@font-face"));
 
