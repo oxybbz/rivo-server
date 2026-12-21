@@ -1,0 +1,821 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Rivo Admin</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg: #070b09;
+    --glass: rgba(255,255,255,.06);
+    --glass-strong: rgba(255,255,255,.10);
+    --border: rgba(255,255,255,.14);
+    --text: #f2f7f3;
+    --muted: #a7b8ac;
+    --accent: #22c55e;
+    --accent-soft: rgba(34,197,94,.16);
+    --danger: #f87171;
+    --danger-soft: rgba(248,113,113,.14);
+    --warn: #fbbf24;
+    --radius: 18px;
+  }
+  html { color-scheme: dark; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-weight: 600;
+    color: var(--text);
+    min-height: 100vh;
+    background:
+      radial-gradient(900px 500px at 85% -10%, rgba(34,197,94,.28), transparent 60%),
+      radial-gradient(700px 500px at -10% 110%, rgba(34,197,94,.16), transparent 60%),
+      var(--bg);
+    padding: 18px 14px 48px;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; }
+  header.top {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 14px 18px; margin-bottom: 16px;
+    background: var(--glass); border: 1px solid var(--border);
+    border-radius: var(--radius); backdrop-filter: blur(14px);
+  }
+  .logo {
+    width: 42px; height: 42px; border-radius: 13px; flex: none;
+    display: grid; place-items: center; color: #052e12;
+    background: linear-gradient(145deg, #4ade80, #16a34a);
+  }
+  .logo svg { width: 24px; height: 24px; }
+  h1 { font-size: 22px; font-weight: 900; letter-spacing: .2px; }
+  .subtitle { color: var(--muted); font-size: 13px; font-weight: 700; }
+  .spacer { flex: 1; }
+  .who { color: var(--muted); font-size: 13px; font-weight: 800; text-align: right; }
+  .who b { color: var(--text); }
+  button {
+    font: inherit; font-weight: 800; cursor: pointer; border-radius: 12px;
+    border: 1px solid var(--border); background: var(--glass-strong);
+    color: var(--text); padding: 9px 14px; display: inline-flex;
+    align-items: center; gap: 7px; transition: background .15s, transform .05s;
+  }
+  button:hover { background: rgba(255,255,255,.16); }
+  button:active { transform: scale(.98); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button svg { width: 16px; height: 16px; flex: none; }
+  button.primary { background: var(--accent); border-color: transparent; color: #052e12; }
+  button.primary:hover { background: #2fd06b; }
+  button.danger { background: var(--danger-soft); border-color: rgba(248,113,113,.4); color: #fecaca; }
+  button.small { padding: 6px 10px; font-size: 13px; border-radius: 10px; }
+  input, select, textarea {
+    font: inherit; font-weight: 700; color: var(--text); width: 100%;
+    background: rgba(0,0,0,.35); border: 1px solid var(--border);
+    border-radius: 12px; padding: 11px 13px; outline: none;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  select option { background: #0d1510; }
+  label { display: block; font-size: 13px; font-weight: 800; color: var(--muted); margin: 0 0 6px 2px; }
+  .card {
+    background: var(--glass); border: 1px solid var(--border);
+    border-radius: var(--radius); backdrop-filter: blur(14px); padding: 18px;
+  }
+  .hidden { display: none !important; }
+  /* Login */
+  .login-box { max-width: 420px; margin: 7vh auto 0; }
+  .login-box h2 { font-size: 24px; font-weight: 900; margin-bottom: 6px; }
+  .login-box p { color: var(--muted); font-size: 14px; margin-bottom: 18px; }
+  .field { margin-bottom: 14px; }
+  .login-box button.primary { width: 100%; justify-content: center; padding: 12px; font-size: 16px; }
+  .error-box {
+    background: var(--danger-soft); border: 1px solid rgba(248,113,113,.45);
+    color: #fecaca; border-radius: 12px; padding: 11px 13px;
+    font-size: 14px; font-weight: 800; margin-bottom: 14px;
+  }
+  /* Tabs */
+  nav.tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+  nav.tabs button { padding: 10px 16px; border-radius: 999px; }
+  nav.tabs button.active { background: var(--accent); color: #052e12; border-color: transparent; }
+  /* Dashboard */
+  .stats-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+  .stat {
+    background: var(--glass); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 16px; backdrop-filter: blur(14px);
+  }
+  .stat .num { font-size: 30px; font-weight: 900; line-height: 1.1; }
+  .stat .lbl { color: var(--muted); font-size: 12.5px; font-weight: 800; text-transform: uppercase; letter-spacing: .6px; margin-top: 4px; }
+  .stat.accent .num { color: #4ade80; }
+  /* Lists / tables */
+  .toolbar { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+  .toolbar .grow { flex: 1 1 200px; }
+  .toolbar select { width: auto; flex: 0 1 160px; }
+  .table-wrap { overflow-x: auto; border-radius: var(--radius); }
+  table { width: 100%; border-collapse: collapse; min-width: 640px; font-size: 14px; }
+  th, td { text-align: left; padding: 11px 12px; border-bottom: 1px solid rgba(255,255,255,.08); vertical-align: middle; }
+  th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .6px; }
+  tr:last-child td { border-bottom: none; }
+  .person { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .avatar {
+    width: 38px; height: 38px; border-radius: 50%; flex: none; object-fit: cover;
+    background: var(--accent-soft); color: #4ade80; display: grid; place-items: center;
+    font-weight: 900; font-size: 16px; border: 1px solid var(--border);
+  }
+  .person .nm { font-weight: 900; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
+  .person .un { color: var(--muted); font-size: 12.5px; font-weight: 700; }
+  .badge {
+    display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11.5px;
+    font-weight: 900; background: var(--accent-soft); color: #4ade80; margin-left: 6px;
+    vertical-align: middle; white-space: nowrap;
+  }
+  .badge.red { background: var(--danger-soft); color: #fca5a5; }
+  .badge.gray { background: rgba(255,255,255,.10); color: var(--muted); }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .muted { color: var(--muted); font-weight: 700; }
+  .thumb {
+    width: 54px; height: 54px; border-radius: 12px; object-fit: cover; flex: none;
+    background: rgba(0,0,0,.4); border: 1px solid var(--border);
+    display: grid; place-items: center; color: #4ade80;
+  }
+  .thumb svg { width: 22px; height: 22px; }
+  .caption { max-width: 340px; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .pager { display: flex; gap: 10px; align-items: center; margin-top: 14px; flex-wrap: wrap; }
+  .empty { text-align: center; color: var(--muted); padding: 34px 10px; font-weight: 800; }
+  /* Announcement */
+  .announce-grid { display: grid; gap: 14px; max-width: 640px; }
+  textarea { min-height: 130px; resize: vertical; }
+  /* Modal + toast */
+  .overlay {
+    position: fixed; inset: 0; background: rgba(0,0,0,.62); z-index: 50;
+    display: grid; place-items: center; padding: 18px; backdrop-filter: blur(4px);
+  }
+  .modal {
+    width: 100%; max-width: 430px; background: #101812; border: 1px solid var(--border);
+    border-radius: 20px; padding: 22px; box-shadow: 0 24px 60px rgba(0,0,0,.5);
+  }
+  .modal h3 { font-size: 19px; font-weight: 900; margin-bottom: 8px; }
+  .modal p { color: var(--muted); font-size: 14.5px; line-height: 1.5; margin-bottom: 16px; }
+  .modal .row { display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap; }
+  .temp-pass {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 22px; font-weight: 900; letter-spacing: 1px; text-align: center;
+    background: rgba(0,0,0,.45); border: 1px dashed rgba(74,222,128,.55);
+    color: #4ade80; border-radius: 14px; padding: 14px; margin-bottom: 16px;
+    user-select: all; word-break: break-all;
+  }
+  #toast {
+    position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%) translateY(20px);
+    background: #14201a; border: 1px solid rgba(74,222,128,.5); color: var(--text);
+    padding: 12px 18px; border-radius: 999px; font-weight: 900; font-size: 14px;
+    opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; z-index: 60;
+    max-width: calc(100vw - 32px); text-align: center;
+  }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  #toast.err { border-color: rgba(248,113,113,.6); }
+  @media (max-width: 560px) {
+    body { padding: 12px 10px 40px; }
+    h1 { font-size: 19px; }
+    .stat .num { font-size: 24px; }
+    nav.tabs button { padding: 9px 12px; font-size: 13.5px; }
+    .who { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>
+    </div>
+    <div>
+      <h1>Rivo Admin</h1>
+      <div class="subtitle">Manage users, posts, groups and announcements</div>
+    </div>
+    <div class="spacer"></div>
+    <div class="who hidden" id="whoBox"></div>
+    <button id="logoutBtn" class="hidden" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>
+      Log out
+    </button>
+  </header>
+
+  <!-- Login -->
+  <section id="loginView" class="card login-box">
+    <h2>Admin login</h2>
+    <p>Log in with your Rivo account. Only admin accounts can open this panel.</p>
+    <div id="loginError" class="error-box hidden"></div>
+    <div class="field">
+      <label for="loginEmail">Email</label>
+      <input id="loginEmail" type="email" autocomplete="username" placeholder="you@example.com">
+    </div>
+    <div class="field">
+      <label for="loginPassword">Password</label>
+      <input id="loginPassword" type="password" autocomplete="current-password" placeholder="Your password">
+    </div>
+    <button id="loginBtn" class="primary" type="button">Log in</button>
+  </section>
+
+  <!-- App -->
+  <main id="appView" class="hidden">
+    <nav class="tabs" id="tabs">
+      <button type="button" data-tab="dashboard" class="active">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+        Dashboard
+      </button>
+      <button type="button" data-tab="users">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.4 3.4-5 6.5-5s5.7 1.6 6.5 5"/><path d="M16 5.2a3.5 3.5 0 0 1 0 5.9M17.8 15.4c2 .6 3.3 2.1 3.8 4.6"/></svg>
+        Users
+      </button>
+      <button type="button" data-tab="posts">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.6"/><path d="M21 15l-5-5L5 21"/></svg>
+        Posts
+      </button>
+      <button type="button" data-tab="groups">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5z"/></svg>
+        Groups
+      </button>
+      <button type="button" data-tab="announce">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11v3l4 1 2 5h2.5L10 15.2 20 19V5L7 10H3v1z"/><path d="M20 9a4 4 0 0 1 0 6"/></svg>
+        Announcement
+      </button>
+    </nav>
+
+    <section id="tab-dashboard">
+      <div class="stats-grid" id="statsGrid"></div>
+      <div class="pager">
+        <button id="refreshStats" type="button">Refresh</button>
+        <span class="muted" id="statsUpdated"></span>
+      </div>
+    </section>
+
+    <section id="tab-users" class="hidden">
+      <div class="card">
+        <div class="toolbar">
+          <input class="grow" id="userSearch" type="search" placeholder="Search name, username or email">
+          <button id="userSearchBtn" class="primary" type="button">Search</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>User</th><th>Email</th><th>Posts</th><th>Followers</th><th>Joined</th><th>Actions</th></tr></thead>
+            <tbody id="usersBody"></tbody>
+          </table>
+        </div>
+        <div id="usersEmpty" class="empty hidden">No users found.</div>
+        <div class="pager">
+          <button id="usersPrev" type="button">Previous</button>
+          <button id="usersNext" type="button">Next</button>
+          <span class="muted" id="usersPageInfo"></span>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-posts" class="hidden">
+      <div class="card">
+        <div class="toolbar">
+          <input class="grow" id="postSearch" type="search" placeholder="Search caption or author">
+          <select id="postType">
+            <option value="all">All types</option>
+            <option value="image">Images</option>
+            <option value="reel">Reels</option>
+          </select>
+          <button id="postSearchBtn" class="primary" type="button">Search</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Post</th><th>Author</th><th>Type</th><th>Likes</th><th>Comments</th><th>Views</th><th>Date</th><th>Actions</th></tr></thead>
+            <tbody id="postsBody"></tbody>
+          </table>
+        </div>
+        <div id="postsEmpty" class="empty hidden">No posts found.</div>
+        <div class="pager">
+          <button id="postsPrev" type="button">Previous</button>
+          <button id="postsNext" type="button">Next</button>
+          <span class="muted" id="postsPageInfo"></span>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-groups" class="hidden">
+      <div class="card">
+        <div class="toolbar">
+          <input class="grow" id="groupSearch" type="search" placeholder="Search group name">
+          <button id="groupSearchBtn" class="primary" type="button">Search</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Group</th><th>Creator</th><th>Members</th><th>Messages</th><th>Created</th><th>Actions</th></tr></thead>
+            <tbody id="groupsBody"></tbody>
+          </table>
+        </div>
+        <div id="groupsEmpty" class="empty hidden">No groups found.</div>
+        <div class="pager">
+          <button id="groupsPrev" type="button">Previous</button>
+          <button id="groupsNext" type="button">Next</button>
+          <span class="muted" id="groupsPageInfo"></span>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-announce" class="hidden">
+      <div class="card announce-grid">
+        <div>
+          <h2 style="font-size:20px;font-weight:900;margin-bottom:6px">Send announcement</h2>
+          <p class="muted">Every user who is not banned gets a notification in the app.</p>
+        </div>
+        <div>
+          <label for="annTitle">Title</label>
+          <input id="annTitle" type="text" maxlength="120" placeholder="Announcement title">
+        </div>
+        <div>
+          <label for="annBody">Message</label>
+          <textarea id="annBody" maxlength="2000" placeholder="Write the announcement message"></textarea>
+        </div>
+        <div>
+          <button id="annSend" class="primary" type="button">Send to all users</button>
+          <span class="muted" id="annResult" style="margin-left:10px"></span>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="modalOverlay" class="overlay hidden">
+  <div class="modal" role="dialog" aria-modal="true">
+    <h3 id="modalTitle"></h3>
+    <p id="modalText"></p>
+    <div id="modalExtra"></div>
+    <div class="row" id="modalButtons"></div>
+  </div>
+</div>
+<div id="toast"></div>
+
+<script>
+'use strict';
+var token = sessionStorage.getItem('rivoAdminToken') || '';
+var me = null;
+try { me = JSON.parse(sessionStorage.getItem('rivoAdminUser') || 'null'); } catch (e) { me = null; }
+var PAGE = 30;
+var state = {
+  users: { q: '', offset: 0, total: 0 },
+  posts: { q: '', type: 'all', offset: 0, total: 0 },
+  groups: { q: '', offset: 0, total: 0 }
+};
+
+function $(id) { return document.getElementById(id); }
+function esc(v) {
+  return String(v == null ? '' : v)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function safeImgUrl(url) {
+  if (typeof url !== 'string') return '';
+  if (/^https?:\/\//.test(url) || /^data:image\//.test(url)) return url;
+  return '';
+}
+function fmtNum(n) { return Number(n || 0).toLocaleString('en-US'); }
+function fmtBytes(n) {
+  n = Number(n || 0);
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+  return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+}
+function fmtDate(v) {
+  var d = new Date(v);
+  return isNaN(d) ? '' : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+var toastTimer = null;
+function toast(msg, isErr) {
+  var t = $('toast');
+  t.textContent = msg;
+  t.className = 'show' + (isErr ? ' err' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(function () { t.className = ''; }, 3400);
+}
+
+function api(method, path, body) {
+  return fetch(path, {
+    method: method,
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + token
+    },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  }).then(function (res) {
+    return res.json().catch(function () { return {}; }).then(function (data) {
+      if (res.status === 401) { logout('Session expired. Please log in again.'); }
+      if (!res.ok) {
+        var err = new Error(data.error || ('Request failed (' + res.status + ')'));
+        err.status = res.status; err.code = data.code; err.data = data;
+        throw err;
+      }
+      return data;
+    });
+  });
+}
+
+/* Modal helpers */
+function showModal(title, text, buttons, extraHtml) {
+  return new Promise(function (resolve) {
+    $('modalTitle').textContent = title;
+    $('modalText').textContent = text;
+    $('modalExtra').innerHTML = extraHtml || '';
+    var box = $('modalButtons');
+    box.innerHTML = '';
+    buttons.forEach(function (b) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = b.label;
+      if (b.cls) btn.className = b.cls;
+      btn.onclick = function () {
+        $('modalOverlay').classList.add('hidden');
+        resolve(b.value);
+      };
+      box.appendChild(btn);
+    });
+    $('modalOverlay').classList.remove('hidden');
+  });
+}
+function confirmModal(title, text, confirmLabel) {
+  return showModal(title, text, [
+    { label: 'Cancel', value: false },
+    { label: confirmLabel, value: true, cls: 'danger' }
+  ]);
+}
+
+/* Auth */
+function showLogin(message) {
+  $('loginView').classList.remove('hidden');
+  $('appView').classList.add('hidden');
+  $('logoutBtn').classList.add('hidden');
+  $('whoBox').classList.add('hidden');
+  var err = $('loginError');
+  if (message) { err.textContent = message; err.classList.remove('hidden'); }
+  else err.classList.add('hidden');
+}
+function showApp() {
+  $('loginView').classList.add('hidden');
+  $('appView').classList.remove('hidden');
+  $('logoutBtn').classList.remove('hidden');
+  if (me) {
+    $('whoBox').innerHTML = 'Logged in as <b>' + esc(me.name) + '</b> (@' + esc(me.username) + ')';
+    $('whoBox').classList.remove('hidden');
+  }
+}
+function logout(message) {
+  token = ''; me = null;
+  sessionStorage.removeItem('rivoAdminToken');
+  sessionStorage.removeItem('rivoAdminUser');
+  showLogin(message || '');
+}
+function enterPanel() {
+  // Admin check: stats is admin-only. 403 means this account is not
+  // an admin, so log straight back out with a clear message.
+  return api('GET', '/api/admin/stats').then(function (data) {
+    showApp();
+    renderStats(data.stats);
+  }).catch(function (err) {
+    if (err.status === 403) logout('This account is not an admin.');
+    else if (err.status !== 401) showLogin(err.message);
+  });
+}
+$('loginBtn').addEventListener('click', function () {
+  var email = $('loginEmail').value.trim();
+  var password = $('loginPassword').value;
+  if (!email || !password) { showLogin('Enter your email and password.'); return; }
+  $('loginBtn').disabled = true;
+  fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: email, password: password })
+  }).then(function (res) {
+    return res.json().catch(function () { return {}; }).then(function (data) {
+      if (!res.ok) throw new Error(data.error || 'Login failed');
+      token = data.token; me = data.user;
+      sessionStorage.setItem('rivoAdminToken', token);
+      sessionStorage.setItem('rivoAdminUser', JSON.stringify(me));
+      $('loginPassword').value = '';
+      return enterPanel();
+    });
+  }).catch(function (err) {
+    showLogin(err.message);
+  }).then(function () { $('loginBtn').disabled = false; });
+});
+$('loginPassword').addEventListener('keydown', function (e) {
+  if (e.key === 'Enter') $('loginBtn').click();
+});
+$('logoutBtn').addEventListener('click', function () { logout(''); });
+
+/* Tabs */
+$('tabs').addEventListener('click', function (e) {
+  var btn = e.target.closest('button[data-tab]');
+  if (!btn) return;
+  var tab = btn.getAttribute('data-tab');
+  Array.prototype.forEach.call($('tabs').children, function (b) {
+    b.classList.toggle('active', b === btn);
+  });
+  ['dashboard', 'users', 'posts', 'groups', 'announce'].forEach(function (name) {
+    $('tab-' + name).classList.toggle('hidden', name !== tab);
+  });
+  if (tab === 'dashboard') loadStats();
+  if (tab === 'users') loadUsers();
+  if (tab === 'posts') loadPosts();
+  if (tab === 'groups') loadGroups();
+});
+
+/* Dashboard */
+function renderStats(s) {
+  var cards = [
+    ['Users', fmtNum(s.users), true],
+    ['New today', fmtNum(s.newUsersToday), false],
+    ['New in 7 days', fmtNum(s.newUsers7d), false],
+    ['Posts', fmtNum(s.posts), true],
+    ['Reels', fmtNum(s.reels), false],
+    ['Groups', fmtNum(s.groups), false],
+    ['Messages', fmtNum(s.totalMessages), false],
+    ['Active stories', fmtNum(s.activeStories), false],
+    ['Media files', fmtNum(s.mediaFiles), false],
+    ['Media storage', fmtBytes(s.mediaBytes), false],
+    ['Admins', fmtNum(s.admins), false],
+    ['Banned users', fmtNum(s.bannedUsers), false]
+  ];
+  $('statsGrid').innerHTML = cards.map(function (c) {
+    return '<div class="stat' + (c[2] ? ' accent' : '') + '"><div class="num">'
+      + esc(c[1]) + '</div><div class="lbl">' + esc(c[0]) + '</div></div>';
+  }).join('');
+  $('statsUpdated').textContent = 'Updated ' + new Date().toLocaleTimeString();
+}
+function loadStats() {
+  api('GET', '/api/admin/stats').then(function (data) {
+    renderStats(data.stats);
+  }).catch(function (err) { if (err.status !== 401) toast(err.message, true); });
+}
+$('refreshStats').addEventListener('click', loadStats);
+
+/* Shared list helpers */
+function avatarHtml(url, name) {
+  var safe = safeImgUrl(url);
+  if (safe) return '<img class="avatar" src="' + esc(safe) + '" alt="">';
+  var initial = (name || '?').trim().charAt(0).toUpperCase() || '?';
+  return '<span class="avatar">' + esc(initial) + '</span>';
+}
+function pager(kind, total, offset) {
+  var from = total === 0 ? 0 : offset + 1;
+  var to = Math.min(total, offset + PAGE);
+  $(kind + 'PageInfo').textContent = total === 0 ? '0 results' : from + '–' + to + ' of ' + fmtNum(total);
+  $(kind + 'Prev').disabled = offset <= 0;
+  $(kind + 'Next').disabled = offset + PAGE >= total;
+}
+
+/* Users */
+function loadUsers() {
+  var st = state.users;
+  var path = '/api/admin/users?limit=' + PAGE + '&offset=' + st.offset
+    + (st.q ? '&q=' + encodeURIComponent(st.q) : '');
+  api('GET', path).then(function (data) {
+    st.total = data.total;
+    $('usersEmpty').classList.toggle('hidden', data.users.length > 0);
+    $('usersBody').innerHTML = data.users.map(function (u) {
+      var isMe = me && u.id === me.id;
+      var badges = '';
+      if (u.isAdmin) badges += '<span class="badge">Admin' + (u.isEnvAdmin ? ' (env)' : '') + '</span>';
+      if (u.banned) badges += '<span class="badge red">Banned</span>';
+      if (isMe) badges += '<span class="badge gray">You</span>';
+      var banBtn = u.banned
+        ? '<button class="small" data-act="unban" data-id="' + u.id + '">Unban</button>'
+        : '<button class="small danger" data-act="ban" data-id="' + u.id + '"' + (isMe ? ' disabled title="You cannot ban yourself"' : '') + '>Ban</button>';
+      var adminBtn = u.isAdmin && !u.isEnvAdmin
+        ? '<button class="small" data-act="demote" data-id="' + u.id + '"' + (isMe ? ' disabled title="You cannot demote yourself"' : '') + '>Remove admin</button>'
+        : (u.isEnvAdmin
+          ? '<button class="small" disabled title="Admin via ADMIN_USERNAME env var">Env admin</button>'
+          : '<button class="small" data-act="promote" data-id="' + u.id + '">Make admin</button>');
+      return '<tr>'
+        + '<td><div class="person">' + avatarHtml(u.avatarUrl, u.name)
+        + '<div><div class="nm">' + esc(u.name) + badges + '</div>'
+        + '<div class="un">@' + esc(u.username) + '</div></div></div></td>'
+        + '<td>' + esc(u.email) + '</td>'
+        + '<td>' + fmtNum(u.postsCount) + '</td>'
+        + '<td>' + fmtNum(u.followersCount) + '</td>'
+        + '<td class="muted">' + esc(fmtDate(u.createdAt)) + '</td>'
+        + '<td><div class="actions">' + banBtn + adminBtn
+        + '<button class="small" data-act="reset" data-id="' + u.id + '" data-name="' + esc(u.username) + '">Reset password</button>'
+        + '<button class="small danger" data-act="delete" data-id="' + u.id + '" data-name="' + esc(u.username) + '"'
+        + (isMe ? ' disabled title="You cannot delete yourself"' : '') + '>Delete</button>'
+        + '</div></td></tr>';
+    }).join('');
+    pager('users', st.total, st.offset);
+  }).catch(function (err) { if (err.status !== 401) toast(err.message, true); });
+}
+$('userSearchBtn').addEventListener('click', function () {
+  state.users.q = $('userSearch').value.trim(); state.users.offset = 0; loadUsers();
+});
+$('userSearch').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('userSearchBtn').click(); });
+$('usersPrev').addEventListener('click', function () {
+  state.users.offset = Math.max(0, state.users.offset - PAGE); loadUsers();
+});
+$('usersNext').addEventListener('click', function () {
+  state.users.offset += PAGE; loadUsers();
+});
+$('usersBody').addEventListener('click', function (e) {
+  var btn = e.target.closest('button[data-act]');
+  if (!btn || btn.disabled) return;
+  var act = btn.getAttribute('data-act');
+  var id = btn.getAttribute('data-id');
+  var name = btn.getAttribute('data-name') || '';
+  if (act === 'ban' || act === 'unban') {
+    var banned = act === 'ban';
+    confirmModal(
+      banned ? 'Ban this user?' : 'Unban this user?',
+      banned
+        ? 'They will be logged out everywhere and cannot log in until unbanned.'
+        : 'They will be able to log in again.',
+      banned ? 'Ban user' : 'Unban user'
+    ).then(function (yes) {
+      if (!yes) return;
+      return api('POST', '/api/admin/users/' + id + '/ban', { banned: banned })
+        .then(function () { toast(banned ? 'User banned' : 'User unbanned'); loadUsers(); });
+    }).catch(function (err) { toast(err.message, true); });
+  } else if (act === 'promote' || act === 'demote') {
+    var make = act === 'promote';
+    confirmModal(
+      make ? 'Make this user an admin?' : 'Remove admin access?',
+      make
+        ? 'Admins can ban and delete users, delete posts and groups, and send announcements.'
+        : 'They will lose all admin access.',
+      make ? 'Make admin' : 'Remove admin'
+    ).then(function (yes) {
+      if (!yes) return;
+      return api('POST', '/api/admin/users/' + id + '/admin', { isAdmin: make })
+        .then(function () { toast(make ? 'Admin added' : 'Admin removed'); loadUsers(); });
+    }).catch(function (err) { toast(err.message, true); });
+  } else if (act === 'reset') {
+    confirmModal(
+      'Reset password for @' + name + '?',
+      'A temporary password will be generated and shown once. Their current sessions will be logged out.',
+      'Reset password'
+    ).then(function (yes) {
+      if (!yes) return;
+      return api('POST', '/api/admin/users/' + id + '/reset-password', {})
+        .then(function (data) {
+          return showModal(
+            'Temporary password',
+            'Give this to @' + name + ' now. It is shown only once. They should change it after logging in.',
+            [
+              { label: 'Copy', value: 'copy' },
+              { label: 'Done', value: 'done', cls: 'primary' }
+            ],
+            '<div class="temp-pass" id="tempPass">' + esc(data.tempPassword) + '</div>'
+          ).then(function (choice) {
+            if (choice === 'copy' && navigator.clipboard) {
+              navigator.clipboard.writeText(data.tempPassword)
+                .then(function () { toast('Temporary password copied'); })
+                .catch(function () { toast('Copy failed — select the password manually', true); });
+            }
+          });
+        });
+    }).catch(function (err) { toast(err.message, true); });
+  } else if (act === 'delete') {
+    confirmModal(
+      'Delete @' + name + ' permanently?',
+      'Their account, posts, messages, stories and groups they created will all be deleted. This cannot be undone.',
+      'Delete user'
+    ).then(function (yes) {
+      if (!yes) return;
+      return api('DELETE', '/api/admin/users/' + id)
+        .then(function () { toast('User deleted'); loadUsers(); });
+    }).catch(function (err) { toast(err.message, true); });
+  }
+});
+
+/* Posts */
+function thumbHtml(p) {
+  var img = safeImgUrl(p.imageUrl);
+  if (img) return '<img class="thumb" src="' + esc(img) + '" alt="">';
+  return '<span class="thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/></svg></span>';
+}
+function loadPosts() {
+  var st = state.posts;
+  var path = '/api/admin/posts?limit=' + PAGE + '&offset=' + st.offset + '&type=' + st.type
+    + (st.q ? '&q=' + encodeURIComponent(st.q) : '');
+  api('GET', path).then(function (data) {
+    st.total = data.total;
+    $('postsEmpty').classList.toggle('hidden', data.posts.length > 0);
+    $('postsBody').innerHTML = data.posts.map(function (p) {
+      return '<tr>'
+        + '<td><div class="person">' + thumbHtml(p)
+        + '<div class="caption">' + esc(p.caption || '(no caption)') + '</div></div></td>'
+        + '<td><div class="person">' + avatarHtml(p.author.avatarUrl, p.author.name)
+        + '<div><div class="nm">' + esc(p.author.name) + '</div>'
+        + '<div class="un">@' + esc(p.author.username) + '</div></div></div></td>'
+        + '<td><span class="badge' + (p.type === 'reel' ? '' : ' gray') + '">' + esc(p.type) + '</span></td>'
+        + '<td>' + fmtNum(p.likesCount) + '</td>'
+        + '<td>' + fmtNum(p.commentsCount) + '</td>'
+        + '<td>' + fmtNum(p.viewsCount) + '</td>'
+        + '<td class="muted">' + esc(fmtDate(p.createdAt)) + '</td>'
+        + '<td><button class="small danger" data-del-post="' + p.id + '">Delete</button></td>'
+        + '</tr>';
+    }).join('');
+    pager('posts', st.total, st.offset);
+  }).catch(function (err) { if (err.status !== 401) toast(err.message, true); });
+}
+$('postSearchBtn').addEventListener('click', function () {
+  state.posts.q = $('postSearch').value.trim();
+  state.posts.type = $('postType').value;
+  state.posts.offset = 0; loadPosts();
+});
+$('postSearch').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('postSearchBtn').click(); });
+$('postsPrev').addEventListener('click', function () {
+  state.posts.offset = Math.max(0, state.posts.offset - PAGE); loadPosts();
+});
+$('postsNext').addEventListener('click', function () {
+  state.posts.offset += PAGE; loadPosts();
+});
+$('postsBody').addEventListener('click', function (e) {
+  var btn = e.target.closest('button[data-del-post]');
+  if (!btn) return;
+  var id = btn.getAttribute('data-del-post');
+  confirmModal(
+    'Delete this post?',
+    'The post and its uploaded video (if any) will be deleted permanently.',
+    'Delete post'
+  ).then(function (yes) {
+    if (!yes) return;
+    return api('DELETE', '/api/admin/posts/' + id)
+      .then(function () { toast('Post deleted'); loadPosts(); });
+  }).catch(function (err) { toast(err.message, true); });
+});
+
+/* Groups */
+function loadGroups() {
+  var st = state.groups;
+  var path = '/api/admin/groups?limit=' + PAGE + '&offset=' + st.offset
+    + (st.q ? '&q=' + encodeURIComponent(st.q) : '');
+  api('GET', path).then(function (data) {
+    st.total = data.total;
+    $('groupsEmpty').classList.toggle('hidden', data.groups.length > 0);
+    $('groupsBody').innerHTML = data.groups.map(function (g) {
+      return '<tr>'
+        + '<td><div class="nm" style="font-weight:900">' + esc(g.name) + '</div></td>'
+        + '<td>' + esc(g.creator.name) + ' <span class="muted">@' + esc(g.creator.username) + '</span></td>'
+        + '<td>' + fmtNum(g.memberCount) + '</td>'
+        + '<td>' + fmtNum(g.messageCount) + '</td>'
+        + '<td class="muted">' + esc(fmtDate(g.createdAt)) + '</td>'
+        + '<td><button class="small danger" data-del-group="' + g.id + '" data-name="' + esc(g.name) + '">Delete</button></td>'
+        + '</tr>';
+    }).join('');
+    pager('groups', st.total, st.offset);
+  }).catch(function (err) { if (err.status !== 401) toast(err.message, true); });
+}
+$('groupSearchBtn').addEventListener('click', function () {
+  state.groups.q = $('groupSearch').value.trim(); state.groups.offset = 0; loadGroups();
+});
+$('groupSearch').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('groupSearchBtn').click(); });
+$('groupsPrev').addEventListener('click', function () {
+  state.groups.offset = Math.max(0, state.groups.offset - PAGE); loadGroups();
+});
+$('groupsNext').addEventListener('click', function () {
+  state.groups.offset += PAGE; loadGroups();
+});
+$('groupsBody').addEventListener('click', function (e) {
+  var btn = e.target.closest('button[data-del-group]');
+  if (!btn) return;
+  var id = btn.getAttribute('data-del-group');
+  var name = btn.getAttribute('data-name') || '';
+  confirmModal(
+    'Delete group "' + name + '"?',
+    'The group and all its messages will be deleted permanently.',
+    'Delete group'
+  ).then(function (yes) {
+    if (!yes) return;
+    return api('DELETE', '/api/admin/groups/' + id)
+      .then(function () { toast('Group deleted'); loadGroups(); });
+  }).catch(function (err) { toast(err.message, true); });
+});
+
+/* Announcement */
+$('annSend').addEventListener('click', function () {
+  var title = $('annTitle').value.trim();
+  var body = $('annBody').value.trim();
+  if (!title || !body) { toast('Write a title and a message first', true); return; }
+  confirmModal(
+    'Send announcement?',
+    'Every user who is not banned will get this as a notification.',
+    'Send announcement'
+  ).then(function (yes) {
+    if (!yes) return;
+    $('annSend').disabled = true;
+    return api('POST', '/api/admin/announcement', { title: title, body: body })
+      .then(function (data) {
+        $('annResult').textContent = 'Sent to ' + fmtNum(data.recipientCount) + ' users.';
+        $('annTitle').value = ''; $('annBody').value = '';
+        toast('Announcement sent to ' + fmtNum(data.recipientCount) + ' users');
+      })
+      .then(function () { $('annSend').disabled = false; });
+  }).catch(function (err) {
+    $('annSend').disabled = false;
+    toast(err.message, true);
+  });
+});
+
+/* Boot */
+if (token) enterPanel();
+else showLogin('');
+</script>
+</body>
+</html>

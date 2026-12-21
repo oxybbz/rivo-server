@@ -1,7 +1,9 @@
 'use strict';
 
 const crypto = require('crypto');
+const fs = require('fs');
 const http = require('http');
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -26,6 +28,25 @@ function wrap(fn) {
   return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 }
 
+/**
+ * Admin check: a user is an admin when users.is_admin is true OR their
+ * username matches the ADMIN_USERNAME environment variable
+ * (case-insensitive). The env admin is the bootstrap/recovery path —
+ * it cannot be removed through the API, only by changing the env var.
+ */
+function envAdminUsername() {
+  return (process.env.ADMIN_USERNAME || '').trim().toLowerCase();
+}
+
+function isEnvAdmin(row) {
+  const envName = envAdminUsername();
+  return Boolean(row && envName && String(row.username || '').toLowerCase() === envName);
+}
+
+function isAdminUser(row) {
+  return Boolean(row && (row.is_admin || isEnvAdmin(row)));
+}
+
 function publicUser(row, { includeEmail = false } = {}) {
   if (!row) return null;
   const user = {
@@ -37,7 +58,12 @@ function publicUser(row, { includeEmail = false } = {}) {
     coverUrl: row.cover_url || null,
     createdAt: row.created_at,
   };
-  if (includeEmail) user.email = row.email;
+  if (includeEmail) {
+    user.email = row.email;
+    // Only on the user's own object (register/login/me), never on
+    // other people's profiles.
+    user.isAdmin = isAdminUser(row);
+  }
   if (row.posts_count !== undefined) user.postsCount = Number(row.posts_count);
   if (row.followers_count !== undefined) user.followersCount = Number(row.followers_count);
   if (row.following_count !== undefined) user.followingCount = Number(row.following_count);
@@ -147,6 +173,59 @@ async function defaultVerifyGoogleToken(idToken) {
   return ticket.getPayload();
 }
 
+const RESET_CODE_TTL_MS = 10 * 60 * 1000; // forgot-password code validity
+const RESET_CODE_COOLDOWN_MS = 60 * 1000; // min gap between codes per account
+const RESET_CODE_MAX_ATTEMPTS = 5;
+
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/**
+ * Default mailer: Brevo transactional email API. Needs BREVO_API_KEY
+ * and EMAIL_FROM (a sender address verified in Brevo) in the
+ * environment. When they are missing it warns and reports
+ * { sent: false } instead of crashing — forgot-password still answers
+ * its generic response either way. Tests inject options.mailer to
+ * capture mail instead of sending it. The mailer receives
+ * { to, subject, text, html, code }.
+ */
+async function defaultMailer({ to, subject, text, html }) {
+  const apiKey = process.env.BREVO_API_KEY;
+  const from = process.env.EMAIL_FROM;
+  if (!apiKey || !from) {
+    console.warn(
+      '[rivo] BREVO_API_KEY / EMAIL_FROM not set: password reset email NOT sent. '
+      + 'Set both env vars (Brevo API key + verified sender) to enable forgot-password email.'
+    );
+    return { sent: false, reason: 'not_configured' };
+  }
+  const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: {
+      'api-key': apiKey,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      sender: { name: 'Rivo', email: from },
+      to: [{ email: to }],
+      subject,
+      textContent: text,
+      htmlContent: html,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`Brevo email send failed (HTTP ${res.status})`);
+  }
+  return { sent: true };
+}
+
 async function createApp(options = {}) {
   if (!process.env.JWT_SECRET) {
     if (process.env.NODE_ENV === 'production') {
@@ -157,6 +236,17 @@ async function createApp(options = {}) {
   }
   const verifyGoogleToken = options.verifyGoogleToken || defaultVerifyGoogleToken;
   const googleConfigured = Boolean(options.verifyGoogleToken || process.env.GOOGLE_CLIENT_ID);
+  const mailer = options.mailer || defaultMailer;
+
+  // Admin panel: one self-contained HTML file (no external assets),
+  // read once at startup. If it is missing the panel route reports
+  // that instead of crashing the API.
+  let adminHtml = null;
+  try {
+    adminHtml = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
+  } catch {
+    console.warn('[rivo] src/admin.html not found: GET /admin will return 500 until it is deployed.');
+  }
 
   const db = await createDb();
   const { query } = db;
@@ -164,7 +254,33 @@ async function createApp(options = {}) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use(helmet({ crossOriginResourcePolicy: false }));
+  // Default helmet CSP everywhere; ONLY the /admin page gets inline
+  // script/style allowance (it is a single self-contained file) plus
+  // https:/data: images for avatars and post thumbnails. The API CSP
+  // is not weakened.
+  const apiHelmet = helmet({ crossOriginResourcePolicy: false });
+  const adminHelmet = helmet({
+    crossOriginResourcePolicy: false,
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'", "'unsafe-inline'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", 'data:', 'https:'],
+        mediaSrc: ["'self'", 'https:'],
+        connectSrc: ["'self'"],
+        objectSrc: ["'none'"],
+        baseUri: ["'self'"],
+        frameAncestors: ["'none'"],
+        formAction: ["'self'"],
+      },
+    },
+  });
+  app.use((req, res, next) => (
+    req.path === '/admin' || req.path === '/admin/'
+      ? adminHelmet(req, res, next)
+      : apiHelmet(req, res, next)
+  ));
   const corsOrigins = (process.env.CORS_ORIGIN || '*').split(',').map((s) => s.trim()).filter(Boolean);
   app.use(cors({ origin: corsOrigins.includes('*') ? '*' : corsOrigins }));
   // 18 MB so a 12 MB video sent as base64 (~16 MB of JSON) fits.
@@ -180,7 +296,9 @@ async function createApp(options = {}) {
 
   function signToken(user) {
     return jwt.sign(
-      { id: Number(user.id), username: user.username },
+      // tv = token_version at issue time. Bumping token_version (ban,
+      // password reset/change) revokes every previously issued token.
+      { id: Number(user.id), username: user.username, tv: Number(user.token_version || 0) },
       process.env.JWT_SECRET,
       { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
     );
@@ -190,16 +308,71 @@ async function createApp(options = {}) {
     return jwt.verify(token, process.env.JWT_SECRET);
   }
 
-  function auth(req, res, next) {
-    const header = req.headers.authorization || '';
-    const token = header.startsWith('Bearer ') ? header.slice(7) : null;
-    if (!token) return fail(res, 401, 'NO_TOKEN', 'Missing Authorization: Bearer <token>');
+  /**
+   * Resolve a JWT to a live user row, enforcing ban + token_version.
+   * Tokens issued before tv existed have no tv claim and count as 0,
+   * so existing logins keep working until the first bump. Returns
+   * { user } or { status, code, message }.
+   */
+  async function authenticateToken(token) {
+    let payload;
     try {
-      const payload = verifyToken(token);
-      req.userId = Number(payload.id);
-      return next();
+      payload = verifyToken(token);
     } catch {
-      return fail(res, 401, 'BAD_TOKEN', 'Invalid or expired token');
+      return { status: 401, code: 'BAD_TOKEN', message: 'Invalid or expired token' };
+    }
+    const user = await getUserById(Number(payload.id));
+    if (!user) return { status: 401, code: 'BAD_TOKEN', message: 'Invalid or expired token' };
+    if (user.banned) {
+      return { status: 401, code: 'ACCOUNT_BANNED', message: 'This account has been banned' };
+    }
+    const tokenVersion = payload.tv === undefined ? 0 : Number(payload.tv);
+    if (tokenVersion !== Number(user.token_version || 0)) {
+      return { status: 401, code: 'TOKEN_REVOKED', message: 'Session expired, please log in again' };
+    }
+    return { user };
+  }
+
+  async function auth(req, res, next) {
+    try {
+      const header = req.headers.authorization || '';
+      const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+      if (!token) return fail(res, 401, 'NO_TOKEN', 'Missing Authorization: Bearer <token>');
+      const result = await authenticateToken(token);
+      if (!result.user) return fail(res, result.status, result.code, result.message);
+      req.userId = Number(result.user.id);
+      req.user = result.user;
+      req.isAdmin = isAdminUser(result.user);
+      return next();
+    } catch (err) {
+      return next(err);
+    }
+  }
+
+  // Runs after auth on every /api/admin/* endpoint.
+  function requireAdmin(req, res, next) {
+    if (!req.user || !isAdminUser(req.user)) {
+      return fail(res, 403, 'NOT_ADMIN', 'Admin access required');
+    }
+    return next();
+  }
+
+  /** Revoke all of a user's tokens; returns the updated row. */
+  async function bumpTokenVersion(userId) {
+    const { rows } = await query(
+      `UPDATE users SET token_version = COALESCE(token_version, 0) + 1
+       WHERE id = $1 RETURNING *`,
+      [userId]
+    );
+    return rows[0] || null;
+  }
+
+  /** Drop a user's live sockets (ban / delete / password reset). */
+  function disconnectUser(userId) {
+    try {
+      io.in(`user:${userId}`).disconnectSockets(true);
+    } catch {
+      // Best effort only; token checks still block reconnects.
     }
   }
 
@@ -220,6 +393,9 @@ async function createApp(options = {}) {
     const payload = {
       id: Number(row.id),
       type: row.type,
+      title: row.title || null,
+      body: row.body || null,
+      text: row.text || null,
       postId: row.post_id ? Number(row.post_id) : null,
       messageId: row.message_id ? Number(row.message_id) : null,
       groupId: row.group_id ? Number(row.group_id) : null,
@@ -447,6 +623,15 @@ async function createApp(options = {}) {
     legacyHeaders: false,
     message: { error: 'Too many attempts, try again later', code: 'RATE_LIMITED' },
   });
+  // Stricter per-IP limit for forgot-password (email sending + code
+  // guessing surface). A per-account 60s cooldown applies on top.
+  const forgotLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: Number(process.env.FORGOT_RATE_LIMIT_MAX || 5),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many attempts, try again later', code: 'RATE_LIMITED' },
+  });
   app.use('/api', rateLimit({
     windowMs: 15 * 60 * 1000,
     max: Number(process.env.API_RATE_LIMIT_MAX || 1000),
@@ -464,6 +649,16 @@ async function createApp(options = {}) {
   });
   app.get('/health', (req, res) => {
     res.json({ ok: true, service: 'rivo-server', db: db.mode, googleLoginConfigured: googleConfigured, time: new Date().toISOString() });
+  });
+
+  // Admin panel page (login happens in-page against the API; the page
+  // itself contains no data and no secrets).
+  app.get(['/admin', '/admin/'], (req, res) => {
+    if (!adminHtml) {
+      return res.status(500).type('text/plain').send('Admin panel file (src/admin.html) is not deployed on this server.');
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    return res.type('html').send(adminHtml);
   });
 
   // ---------- Auth: email + password (primary) ----------
@@ -501,6 +696,9 @@ async function createApp(options = {}) {
     // Generic error: do not reveal whether the email exists or is Google-only.
     if (!user || !user.password_hash || !(await bcrypt.compare(password, user.password_hash))) {
       return fail(res, 401, 'BAD_CREDENTIALS', 'Invalid email or password');
+    }
+    if (user.banned) {
+      return fail(res, 403, 'ACCOUNT_BANNED', 'This account has been banned');
     }
     return res.json({ token: signToken(user), user: publicUser(user, { includeEmail: true }) });
   }));
@@ -564,7 +762,144 @@ async function createApp(options = {}) {
       return res.status(201).json({ token: signToken(user), user: publicUser(user, { includeEmail: true }), isNewUser: true });
     }
 
+    if (user.banned) {
+      return fail(res, 403, 'ACCOUNT_BANNED', 'This account has been banned');
+    }
     return res.json({ token: signToken(user), user: publicUser(user, { includeEmail: true }), isNewUser: false });
+  }));
+
+  // ---------- Auth: forgot / reset / change password ----------
+  function hashResetCode(code) {
+    return crypto.createHash('sha256').update(String(code)).digest('hex');
+  }
+
+  // Always answers the same generic { ok: true } for any well-formed
+  // email — unknown, banned, cooling down, or mail failure — so the
+  // endpoint cannot be used to enumerate accounts. Only a malformed
+  // email format is a 400.
+  app.post('/api/auth/forgot-password', forgotLimiter, wrap(async (req, res) => {
+    const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (!EMAIL_RE.test(email)) return fail(res, 400, 'VALIDATION', 'email is not valid');
+    const genericOk = () => res.json({ ok: true });
+
+    const { rows } = await query('SELECT * FROM users WHERE email = $1', [email]);
+    const user = rows[0];
+    if (!user || user.banned) return genericOk();
+
+    // Per-account cooldown: at most one code per minute, whatever the IP.
+    const existing = await query(
+      'SELECT created_at FROM password_resets WHERE user_id = $1',
+      [user.id]
+    );
+    if (existing.rows[0]
+      && Date.now() - new Date(existing.rows[0].created_at).getTime() < RESET_CODE_COOLDOWN_MS) {
+      return genericOk();
+    }
+
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    const expiresAt = new Date(Date.now() + RESET_CODE_TTL_MS).toISOString();
+    await query(
+      `INSERT INTO password_resets (user_id, code_hash, expires_at, attempts, created_at)
+       VALUES ($1, $2, $3, 0, now())
+       ON CONFLICT (user_id) DO UPDATE
+         SET code_hash = EXCLUDED.code_hash,
+             expires_at = EXCLUDED.expires_at,
+             attempts = 0,
+             created_at = now()`,
+      [user.id, hashResetCode(code), expiresAt]
+    );
+
+    const subject = 'Your Rivo password reset code';
+    const text = [
+      `Your Rivo password reset code is: ${code}`,
+      'It is valid for 10 minutes. If you did not request this, ignore this email.',
+      '',
+      `আপনার Rivo পাসওয়ার্ড রিসেট কোড: ${code} — কোডটি ১০ মিনিটের মধ্যে ব্যবহার করুন। আপনি অনুরোধ না করে থাকলে এই ইমেইলটি উপেক্ষা করুন।`,
+    ].join('\n');
+    const html = '<div style="font-family:system-ui,sans-serif">'
+      + `<p>Your Rivo password reset code is: <strong style="font-size:22px;letter-spacing:3px">${escapeHtml(code)}</strong></p>`
+      + '<p>It is valid for 10 minutes. If you did not request this, ignore this email.</p>'
+      + `<p>আপনার Rivo পাসওয়ার্ড রিসেট কোড: <strong>${escapeHtml(code)}</strong> — কোডটি ১০ মিনিটের মধ্যে ব্যবহার করুন।</p>`
+      + '</div>';
+    try {
+      await mailer({ to: user.email, subject, text, html, code });
+    } catch (err) {
+      // Swallowed on purpose: the response stays generic. The code
+      // itself is never logged.
+      console.error('[rivo] password reset email failed:', err.message);
+    }
+    return genericOk();
+  }));
+
+  app.post('/api/auth/reset-password', authLimiter, wrap(async (req, res) => {
+    const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const code = typeof req.body.code === 'string' ? req.body.code.trim() : '';
+    const newPassword = typeof req.body.newPassword === 'string' ? req.body.newPassword : '';
+    if (!EMAIL_RE.test(email)) return fail(res, 400, 'VALIDATION', 'email is not valid');
+    // Same password rule as register (8-128 characters).
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      return fail(res, 400, 'VALIDATION', 'password must be 8-128 characters');
+    }
+    const invalid = () => fail(res, 400, 'INVALID_CODE', 'Invalid or expired code');
+
+    const { rows } = await query('SELECT * FROM users WHERE email = $1', [email]);
+    const user = rows[0];
+    if (!user || user.banned) return invalid();
+    const reset = await query('SELECT * FROM password_resets WHERE user_id = $1', [user.id]);
+    const row = reset.rows[0];
+    if (!row) return invalid();
+    if (new Date(row.expires_at).getTime() <= Date.now()) {
+      await query('DELETE FROM password_resets WHERE user_id = $1', [user.id]);
+      return fail(res, 400, 'EXPIRED_CODE', 'This code has expired. Request a new one.');
+    }
+    if (Number(row.attempts) >= RESET_CODE_MAX_ATTEMPTS) return invalid();
+
+    const expected = Buffer.from(String(row.code_hash));
+    const given = Buffer.from(hashResetCode(code));
+    const matches = given.length === expected.length && crypto.timingSafeEqual(given, expected);
+    if (!matches) {
+      await query(
+        'UPDATE password_resets SET attempts = attempts + 1 WHERE user_id = $1',
+        [user.id]
+      );
+      return invalid();
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    await query(
+      `UPDATE users SET password_hash = $1,
+         token_version = COALESCE(token_version, 0) + 1
+       WHERE id = $2`,
+      [passwordHash, user.id]
+    );
+    await query('DELETE FROM password_resets WHERE user_id = $1', [user.id]);
+    disconnectUser(user.id);
+    return res.json({ ok: true });
+  }));
+
+  app.post('/api/auth/change-password', auth, authLimiter, wrap(async (req, res) => {
+    const currentPassword = typeof req.body.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword = typeof req.body.newPassword === 'string' ? req.body.newPassword : '';
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      return fail(res, 400, 'VALIDATION', 'password must be 8-128 characters');
+    }
+    const me = req.user;
+    if (!me.password_hash) {
+      return fail(res, 400, 'NO_PASSWORD', 'This account has no password set. Use forgot-password to set one.');
+    }
+    if (!(await bcrypt.compare(currentPassword, me.password_hash))) {
+      return fail(res, 401, 'BAD_CREDENTIALS', 'Current password is incorrect');
+    }
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    const { rows } = await query(
+      `UPDATE users SET password_hash = $1,
+         token_version = COALESCE(token_version, 0) + 1
+       WHERE id = $2 RETURNING *`,
+      [passwordHash, me.id]
+    );
+    // Fresh token so the current session continues; every other
+    // session's token is revoked by the token_version bump.
+    return res.json({ ok: true, token: signToken(rows[0]) });
   }));
 
   // ---------- Profile ----------
@@ -1262,6 +1597,9 @@ async function createApp(options = {}) {
       notifications: rows.map((r) => ({
         id: Number(r.id),
         type: r.type,
+        title: r.title || null,
+        body: r.body || null,
+        text: r.text || null,
         postId: r.post_id ? Number(r.post_id) : null,
         messageId: r.message_id ? Number(r.message_id) : null,
         groupId: r.group_id ? Number(r.group_id) : null,
@@ -1337,6 +1675,382 @@ async function createApp(options = {}) {
     return res.json({ calls, limit, offset });
   }));
 
+  // ---------- Admin API (every endpoint: auth + requireAdmin) ----------
+  function adminPagination(req) {
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 30));
+    const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+    return { limit, offset };
+  }
+
+  function likePattern(q) {
+    return `%${q.replace(/[%_\\]/g, '\\$&')}%`;
+  }
+
+  function adminUserShape(row) {
+    return {
+      id: Number(row.id),
+      name: row.name,
+      username: row.username,
+      email: row.email,
+      avatarUrl: row.avatar_url || null,
+      createdAt: row.created_at,
+      postsCount: Number(row.posts_count || 0),
+      followersCount: Number(row.followers_count || 0),
+      isAdmin: isAdminUser(row),
+      isEnvAdmin: isEnvAdmin(row),
+      banned: Boolean(row.banned),
+    };
+  }
+
+  async function countOf(sql, params = []) {
+    const { rows } = await query(sql, params);
+    return Number(rows[0].c || 0);
+  }
+
+  app.get('/api/admin/stats', auth, requireAdmin, wrap(async (req, res) => {
+    const now = new Date();
+    const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+    const envName = envAdminUsername();
+    const [
+      users, bannedUsers, admins, posts, reels, groups,
+      messages, groupMessages, activeStories, mediaFiles, mediaBytes,
+      newUsersToday, newUsers7d,
+    ] = await Promise.all([
+      countOf('SELECT COUNT(*) AS c FROM users'),
+      countOf('SELECT COUNT(*) AS c FROM users WHERE banned = true'),
+      countOf(
+        `SELECT COUNT(*) AS c FROM users
+         WHERE is_admin = true OR ($1 <> '' AND lower(username) = $1)`,
+        [envName]
+      ),
+      countOf('SELECT COUNT(*) AS c FROM posts'),
+      countOf("SELECT COUNT(*) AS c FROM posts WHERE media_type = 'reel'"),
+      countOf('SELECT COUNT(*) AS c FROM groups'),
+      countOf('SELECT COUNT(*) AS c FROM messages'),
+      countOf('SELECT COUNT(*) AS c FROM group_messages'),
+      countOf('SELECT COUNT(*) AS c FROM stories WHERE expires_at > now()'),
+      countOf('SELECT COUNT(*) AS c FROM media'),
+      countOf('SELECT COALESCE(SUM(octet_length(data)), 0) AS c FROM media'),
+      countOf('SELECT COUNT(*) AS c FROM users WHERE created_at >= $1', [todayStart.toISOString()]),
+      countOf('SELECT COUNT(*) AS c FROM users WHERE created_at >= $1', [weekAgo.toISOString()]),
+    ]);
+    return res.json({
+      stats: {
+        users,
+        bannedUsers,
+        admins,
+        posts,
+        reels,
+        groups,
+        messages,
+        groupMessages,
+        totalMessages: messages + groupMessages,
+        activeStories,
+        mediaFiles,
+        mediaBytes,
+        newUsersToday,
+        newUsers7d,
+      },
+    });
+  }));
+
+  app.get('/api/admin/users', auth, requireAdmin, wrap(async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const { limit, offset } = adminPagination(req);
+    const like = likePattern(q);
+    const where = q
+      ? 'WHERE (u.username ILIKE $1 OR u.name ILIKE $1 OR u.email ILIKE $1)'
+      : '';
+    const total = await countOf(
+      `SELECT COUNT(*) AS c FROM users u ${where}`,
+      q ? [like] : []
+    );
+    const params = q ? [like, limit, offset] : [limit, offset];
+    const limitIdx = q ? 2 : 1;
+    const { rows } = await query(
+      `SELECT u.*,
+         COALESCE(pc.c, 0) AS posts_count,
+         COALESCE(fer.c, 0) AS followers_count
+       FROM users u
+       LEFT JOIN (SELECT user_id, COUNT(*) AS c FROM posts GROUP BY user_id) pc ON pc.user_id = u.id
+       LEFT JOIN (SELECT following_id, COUNT(*) AS c FROM follows GROUP BY following_id) fer ON fer.following_id = u.id
+       ${where}
+       ORDER BY u.created_at DESC, u.id DESC
+       LIMIT $${limitIdx} OFFSET $${limitIdx + 1}`,
+      params
+    );
+    return res.json({ users: rows.map(adminUserShape), total, limit, offset });
+  }));
+
+  async function adminTargetUser(req, res) {
+    const targetId = parseId(req.params.id);
+    if (!targetId) {
+      fail(res, 400, 'VALIDATION', 'Invalid user id');
+      return null;
+    }
+    const target = await getUserById(targetId);
+    if (!target) {
+      fail(res, 404, 'NOT_FOUND', 'User not found');
+      return null;
+    }
+    return target;
+  }
+
+  app.post('/api/admin/users/:id/ban', auth, requireAdmin, wrap(async (req, res) => {
+    if (typeof req.body.banned !== 'boolean') {
+      return fail(res, 400, 'VALIDATION', 'banned must be true or false');
+    }
+    const target = await adminTargetUser(req, res);
+    if (!target) return undefined;
+    if (req.body.banned && Number(target.id) === req.userId) {
+      return fail(res, 400, 'CANNOT_BAN_SELF', 'You cannot ban yourself');
+    }
+    // Banning also bumps token_version, so existing tokens die at
+    // once; unbanning does not revive them (the user logs in again).
+    const { rows } = await query(
+      `UPDATE users SET banned = $1,
+         token_version = CASE WHEN $1 THEN COALESCE(token_version, 0) + 1 ELSE token_version END
+       WHERE id = $2 RETURNING *`,
+      [req.body.banned, target.id]
+    );
+    if (req.body.banned) disconnectUser(target.id);
+    return res.json({ ok: true, user: adminUserShape(rows[0]) });
+  }));
+
+  app.post('/api/admin/users/:id/admin', auth, requireAdmin, wrap(async (req, res) => {
+    if (typeof req.body.isAdmin !== 'boolean') {
+      return fail(res, 400, 'VALIDATION', 'isAdmin must be true or false');
+    }
+    const target = await adminTargetUser(req, res);
+    if (!target) return undefined;
+    if (!req.body.isAdmin && isEnvAdmin(target)) {
+      return fail(
+        res, 400, 'ENV_ADMIN',
+        'This user is admin via the ADMIN_USERNAME environment variable and cannot be demoted here. '
+        + 'Change or remove ADMIN_USERNAME on the server instead.'
+      );
+    }
+    if (!req.body.isAdmin && Number(target.id) === req.userId) {
+      return fail(res, 400, 'CANNOT_DEMOTE_SELF', 'You cannot remove your own admin access');
+    }
+    const { rows } = await query(
+      'UPDATE users SET is_admin = $1 WHERE id = $2 RETURNING *',
+      [req.body.isAdmin, target.id]
+    );
+    return res.json({ ok: true, user: adminUserShape(rows[0]) });
+  }));
+
+  app.post('/api/admin/users/:id/reset-password', auth, requireAdmin, wrap(async (req, res) => {
+    const target = await adminTargetUser(req, res);
+    if (!target) return undefined;
+    // Readable temporary password, e.g. Rivo-K7QX2M. Returned once in
+    // this response, never stored or logged in plain text.
+    const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+    let suffix = '';
+    for (let i = 0; i < 6; i += 1) suffix += alphabet[crypto.randomInt(0, alphabet.length)];
+    const tempPassword = `Rivo-${suffix}`;
+    const passwordHash = await bcrypt.hash(tempPassword, 12);
+    const { rows } = await query(
+      `UPDATE users SET password_hash = $1,
+         token_version = COALESCE(token_version, 0) + 1
+       WHERE id = $2 RETURNING *`,
+      [passwordHash, target.id]
+    );
+    await query('DELETE FROM password_resets WHERE user_id = $1', [target.id]);
+    disconnectUser(target.id);
+    return res.json({
+      ok: true,
+      tempPassword,
+      user: { id: Number(rows[0].id), username: rows[0].username },
+    });
+  }));
+
+  app.delete('/api/admin/users/:id', auth, requireAdmin, wrap(async (req, res) => {
+    const target = await adminTargetUser(req, res);
+    if (!target) return undefined;
+    if (Number(target.id) === req.userId) {
+      return fail(res, 400, 'CANNOT_DELETE_SELF', 'You cannot delete yourself');
+    }
+    // FK cascades remove posts (+likes/comments), media, stories,
+    // messages, follows, notifications, group memberships/messages,
+    // groups this user created, calls, and any password-reset row.
+    await query('DELETE FROM users WHERE id = $1', [target.id]);
+    disconnectUser(target.id);
+    return res.json({ ok: true, deletedUserId: Number(target.id) });
+  }));
+
+  app.get('/api/admin/posts', auth, requireAdmin, wrap(async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const type = typeof req.query.type === 'string' ? req.query.type.trim() : '';
+    if (type && type !== 'all' && type !== 'image' && type !== 'reel') {
+      return fail(res, 400, 'VALIDATION', "type must be 'image', 'reel', or 'all'");
+    }
+    const { limit, offset } = adminPagination(req);
+    const conditions = [];
+    const params = [];
+    if (q) {
+      params.push(likePattern(q));
+      conditions.push(
+        `(p.caption ILIKE $${params.length} OR u.username ILIKE $${params.length} OR u.name ILIKE $${params.length})`
+      );
+    }
+    if (type && type !== 'all') {
+      params.push(type);
+      conditions.push(`p.media_type = $${params.length}`);
+    }
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const total = await countOf(
+      `SELECT COUNT(*) AS c FROM posts p JOIN users u ON u.id = p.user_id ${where}`,
+      params
+    );
+    const { rows } = await query(
+      `SELECT p.*, u.name AS author_name, u.username AS author_username,
+         u.avatar_url AS author_avatar_url,
+         COALESCE(lc.c, 0) AS likes_count,
+         COALESCE(cc.c, 0) AS comments_count
+       FROM posts p
+       JOIN users u ON u.id = p.user_id
+       LEFT JOIN (SELECT post_id, COUNT(*) AS c FROM likes GROUP BY post_id) lc ON lc.post_id = p.id
+       LEFT JOIN (SELECT post_id, COUNT(*) AS c FROM comments GROUP BY post_id) cc ON cc.post_id = p.id
+       ${where}
+       ORDER BY p.created_at DESC, p.id DESC
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset]
+    );
+    return res.json({
+      posts: rows.map((r) => ({
+        id: Number(r.id),
+        caption: r.caption || '',
+        type: r.media_type,
+        mediaType: r.media_type,
+        imageUrl: r.image_url || null,
+        videoUrl: r.video_url || null,
+        mediaId: r.media_id ? Number(r.media_id) : null,
+        likesCount: Number(r.likes_count || 0),
+        commentsCount: Number(r.comments_count || 0),
+        viewsCount: Number(r.views_count || 0),
+        createdAt: r.created_at,
+        author: {
+          id: Number(r.user_id),
+          name: r.author_name,
+          username: r.author_username,
+          avatarUrl: r.author_avatar_url || null,
+        },
+      })),
+      total,
+      limit,
+      offset,
+    });
+  }));
+
+  app.delete('/api/admin/posts/:id', auth, requireAdmin, wrap(async (req, res) => {
+    const postId = parseId(req.params.id);
+    if (!postId) return fail(res, 400, 'VALIDATION', 'Invalid post id');
+    const { rows } = await query('SELECT id, media_id FROM posts WHERE id = $1', [postId]);
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    const mediaId = rows[0].media_id ? Number(rows[0].media_id) : null;
+    // Likes/comments/notifications cascade with the post.
+    await query('DELETE FROM posts WHERE id = $1', [postId]);
+    if (mediaId) {
+      // Only delete the uploaded video when no other post uses it.
+      const refs = await countOf('SELECT COUNT(*) AS c FROM posts WHERE media_id = $1', [mediaId]);
+      if (refs === 0) await query('DELETE FROM media WHERE id = $1', [mediaId]);
+    }
+    return res.json({ ok: true, deletedPostId: postId });
+  }));
+
+  app.get('/api/admin/groups', auth, requireAdmin, wrap(async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const { limit, offset } = adminPagination(req);
+    const where = q ? 'WHERE g.name ILIKE $1' : '';
+    const total = await countOf(
+      `SELECT COUNT(*) AS c FROM groups g ${where}`,
+      q ? [likePattern(q)] : []
+    );
+    const params = q ? [likePattern(q), limit, offset] : [limit, offset];
+    const limitIdx = q ? 2 : 1;
+    const { rows } = await query(
+      `SELECT g.*, u.name AS creator_name, u.username AS creator_username,
+         COALESCE(mc.c, 0) AS member_count,
+         COALESCE(gm.c, 0) AS message_count
+       FROM groups g
+       JOIN users u ON u.id = g.created_by
+       LEFT JOIN (SELECT group_id, COUNT(*) AS c FROM group_members GROUP BY group_id) mc ON mc.group_id = g.id
+       LEFT JOIN (SELECT group_id, COUNT(*) AS c FROM group_messages GROUP BY group_id) gm ON gm.group_id = g.id
+       ${where}
+       ORDER BY g.created_at DESC, g.id DESC
+       LIMIT $${limitIdx} OFFSET $${limitIdx + 1}`,
+      params
+    );
+    return res.json({
+      groups: rows.map((r) => ({
+        id: Number(r.id),
+        name: r.name,
+        createdAt: r.created_at,
+        memberCount: Number(r.member_count || 0),
+        messageCount: Number(r.message_count || 0),
+        creator: {
+          id: Number(r.created_by),
+          name: r.creator_name,
+          username: r.creator_username,
+        },
+      })),
+      total,
+      limit,
+      offset,
+    });
+  }));
+
+  app.delete('/api/admin/groups/:id', auth, requireAdmin, wrap(async (req, res) => {
+    const groupId = parseId(req.params.id);
+    if (!groupId) return fail(res, 400, 'VALIDATION', 'Invalid group id');
+    const { rows } = await query('DELETE FROM groups WHERE id = $1 RETURNING id', [groupId]);
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Group not found');
+    return res.json({ ok: true, deletedGroupId: groupId });
+  }));
+
+  app.post('/api/admin/announcement', auth, requireAdmin, wrap(async (req, res) => {
+    const title = typeof req.body.title === 'string' ? req.body.title.trim() : '';
+    const body = typeof req.body.body === 'string' ? req.body.body.trim() : '';
+    if (title.length < 1 || title.length > 120) {
+      return fail(res, 400, 'VALIDATION', 'title must be 1-120 characters');
+    }
+    if (body.length < 1 || body.length > 2000) {
+      return fail(res, 400, 'VALIDATION', 'body must be 1-2000 characters');
+    }
+    // One notification for every non-banned user (including the
+    // admin). actor_id is the admin, as the column is NOT NULL; text
+    // holds title + body for app versions that render a single field.
+    const text = `${title}\n${body}`;
+    const { rows } = await query(
+      // Casts: pg-mem cannot infer parameter types in INSERT..SELECT
+      // (real PostgreSQL infers them from the target columns).
+      `INSERT INTO notifications (user_id, actor_id, type, title, body, text)
+       SELECT id, $1::integer, 'announcement', $2::text, $3::text, $4::text
+       FROM users WHERE banned = false
+       RETURNING id, user_id, created_at`,
+      [req.userId, title, body, text]
+    );
+    const actor = publicUser(req.user);
+    for (const row of rows) {
+      io.to(`user:${row.user_id}`).emit('notification:new', {
+        id: Number(row.id),
+        type: 'announcement',
+        title,
+        body,
+        text,
+        postId: null,
+        messageId: null,
+        groupId: null,
+        isRead: false,
+        createdAt: row.created_at,
+        actor,
+      });
+    }
+    return res.json({ ok: true, recipientCount: rows.length });
+  }));
+
   app.use('/api', (req, res) => fail(res, 404, 'NOT_FOUND', 'Endpoint not found'));
 
   // eslint-disable-next-line no-unused-vars
@@ -1352,19 +2066,21 @@ async function createApp(options = {}) {
   });
 
   // ---------- Socket.io realtime ----------
-  io.use((socket, next) => {
-    const token =
-      (socket.handshake.auth && socket.handshake.auth.token) ||
-      ((socket.handshake.headers.authorization || '').startsWith('Bearer ')
-        ? socket.handshake.headers.authorization.slice(7)
-        : null);
-    if (!token) return next(new Error('Missing auth token'));
+  io.use(async (socket, next) => {
     try {
-      const payload = verifyToken(token);
-      socket.data.userId = Number(payload.id);
+      const token =
+        (socket.handshake.auth && socket.handshake.auth.token) ||
+        ((socket.handshake.headers.authorization || '').startsWith('Bearer ')
+          ? socket.handshake.headers.authorization.slice(7)
+          : null);
+      if (!token) return next(new Error('Missing auth token'));
+      // Same ban / token_version enforcement as the REST auth.
+      const result = await authenticateToken(token);
+      if (!result.user) return next(new Error(result.message));
+      socket.data.userId = Number(result.user.id);
       return next();
-    } catch {
-      return next(new Error('Invalid or expired token'));
+    } catch (err) {
+      return next(err);
     }
   });
 

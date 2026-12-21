@@ -48,6 +48,14 @@ async function createDb() {
       returns: DataType.text,
       implementation: (value, format) => (value == null ? null : Buffer.from(value).toString(format)),
     });
+    // Same story for octet_length(bytea), which real PostgreSQL has
+    // built in and the admin stats query uses for media storage bytes.
+    mem.public.registerFunction({
+      name: 'octet_length',
+      args: [DataType.bytea],
+      returns: DataType.integer,
+      implementation: (value) => (value == null ? null : Buffer.from(value).length),
+    });
     const pgAdapter = mem.adapters.createPg();
     pool = new pgAdapter.Pool();
     mode = 'pg-mem (in-memory, local only)';
@@ -55,7 +63,31 @@ async function createDb() {
 
   const query = (text, params) => pool.query(text, params);
 
-  await query(`
+  await applySchema(query);
+
+  return {
+    pool,
+    query,
+    mode,
+    async close() {
+      if (pool && typeof pool.end === 'function') await pool.end();
+    },
+  };
+}
+
+/**
+ * Schema = base tables + additive migrations, run on every boot.
+ * Every statement is idempotent and backward-compatible on real
+ * PostgreSQL: CREATE TABLE/INDEX IF NOT EXISTS, ALTER TABLE ... ADD
+ * COLUMN IF NOT EXISTS, and backfills that only touch NULLs. Nothing
+ * is dropped, renamed, or rewritten, so live data keeps working.
+ * applyMigrations is exported so tests can run just the additive
+ * part against a simulated old-schema database (pg-mem cannot
+ * re-run CREATE TABLE IF NOT EXISTS over an existing constrained
+ * table; real PostgreSQL treats it as a no-op, as on every restart
+ * of the live server).
+ */
+const BASE_SCHEMA_SQL = `
     CREATE TABLE IF NOT EXISTS users (
       id SERIAL PRIMARY KEY,
       name TEXT NOT NULL,
@@ -139,6 +171,9 @@ async function createDb() {
     CREATE INDEX IF NOT EXISTS idx_calls_caller_created ON calls(caller_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_calls_callee_created ON calls(callee_id, created_at DESC);
 
+`;
+
+const MIGRATIONS_SQL = `
     -- v2.2 additions. The live database already has real user data, so
     -- every change here is backward-compatible: new tables use
     -- CREATE TABLE IF NOT EXISTS and new columns on existing tables use
@@ -194,16 +229,44 @@ async function createDb() {
     -- this backfill matches nothing there; it only guards any row that
     -- somehow has a NULL views_count. (Reads/increments also COALESCE.)
     UPDATE posts SET views_count = 0 WHERE views_count IS NULL;
-  `);
 
-  return {
-    pool,
-    query,
-    mode,
-    async close() {
-      if (pool && typeof pool.end === 'function') await pool.end();
-    },
-  };
+    -- Admin / moderation / password-reset additions. Same additive
+    -- rules as above: existing users become non-admin, not banned,
+    -- token_version 0 (which is also how pre-existing JWTs without a
+    -- tv claim are treated, so current logins keep working).
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS banned BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0;
+    UPDATE users SET is_admin = false WHERE is_admin IS NULL;
+    UPDATE users SET banned = false WHERE banned IS NULL;
+    UPDATE users SET token_version = 0 WHERE token_version IS NULL;
+
+    -- Announcement notifications carry a title/body; text holds the
+    -- combined title + body the app renders. Older notification rows
+    -- keep NULLs here. actor_id stays NOT NULL: announcements are
+    -- sent as the admin who posted them.
+    ALTER TABLE notifications ADD COLUMN IF NOT EXISTS title TEXT;
+    ALTER TABLE notifications ADD COLUMN IF NOT EXISTS body TEXT;
+    ALTER TABLE notifications ADD COLUMN IF NOT EXISTS text TEXT;
+
+    -- Forgot-password codes: one live code per user, stored only as
+    -- a SHA-256 hash, short expiry, attempt counter for lockout.
+    CREATE TABLE IF NOT EXISTS password_resets (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      code_hash TEXT NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+`;
+
+async function applyMigrations(query) {
+  await query(MIGRATIONS_SQL);
 }
 
-module.exports = { createDb };
+async function applySchema(query) {
+  await query(BASE_SCHEMA_SQL);
+  await applyMigrations(query);
+}
+
+module.exports = { createDb, applySchema, applyMigrations };
