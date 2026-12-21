@@ -844,6 +844,97 @@ const WEB_CSS = `
     [data-reveal].rv { opacity:1; transform:none; }
     [data-reveal].rv.in { transition:none; }
   }
+
+  /* ---- Public profile card (reference style: rounded pale card on
+     dark green, bright green checker cover, overlapping avatar) ---- */
+  body.profile-page { background:
+      radial-gradient(900px 560px at 85% -5%, rgba(163,230,53,.20), transparent 60%),
+      radial-gradient(1000px 640px at 5% 30%, rgba(34,197,94,.22), transparent 60%),
+      #03240f; }
+  body.profile-page::before { content:""; position:fixed; inset:0; pointer-events:none; z-index:0;
+    background-image:radial-gradient(rgba(255,255,255,.10) 1.4px, transparent 1.5px);
+    background-size:26px 26px;
+    -webkit-mask-image:linear-gradient(180deg,#000 0,#000 60%,transparent 95%);
+    mask-image:linear-gradient(180deg,#000 0,#000 60%,transparent 95%); }
+  body.profile-page .wrap { position:relative; z-index:1; }
+  .pwrap { width:100%; max-width:640px; margin:44px auto 8px; padding:0 4px; }
+  .pcard { background:#f4fbef; color:#0b2e16; border-radius:38px; overflow:hidden;
+    box-shadow:0 34px 84px rgba(0,0,0,.52), 0 0 0 1px rgba(255,255,255,.14); max-width:100%; }
+  .pcover { height:232px; width:100%; position:relative; overflow:hidden;
+    background:
+      linear-gradient(45deg, rgba(255,255,255,.20) 25%, transparent 25%, transparent 75%, rgba(255,255,255,.20) 75%),
+      linear-gradient(45deg, rgba(255,255,255,.20) 25%, transparent 25%, transparent 75%, rgba(255,255,255,.20) 75%),
+      linear-gradient(140deg, #bef264 0%, #a3e635 55%, #84cc16 100%);
+    background-size:92px 92px, 92px 92px, 100% 100%;
+    background-position:0 0, 46px 46px, 0 0; }
+  .pcover img.cover-img { width:100%; height:100%; object-fit:cover; display:block; }
+  .pcover .cover-ghost-mark { position:absolute; right:34px; bottom:-18px; width:168px; height:168px;
+    object-fit:cover; border-radius:40px; opacity:.30; transform:rotate(-6deg);
+    box-shadow:0 18px 44px rgba(20,83,45,.35); }
+  .pbody { padding:0 36px 36px; max-width:100%; text-align:left; }
+  .pavatar { width:120px; height:120px; border-radius:50%; object-fit:cover; display:block;
+    margin:-60px 0 18px; border:6px solid #fff; background:#a3e635; position:relative; z-index:2;
+    box-shadow:0 14px 34px rgba(20,83,45,.30); }
+  .pavatar-fallback { width:120px; height:120px; border-radius:50%; margin:-60px 0 18px;
+    background:linear-gradient(140deg,#a3e635,#65a30d); color:#fff; position:relative; z-index:2;
+    display:flex; align-items:center; justify-content:center; font-size:54px; font-weight:800;
+    border:6px solid #fff; box-shadow:0 14px 34px rgba(20,83,45,.30); }
+  .phead { display:flex; align-items:flex-start; gap:18px; max-width:100%; }
+  .phead .pid { flex:1 1 auto; min-width:0; }
+  .pname2 { font-size:32px; font-weight:800; line-height:1.15; letter-spacing:-.4px; color:#0b2e16;
+    display:flex; align-items:center; gap:8px; flex-wrap:wrap; overflow-wrap:anywhere; }
+  .pname2 svg { flex:none; width:27px; height:27px; }
+  .puser2 { color:#5b7263; font-weight:800; font-size:17.5px; margin-top:4px; overflow-wrap:anywhere; }
+  .follow-btn { flex:none; background:#14532d; color:#fff; text-decoration:none; font-weight:800;
+    font-size:17.5px; line-height:1.3; text-align:center; padding:15px 30px; border-radius:999px;
+    box-shadow:0 10px 26px rgba(20,83,45,.34); max-width:100%; overflow-wrap:break-word;
+    transition:background .18s ease, transform .18s ease, box-shadow .18s ease; }
+  .follow-btn:hover { background:#166534; transform:translateY(-1px);
+    box-shadow:0 14px 32px rgba(20,83,45,.42); }
+  .pbio2 { color:#33473a; font-size:17.5px; font-weight:700; line-height:1.62; margin-top:20px;
+    white-space:pre-wrap; overflow-wrap:anywhere; max-width:100%; }
+  .pbio2 a { color:#15803d; font-weight:800; text-decoration:none; }
+  .pbio2 a:hover { text-decoration:underline; }
+  .pstats { display:flex; flex-wrap:wrap; gap:14px 38px; margin-top:26px; max-width:100%; }
+  .pstats .pstat { font-size:17px; color:#5b7263; font-weight:700; white-space:nowrap; }
+  .pstats .pstat b { color:#14532d; font-size:20px; font-weight:800; margin-right:6px; }
+  .pnote { color:#5b7263; font-size:14.5px; font-weight:700; margin-top:18px; }
+  .pcard .cta-row { margin-top:16px; }
+  .pcard .btn { background:#14532d; color:#fff; box-shadow:0 10px 26px rgba(20,83,45,.32); }
+  .pcard .btn:hover { background:#166534; box-shadow:0 14px 32px rgba(20,83,45,.4); }
+  .pcard .btn.ghost { background:#e7f6da; color:#14532d; border:1px solid #c4e7ab; box-shadow:none; }
+  .pcard .btn.ghost:hover { background:#dcf2c8; }
+  .pposts { margin-top:32px; border-top:1px solid #dceccf; padding-top:26px; }
+  .pposts h2 { font-size:23px; letter-spacing:-.3px; color:#0b2e16; margin-bottom:16px; }
+  .pcard .thumbs { margin:0; }
+  .pcard .thumbs img, .pcard .thumbs .nothumb { border-radius:18px; }
+  .pempty { color:#5b7263; font-size:16px; font-weight:700; }
+  .pcard-plain { text-align:center; padding:46px 34px 40px; }
+  .pcard-plain .plogo { width:104px; height:104px; border-radius:25px; object-fit:cover;
+    margin:0 auto 20px; display:block; box-shadow:0 16px 40px rgba(20,83,45,.3); }
+  .pcard-plain .pname2 { justify-content:center; }
+  .pcard-plain .pbio2 { max-width:440px; margin-left:auto; margin-right:auto; }
+  .pcard-plain .cta-row { justify-content:center; }
+  @media (max-width: 560px) {
+    .pwrap { margin:26px auto 4px; padding:0; }
+    .pcard { border-radius:30px; }
+    .pcover { height:178px; }
+    .pcover .cover-ghost-mark { width:124px; height:124px; right:16px; bottom:-14px; border-radius:30px; }
+    .pbody { padding:0 22px 28px; }
+    .pavatar, .pavatar-fallback { width:102px; height:102px; margin-top:-51px; font-size:46px; border-width:5px; }
+    .phead { flex-direction:column; gap:16px; }
+    .follow-btn { width:100%; }
+    .pname2 { font-size:28px; }
+    .pbio2 { font-size:16.5px; }
+    .pstats { gap:10px 26px; margin-top:22px; }
+    .pstats .pstat { font-size:15.5px; }
+    .pstats .pstat b { font-size:18px; }
+    .pcard-plain { padding:36px 22px 32px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .follow-btn { transition:none; }
+    .follow-btn:hover { transform:none; }
+  }
 `;
 
 function webPage({ title, description, canonicalPath, ogImage, body, bodyClass, script }) {
@@ -1156,13 +1247,22 @@ function linkifyBio(bio) {
   );
 }
 
+/** Compact count like the reference card: 999, 1.2k, 50.2k, 3.4M. */
+function formatCount(n) {
+  const num = Number(n) || 0;
+  if (num < 1000) return String(num);
+  const trim = (v) => (v >= 100 ? String(Math.round(v)) : String(Math.round(v * 10) / 10).replace(/\.0$/, ''));
+  if (num < 1000000) return `${trim(num / 1000)}k`;
+  return `${trim(num / 1000000)}M`;
+}
+
 function profilePage(user, counts, posts) {
   const verified = isVerifiedUser(user);
   const avatar = user.avatar_url && (isValidHttpUrl(user.avatar_url)
     || (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(user.avatar_url)
       && user.avatar_url.length <= 400000))
-    ? `<img class="avatar" src="${escapeHtml(user.avatar_url)}" alt="${escapeHtml(user.name)}">`
-    : `<div class="avatar-fallback" aria-hidden="true">${escapeHtml((user.name || '?').trim().charAt(0).toUpperCase() || '?')}</div>`;
+    ? `<img class="pavatar" src="${escapeHtml(user.avatar_url)}" alt="${escapeHtml(user.name)}">`
+    : `<div class="pavatar-fallback" aria-hidden="true">${escapeHtml((user.name || '?').trim().charAt(0).toUpperCase() || '?')}</div>`;
   const thumbs = posts.length
     ? '<div class="thumbs">' + posts.map((post) => {
       const img = post.image_url && (isValidHttpUrl(post.image_url)
@@ -1172,30 +1272,41 @@ function profilePage(user, counts, posts) {
         : `<div class="nothumb" aria-label="Reel"><svg width="30" height="30" viewBox="0 0 24 24"><path d="M8 5l11 7-11 7z" fill="#fff"/></svg></div>`;
       return img;
     }).join('') + '</div>'
-    : '<p class="note" style="margin:8px 0 26px">No public posts yet.</p>';
+    : '<p class="pempty">No public posts yet.</p>';
   const cover = user.cover_url && (isValidHttpUrl(user.cover_url)
     || (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(user.cover_url)
       && user.cover_url.length <= 400000))
-    ? `<div class="cover"><img class="cover-img" src="${escapeHtml(user.cover_url)}" alt=""></div>`
-    : '<div class="cover cover-ghost" aria-hidden="true"><img src="/logo.png" alt=""></div>';
+    ? `<div class="pcover"><img class="cover-img" src="${escapeHtml(user.cover_url)}" alt=""></div>`
+    : '<div class="pcover pcover-checker" aria-hidden="true">'
+      + '<img class="cover-ghost-mark" src="/logo.png" alt=""></div>';
+  const stat = (value, label) => `<span class="pstat" title="${value} ${label}">`
+    + `<b>${formatCount(value)}</b>${label}</span>`;
   const body = webNav()
-    + '<div class="wrap"><div class="profile">'
+    + '<div class="wrap"><div class="pwrap"><div class="pcard">'
     + cover
-    + '<div class="profile-body">'
+    + '<div class="pbody">'
     + avatar
-    + `<div class="pname">${escapeHtml(user.name)}${verified ? WEB_ICONS.tick : ''}</div>`
-    + `<div class="puser">@${escapeHtml(user.username)}</div>`
-    + (user.bio ? `<p class="pbio">${linkifyBio(user.bio)}</p>` : '')
-    + '<div class="counts">'
-    + `<div class="stat-cell"><b>${counts.posts}</b><span>Posts</span></div>`
-    + `<div class="stat-cell"><b>${counts.followers}</b><span>Followers</span></div>`
-    + `<div class="stat-cell"><b>${counts.following}</b><span>Following</span></div>`
+    + '<div class="phead"><div class="pid">'
+    + `<div class="pname2">${escapeHtml(user.name)}${verified ? WEB_ICONS.tick : ''}</div>`
+    + `<div class="puser2">@${escapeHtml(user.username)}</div>`
     + '</div>'
+    + `<a class="follow-btn" href="/u/${escapeHtml(user.username)}">Follow in Rivo app</a>`
+    + '</div>'
+    + (user.bio ? `<p class="pbio2">${linkifyBio(user.bio)}</p>` : '')
+    + '<div class="pstats">'
+    + stat(counts.posts, 'Posts')
+    + stat(counts.following, 'Following')
+    + stat(counts.followers, 'Followers')
+    + '</div>'
+    + '<div class="pposts"><h2>Posts</h2>'
     + thumbs
+    + '</div>'
+    + '<p class="pnote">Following happens inside the Rivo app — open this profile there to follow, '
+    + 'message and see more.</p>'
     + '<div class="cta-row">'
     + `<a class="btn" href="/u/${escapeHtml(user.username)}">Open in Rivo app</a>`
     + '<a class="btn ghost" href="/download">Download Rivo</a>'
-    + '</div></div></div></div>'
+    + '</div></div></div></div></div>'
     + webFooter();
   const description = user.bio
     ? `${user.name} (@${user.username}) on Rivo: ${user.bio}`.slice(0, 200)
@@ -1206,24 +1317,26 @@ function profilePage(user, counts, posts) {
     canonicalPath: `/u/${user.username}`,
     ogImage: user.avatar_url && isValidHttpUrl(user.avatar_url) ? user.avatar_url : undefined,
     body,
+    bodyClass: 'profile-page',
   });
 }
 
 function profileNotFoundPage() {
   const body = webNav()
-    + '<div class="wrap"><div class="profile profile-plain">'
-    + '<img src="/logo.png" alt="Rivo ghost logo" style="width:104px;height:104px;border-radius:25px;object-fit:cover;margin-bottom:20px">'
-    + '<div class="pname">Profile not available</div>'
-    + '<p class="pbio" style="margin:10px 0 24px">This profile does not exist, is private, or is no longer available.</p>'
+    + '<div class="wrap"><div class="pwrap"><div class="pcard pcard-plain">'
+    + '<img class="plogo" src="/logo.png" alt="Rivo ghost logo">'
+    + '<div class="pname2">Profile not available</div>'
+    + '<p class="pbio2">This profile does not exist, is private, or is no longer available.</p>'
     + '<div class="cta-row"><a class="btn" href="/">Go to Rivo</a>'
     + '<a class="btn ghost" href="/download">Download Rivo</a></div>'
-    + '</div></div>'
+    + '</div></div></div>'
     + webFooter();
   return webPage({
     title: 'Profile not available — Rivo',
     description: 'This Rivo profile does not exist, is private, or is no longer available.',
     canonicalPath: '/',
     body,
+    bodyClass: 'profile-page',
   });
 }
 
