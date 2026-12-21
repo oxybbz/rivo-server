@@ -14,6 +14,13 @@
  * (ffmpeg-generated mp4 when available, Range playback, oversize 413,
  * view counts), liked-posts, and per-user stories.
  *
+ * Admin + password additions: old-schema migration simulation, env
+ * ADMIN_USERNAME admin, non-admin 403s, stats, ban/unban token
+ * revocation, make/remove admin, self-protection, admin temp-password
+ * reset, delete user/post/group cascades, announcement notifications,
+ * admin panel page + CSP, and forgot/reset/change password with an
+ * injected mailer capturing the reset codes.
+ *
  * Run: npm test
  */
 
@@ -25,10 +32,20 @@ delete process.env.TURN_URL;
 delete process.env.TURN_USERNAME;
 delete process.env.TURN_CREDENTIAL;
 delete process.env.STUN_URL;
+delete process.env.BREVO_API_KEY;
+delete process.env.EMAIL_FROM;
+// Env-admin bootstrap under test: user "bossadmin" is admin via env.
+process.env.ADMIN_USERNAME = 'bossadmin';
+// The admin/password section makes many auth calls from one IP; the
+// production defaults (30 auth / 5 forgot per 15 min) would 429 it.
+process.env.AUTH_RATE_LIMIT_MAX = '300';
+process.env.FORGOT_RATE_LIMIT_MAX = '50';
 
 const assert = require('assert');
+const jwt = require('jsonwebtoken');
 const { io: ioClient } = require('socket.io-client');
 const { createApp } = require('../src/app');
+const { applyMigrations } = require('../src/db');
 
 let passed = 0;
 function check(name, condition) {
@@ -55,7 +72,79 @@ async function main() {
     return payload;
   };
 
-  const { server, close } = await createApp({ verifyGoogleToken });
+  // Old-schema migration simulation: build a pre-admin database
+  // (users/posts/notifications without the new columns, with live
+  // rows), run the additive migrations over it, and prove rows
+  // survive with safe defaults. (pg-mem cannot re-run CREATE TABLE
+  // IF NOT EXISTS over existing constrained tables, so the test runs
+  // applyMigrations — the additive part — rather than the full
+  // schema; on real PostgreSQL the full schema is a no-op on restart,
+  // as it already is for the live server.)
+  {
+    const { newDb } = require('pg-mem');
+    const mem = newDb();
+    const { Pool } = mem.adapters.createPg();
+    const oldPool = new Pool();
+    const oldQuery = (text, params) => oldPool.query(text, params);
+    await oldQuery(`
+      CREATE TABLE users (
+        id SERIAL PRIMARY KEY, name TEXT NOT NULL,
+        username TEXT NOT NULL UNIQUE, email TEXT NOT NULL UNIQUE,
+        password_hash TEXT, google_sub TEXT UNIQUE,
+        bio TEXT NOT NULL DEFAULT '', avatar_url TEXT,
+        cover_url TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      CREATE TABLE posts (
+        id SERIAL PRIMARY KEY, user_id INTEGER NOT NULL,
+        caption TEXT NOT NULL DEFAULT '', image_url TEXT,
+        media_type TEXT NOT NULL DEFAULT 'image', video_url TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      CREATE TABLE notifications (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL, actor_id INTEGER NOT NULL,
+        type TEXT NOT NULL, post_id INTEGER, message_id INTEGER,
+        group_id INTEGER, is_read BOOLEAN NOT NULL DEFAULT false,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      INSERT INTO users (name, username, email, password_hash)
+        VALUES ('Old User', 'olduser', 'old@example.com', 'x');
+      INSERT INTO posts (user_id, caption) VALUES (1, 'old post');
+      INSERT INTO notifications (user_id, actor_id, type) VALUES (1, 1, 'follow');
+    `);
+    await applyMigrations(oldQuery);
+    // Unparameterized on purpose: pg-mem returns a stale row (new
+    // columns missing/NULL) for parameterized SELECTs after ALTER
+    // TABLE ... ADD COLUMN. Real PostgreSQL has no such quirk.
+    const migrated = await oldQuery('SELECT * FROM users');
+    check('old-schema migration keeps existing user row',
+      migrated.rows.length === 1 && migrated.rows[0].email === 'old@example.com');
+    check('old-schema migration defaults is_admin/banned/token_version',
+      migrated.rows[0].is_admin === false && migrated.rows[0].banned === false
+      && Number(migrated.rows[0].token_version) === 0);
+    const oldNotif = await oldQuery('SELECT * FROM notifications');
+    check('old-schema migration keeps notification, title/body/text null',
+      oldNotif.rows.length === 1 && oldNotif.rows[0].title === null
+      && oldNotif.rows[0].body === null && oldNotif.rows[0].text === null);
+    await oldQuery(
+      `INSERT INTO password_resets (user_id, code_hash, expires_at)
+       VALUES (1, 'hash', now())`
+    );
+    check('old-schema migration creates password_resets table', true);
+    const oldPost = await oldQuery('SELECT * FROM posts');
+    check('old-schema migration keeps post, views_count defaults 0',
+      oldPost.rows.length === 1 && oldPost.rows[0].caption === 'old post'
+      && Number(oldPost.rows[0].views_count) === 0
+      && oldPost.rows[0].media_id === null);
+    await oldPool.end();
+  }
+
+  // Injected mailer captures forgot-password emails (no Brevo calls).
+  const sentEmails = [];
+  const mailer = async (msg) => { sentEmails.push(msg); return { sent: true }; };
+
+  const { server, db, close } = await createApp({ verifyGoogleToken, mailer });
   await new Promise((resolve) => server.listen(0, resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   console.log(`[smoke] server at ${base}`);
@@ -711,6 +800,409 @@ async function main() {
       r.data.stories.length === 1 && r.data.stories[0].caption === 'gina');
     r = await req('GET', `/api/users/${jack.user.id}/stories`, { token: gina.token });
     check('user with no stories returns empty list', r.status === 200 && r.data.stories.length === 0);
+
+    // ---------- Admin: env admin, 403s, stats ----------
+    async function registerUser(username) {
+      const res = await req('POST', '/api/auth/register', {
+        body: {
+          name: `${username} R`, username,
+          email: `${username}@example.com`, password: `${username}-password-1`,
+        },
+      });
+      assert.strictEqual(res.status, 201, `register ${username}`);
+      return { token: res.data.token, user: res.data.user, password: `${username}-password-1` };
+    }
+    const socketShouldFail = (token) => new Promise((resolve) => {
+      const s = ioClient(base, { auth: { token }, transports: ['websocket'], reconnection: false });
+      const timer = setTimeout(() => { s.close(); resolve(false); }, 4000);
+      s.on('connect', () => { clearTimeout(timer); s.close(); resolve(false); });
+      s.on('connect_error', () => { clearTimeout(timer); s.close(); resolve(true); });
+    });
+
+    const boss = await registerUser('bossadmin');
+    check('env ADMIN_USERNAME user registers with isAdmin true', boss.user.isAdmin === true);
+    const plain = await registerUser('plainuser');
+    check('normal user registers with isAdmin false', plain.user.isAdmin === false);
+    const victim = await registerUser('victim');
+
+    const adminEndpoints = [
+      ['GET', '/api/admin/stats'],
+      ['GET', '/api/admin/users'],
+      ['GET', '/api/admin/posts'],
+      ['GET', '/api/admin/groups'],
+      ['POST', '/api/admin/announcement', { title: 'Hi', body: 'Hello all' }],
+      ['POST', `/api/admin/users/${victim.user.id}/ban`, { banned: true }],
+      ['POST', `/api/admin/users/${victim.user.id}/admin`, { isAdmin: true }],
+      ['POST', `/api/admin/users/${victim.user.id}/reset-password`, {}],
+      ['DELETE', `/api/admin/users/${victim.user.id}`],
+      ['DELETE', `/api/admin/posts/${postId}`],
+      ['DELETE', `/api/admin/groups/${groupId}`],
+    ];
+    for (const [method, path, body] of adminEndpoints) {
+      r = await req(method, path, { token: plain.token, body });
+      check(`non-admin 403 on ${method} ${path}`, r.status === 403 && r.data.code === 'NOT_ADMIN');
+    }
+    r = await req('GET', '/api/admin/stats');
+    check('admin stats without token 401', r.status === 401);
+
+    r = await req('GET', '/api/admin/stats', { token: boss.token });
+    const stats = r.data.stats;
+    check('env admin can read stats with correct counts',
+      r.status === 200 && stats.users === 11 && stats.posts === 3 && stats.reels === 2
+      && stats.groups === 1 && stats.messages === 2 && stats.groupMessages === 4
+      && stats.totalMessages === 6 && stats.activeStories === 2
+      && stats.mediaFiles === 2 && stats.mediaBytes >= videoBuffer.length
+      && stats.admins === 1 && stats.bannedUsers === 0
+      && stats.newUsers7d === 11 && stats.newUsersToday >= 3);
+
+    r = await req('GET', '/api/admin/users?q=victim', { token: boss.token });
+    check('admin users search finds victim with counts/flags',
+      r.status === 200 && r.data.total === 1 && r.data.users[0].username === 'victim'
+      && r.data.users[0].email === 'victim@example.com'
+      && r.data.users[0].isAdmin === false && r.data.users[0].banned === false
+      && r.data.users[0].postsCount === 0 && 'followersCount' in r.data.users[0]
+      && 'avatarUrl' in r.data.users[0] && 'createdAt' in r.data.users[0]);
+    r = await req('GET', '/api/admin/users?q=bossadmin', { token: boss.token });
+    check('admin users list marks env admin',
+      r.data.users[0].isAdmin === true && r.data.users[0].isEnvAdmin === true);
+
+    // Make/remove admin via flag
+    r = await req('POST', `/api/admin/users/${plain.user.id}/admin`, {
+      token: boss.token, body: { isAdmin: true },
+    });
+    check('boss makes plain admin', r.status === 200 && r.data.user.isAdmin === true);
+    r = await req('GET', '/api/admin/stats', { token: plain.token });
+    check('flag admin can read stats', r.status === 200);
+    r = await req('POST', `/api/admin/users/${plain.user.id}/admin`, {
+      token: boss.token, body: { isAdmin: false },
+    });
+    check('boss removes plain admin', r.status === 200 && r.data.user.isAdmin === false);
+    r = await req('GET', '/api/admin/stats', { token: plain.token });
+    check('demoted admin gets 403 again', r.status === 403);
+
+    // Self-protection
+    r = await req('POST', `/api/admin/users/${boss.user.id}/ban`, {
+      token: boss.token, body: { banned: true },
+    });
+    check('cannot ban self', r.status === 400 && r.data.code === 'CANNOT_BAN_SELF');
+    r = await req('POST', `/api/admin/users/${boss.user.id}/admin`, {
+      token: boss.token, body: { isAdmin: false },
+    });
+    check('env admin cannot be demoted via API', r.status === 400 && r.data.code === 'ENV_ADMIN');
+    r = await req('DELETE', `/api/admin/users/${boss.user.id}`, { token: boss.token });
+    check('cannot delete self', r.status === 400 && r.data.code === 'CANNOT_DELETE_SELF');
+    await req('POST', `/api/admin/users/${victim.user.id}/admin`, {
+      token: boss.token, body: { isAdmin: true },
+    });
+    r = await req('POST', `/api/admin/users/${victim.user.id}/admin`, {
+      token: victim.token, body: { isAdmin: false },
+    });
+    check('flag admin cannot demote self', r.status === 400 && r.data.code === 'CANNOT_DEMOTE_SELF');
+    r = await req('POST', `/api/admin/users/${victim.user.id}/admin`, {
+      token: boss.token, body: { isAdmin: false },
+    });
+    check('boss demotes victim back', r.status === 200 && r.data.user.isAdmin === false);
+
+    // ---------- Ban: login + existing token + socket blocked ----------
+    const legacyToken = jwt.sign(
+      { id: victim.user.id, username: 'victim' }, 'smoke-test-secret', { expiresIn: '1h' }
+    );
+    r = await req('GET', '/api/me', { token: legacyToken });
+    check('pre-tv legacy token still works before any bump', r.status === 200);
+    r = await req('POST', `/api/admin/users/${victim.user.id}/ban`, {
+      token: boss.token, body: { banned: true },
+    });
+    check('boss bans victim', r.status === 200 && r.data.user.banned === true);
+    r = await req('GET', '/api/me', { token: victim.token });
+    check('banned user existing token rejected 401 ACCOUNT_BANNED',
+      r.status === 401 && r.data.code === 'ACCOUNT_BANNED');
+    r = await req('GET', '/api/me', { token: legacyToken });
+    check('banned user legacy token rejected 401', r.status === 401);
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'victim@example.com', password: victim.password },
+    });
+    check('banned user login rejected 403 ACCOUNT_BANNED',
+      r.status === 403 && r.data.code === 'ACCOUNT_BANNED');
+    check('banned user socket connection rejected', await socketShouldFail(victim.token));
+    r = await req('POST', `/api/admin/users/${victim.user.id}/ban`, {
+      token: boss.token, body: { banned: false },
+    });
+    check('boss unbans victim', r.status === 200 && r.data.user.banned === false);
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'victim@example.com', password: victim.password },
+    });
+    check('unbanned user can log in again', r.status === 200 && Boolean(r.data.token));
+    const victimTokenAfterUnban = r.data.token;
+    r = await req('GET', '/api/me', { token: victim.token });
+    check('pre-ban token stays revoked after unban (tv bumped)', r.status === 401);
+    victim.token = victimTokenAfterUnban;
+
+    // ---------- Admin temp-password reset ----------
+    r = await req('POST', `/api/admin/users/${victim.user.id}/reset-password`, {
+      token: boss.token, body: {},
+    });
+    check('admin reset returns readable temp password once',
+      r.status === 200 && /^Rivo-[A-Z2-9]{6}$/.test(r.data.tempPassword));
+    const tempPassword = r.data.tempPassword;
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'victim@example.com', password: victim.password },
+    });
+    check('old password fails after admin reset', r.status === 401);
+    r = await req('GET', '/api/me', { token: victim.token });
+    check('token from before admin reset revoked', r.status === 401);
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'victim@example.com', password: tempPassword },
+    });
+    check('login with temp password works', r.status === 200 && Boolean(r.data.token));
+    victim.token = r.data.token;
+    victim.password = tempPassword;
+
+    // ---------- Announcement (banned excluded) ----------
+    await req('POST', `/api/admin/users/${plain.user.id}/ban`, {
+      token: boss.token, body: { banned: true },
+    });
+    r = await req('POST', '/api/admin/announcement', {
+      token: boss.token,
+      body: { title: 'Rivo update', body: 'New features are live for everyone.' },
+    });
+    check('announcement sent to all non-banned users (10 of 11)',
+      r.status === 200 && r.data.recipientCount === 10);
+    r = await req('GET', '/api/notifications', { token: victim.token });
+    const announcement = r.data.notifications.find((n) => n.type === 'announcement');
+    check('victim notification has announcement title/body/text',
+      Boolean(announcement) && announcement.title === 'Rivo update'
+      && announcement.body === 'New features are live for everyone.'
+      && announcement.text.includes('Rivo update')
+      && announcement.text.includes('New features are live')
+      && announcement.actor.username === 'bossadmin');
+    await req('POST', `/api/admin/users/${plain.user.id}/ban`, {
+      token: boss.token, body: { banned: false },
+    });
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'plainuser@example.com', password: plain.password },
+    });
+    plain.token = r.data.token;
+    r = await req('GET', '/api/notifications', { token: plain.token });
+    check('banned-at-send user got no announcement',
+      !r.data.notifications.some((n) => n.type === 'announcement'));
+
+    // ---------- Admin posts / groups ----------
+    r = await req('GET', '/api/admin/posts?q=First', { token: boss.token });
+    check('admin posts search finds bob post with author/counts',
+      r.status === 200 && r.data.total === 1 && r.data.posts[0].id === postId
+      && r.data.posts[0].author.username === 'bob'
+      && r.data.posts[0].type === 'image' && r.data.posts[0].likesCount === 1
+      && r.data.posts[0].commentsCount === 1 && 'viewsCount' in r.data.posts[0]);
+    r = await req('GET', '/api/admin/posts?type=reel', { token: boss.token });
+    check('admin posts type=reel filter',
+      r.data.total === 2 && r.data.posts.every((p) => p.type === 'reel'));
+
+    // Disposable reel with uploaded media, then admin deletes it
+    r = await req('POST', '/api/media', {
+      token: plain.token,
+      body: {
+        kind: 'video', mimeType: 'video/mp4',
+        dataBase64: Buffer.from('disposable-video-bytes').toString('base64'),
+      },
+    });
+    const disposableMediaId = r.data.mediaId;
+    const disposableMediaUrl = r.data.url;
+    r = await req('POST', '/api/posts', {
+      token: plain.token,
+      body: { caption: 'disposable reel', mediaType: 'reel', mediaId: disposableMediaId },
+    });
+    const disposablePostId = r.data.post.id;
+    r = await req('DELETE', `/api/admin/posts/${disposablePostId}`, { token: boss.token });
+    check('admin deletes post', r.status === 200 && r.data.ok === true);
+    r = await req('GET', `/api/posts/${disposablePostId}`, { token: boss.token });
+    check('deleted post is gone 404', r.status === 404);
+    raw = await fetch(`${base}${disposableMediaUrl}`);
+    await raw.arrayBuffer();
+    check('deleted post media row removed (playback 404)', raw.status === 404);
+
+    r = await req('GET', '/api/admin/groups?q=Study', { token: boss.token });
+    check('admin groups list with creator/member/message counts',
+      r.status === 200 && r.data.total === 1 && r.data.groups[0].id === groupId
+      && r.data.groups[0].creator.username === 'gina'
+      && r.data.groups[0].memberCount === 3 && r.data.groups[0].messageCount === 4);
+    r = await req('POST', '/api/groups', {
+      token: plain.token, body: { name: 'Disposable Group', memberIds: [victim.user.id] },
+    });
+    const disposableGroupId = r.data.group.id;
+    r = await req('DELETE', `/api/admin/groups/${disposableGroupId}`, { token: boss.token });
+    check('admin deletes group', r.status === 200 && r.data.ok === true);
+    r = await req('GET', `/api/groups/${disposableGroupId}`, { token: plain.token });
+    check('deleted group is gone 404', r.status === 404);
+
+    // ---------- Admin delete user cascades ----------
+    const deleteMe = await registerUser('deleteuser');
+    r = await req('POST', '/api/posts', {
+      token: deleteMe.token,
+      body: { caption: 'soon deleted', imageUrl: 'https://example.com/gone.jpg' },
+    });
+    const deleteMePostId = r.data.post.id;
+    await req('POST', '/api/stories', {
+      token: deleteMe.token, body: { imageUrl: 'https://example.com/gone-story.jpg' },
+    });
+    await req('POST', `/api/users/${victim.user.id}/follow`, { token: deleteMe.token });
+    await req('POST', '/api/messages', {
+      token: deleteMe.token, body: { recipientId: victim.user.id, text: 'bye soon' },
+    });
+    r = await req('GET', '/api/admin/stats', { token: boss.token });
+    const usersBeforeDelete = r.data.stats.users;
+    r = await req('DELETE', `/api/admin/users/${deleteMe.user.id}`, { token: boss.token });
+    check('admin deletes user', r.status === 200 && r.data.ok === true);
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'deleteuser@example.com', password: deleteMe.password },
+    });
+    check('deleted user cannot log in', r.status === 401);
+    r = await req('GET', `/api/posts/${deleteMePostId}`, { token: boss.token });
+    check('deleted user post cascaded away', r.status === 404);
+    r = await req('GET', '/api/admin/users?q=deleteuser', { token: boss.token });
+    check('deleted user absent from admin list', r.data.total === 0);
+    r = await req('GET', `/api/messages/${deleteMe.user.id}`, { token: victim.token });
+    check('deleted user messages cascaded (partner 404)', r.status === 404);
+    r = await req('GET', '/api/admin/stats', { token: boss.token });
+    check('stats user count drops after delete', r.data.stats.users === usersBeforeDelete - 1);
+
+    // ---------- Admin panel page ----------
+    raw = await fetch(`${base}/admin`);
+    const panelHtml = await raw.text();
+    check('GET /admin serves panel HTML with login + tabs',
+      raw.status === 200 && panelHtml.includes('Rivo Admin')
+      && panelHtml.includes('Dashboard') && panelHtml.includes('Announcement')
+      && panelHtml.includes('sessionStorage'));
+    check('panel has no external CDN assets',
+      !/(?:src|href)="https?:\/\//.test(panelHtml));
+    const panelCsp = raw.headers.get('content-security-policy') || '';
+    check('panel CSP allows inline script/style for /admin only',
+      panelCsp.includes("script-src 'self' 'unsafe-inline'"));
+    raw = await fetch(`${base}/health`);
+    await raw.arrayBuffer();
+    const apiCsp = raw.headers.get('content-security-policy') || '';
+    check('API CSP not weakened (no unsafe-inline script)',
+      !apiCsp.includes("'unsafe-inline'") || !/script-src[^;]*unsafe-inline/.test(apiCsp));
+
+    // ---------- Forgot / reset password ----------
+    const resetUser = await registerUser('resetuser');
+    const emailsBefore = sentEmails.length;
+    r = await req('POST', '/api/auth/forgot-password', { body: { email: 'nobody@example.com' } });
+    check('forgot unknown email generic 200, no email sent',
+      r.status === 200 && r.data.ok === true && sentEmails.length === emailsBefore);
+    r = await req('POST', '/api/auth/forgot-password', { body: { email: 'not-an-email' } });
+    check('forgot malformed email 400', r.status === 400);
+
+    r = await req('POST', '/api/auth/forgot-password', { body: { email: 'resetuser@example.com' } });
+    check('forgot known email generic 200 + email captured',
+      r.status === 200 && r.data.ok === true && sentEmails.length === emailsBefore + 1
+      && sentEmails[sentEmails.length - 1].to === 'resetuser@example.com');
+    const resetMail = sentEmails[sentEmails.length - 1];
+    const resetCode = resetMail.code;
+    check('reset email contains 6-digit code + 10 minute note',
+      /^\d{6}$/.test(resetCode) && resetMail.text.includes(resetCode)
+      && resetMail.text.includes('10 minutes'));
+    r = await req('POST', '/api/auth/forgot-password', { body: { email: 'resetuser@example.com' } });
+    check('forgot cooldown: second request generic, no new email',
+      r.status === 200 && r.data.ok === true && sentEmails.length === emailsBefore + 1);
+
+    const wrongCode = String((parseInt(resetCode, 10) + 1) % 1000000).padStart(6, '0');
+    r = await req('POST', '/api/auth/reset-password', {
+      body: { email: 'resetuser@example.com', code: wrongCode, newPassword: 'brand-new-password-1' },
+    });
+    check('reset wrong code INVALID_CODE', r.status === 400 && r.data.code === 'INVALID_CODE');
+    r = await req('POST', '/api/auth/reset-password', {
+      body: { email: 'resetuser@example.com', code: resetCode, newPassword: 'short' },
+    });
+    check('reset short password rejected (register rule 8+)', r.status === 400);
+    r = await req('POST', '/api/auth/reset-password', {
+      body: { email: 'resetuser@example.com', code: resetCode, newPassword: 'brand-new-password-1' },
+    });
+    check('reset with correct code succeeds', r.status === 200 && r.data.ok === true);
+    r = await req('GET', '/api/me', { token: resetUser.token });
+    check('old token revoked after password reset', r.status === 401);
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'resetuser@example.com', password: resetUser.password },
+    });
+    check('old password fails after reset', r.status === 401);
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'resetuser@example.com', password: 'brand-new-password-1' },
+    });
+    check('login with new password after reset', r.status === 200 && Boolean(r.data.token));
+    r = await req('POST', '/api/auth/reset-password', {
+      body: { email: 'resetuser@example.com', code: resetCode, newPassword: 'another-password-1' },
+    });
+    check('reset code cannot be reused', r.status === 400 && r.data.code === 'INVALID_CODE');
+
+    // Lockout after 5 wrong attempts
+    const lockUser = await registerUser('lockuser');
+    await req('POST', '/api/auth/forgot-password', { body: { email: 'lockuser@example.com' } });
+    const lockCode = sentEmails[sentEmails.length - 1].code;
+    const lockWrong = String((parseInt(lockCode, 10) + 1) % 1000000).padStart(6, '0');
+    let lockResults = [];
+    for (let i = 0; i < 5; i += 1) {
+      r = await req('POST', '/api/auth/reset-password', {
+        body: { email: 'lockuser@example.com', code: lockWrong, newPassword: 'locked-new-password-1' },
+      });
+      lockResults.push(r.status === 400 && r.data.code === 'INVALID_CODE');
+    }
+    check('5 wrong codes all INVALID_CODE', lockResults.every(Boolean));
+    r = await req('POST', '/api/auth/reset-password', {
+      body: { email: 'lockuser@example.com', code: lockCode, newPassword: 'locked-new-password-1' },
+    });
+    check('correct code rejected after 5 wrong attempts (locked)',
+      r.status === 400 && r.data.code === 'INVALID_CODE');
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'lockuser@example.com', password: lockUser.password },
+    });
+    check('locked-out user password unchanged', r.status === 200);
+
+    // Expired code
+    const expireUser = await registerUser('expireuser');
+    await req('POST', '/api/auth/forgot-password', { body: { email: 'expireuser@example.com' } });
+    const expireCode = sentEmails[sentEmails.length - 1].code;
+    await db.query(
+      'UPDATE password_resets SET expires_at = $1 WHERE user_id = $2',
+      [new Date(Date.now() - 60000).toISOString(), expireUser.user.id]
+    );
+    r = await req('POST', '/api/auth/reset-password', {
+      body: { email: 'expireuser@example.com', code: expireCode, newPassword: 'expired-new-password-1' },
+    });
+    check('expired code EXPIRED_CODE', r.status === 400 && r.data.code === 'EXPIRED_CODE');
+
+    // Banned user: forgot stays generic, sends nothing
+    await req('POST', `/api/admin/users/${lockUser.user.id}/ban`, {
+      token: boss.token, body: { banned: true },
+    });
+    const emailsBeforeBanned = sentEmails.length;
+    r = await req('POST', '/api/auth/forgot-password', { body: { email: 'lockuser@example.com' } });
+    check('forgot banned user generic 200, no email',
+      r.status === 200 && r.data.ok === true && sentEmails.length === emailsBeforeBanned);
+
+    // ---------- Change password ----------
+    const changeUser = await registerUser('changeuser');
+    r = await req('POST', '/api/auth/change-password', {
+      token: changeUser.token,
+      body: { currentPassword: 'wrong-password-1', newPassword: 'changed-password-1' },
+    });
+    check('change-password wrong current rejected 401', r.status === 401);
+    r = await req('POST', '/api/auth/change-password', {
+      token: changeUser.token,
+      body: { currentPassword: changeUser.password, newPassword: 'changed-password-1' },
+    });
+    check('change-password succeeds with fresh token',
+      r.status === 200 && r.data.ok === true && Boolean(r.data.token)
+      && r.data.token !== changeUser.token);
+    const freshToken = r.data.token;
+    r = await req('GET', '/api/me', { token: changeUser.token });
+    check('old token revoked after change-password', r.status === 401);
+    check('old token socket rejected after change-password',
+      await socketShouldFail(changeUser.token));
+    r = await req('GET', '/api/me', { token: freshToken });
+    check('fresh token works after change-password', r.status === 200);
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'changeuser@example.com', password: 'changed-password-1' },
+    });
+    check('login with changed password', r.status === 200);
 
     console.log(`\n[smoke] ALL ${passed} CHECKS PASSED`);
   } finally {
