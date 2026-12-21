@@ -1530,9 +1530,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 8, name 2.5, apkUrl empty)',
+    check('app-version defaults (code 8, name 2.5, apkUrl GitHub release v2.5)',
       r.status === 200 && r.data.latestVersionCode === 8
-      && r.data.latestVersionName === '2.5' && r.data.apkUrl === ''
+      && r.data.latestVersionName === '2.5'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v2.5/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price 99, not verified, no pending',
@@ -1813,6 +1814,29 @@ async function main() {
     raw = await fetch(`${base}/favicon.png`);
     await raw.arrayBuffer();
     check('/favicon.png same as logo', raw.status === 200 || raw.status === 404);
+    raw = await fetch(`${base}/fonts/Inter-ExtraBold.woff2`);
+    const fontBytes = Buffer.from(await raw.arrayBuffer());
+    check('embedded Inter ExtraBold font serves woff2 with cache + CSP font-src',
+      raw.status === 200
+      && (raw.headers.get('content-type') || '').includes('font/woff2')
+      && (raw.headers.get('cache-control') || '').includes('immutable')
+      && (raw.headers.get('content-security-policy') || '').includes("font-src 'self'")
+      && fontBytes.subarray(0, 4).toString('latin1') === 'wOF2');
+    raw = await fetch(`${base}/fonts/NotoSansBengali-Bold.woff2`);
+    await raw.arrayBuffer();
+    check('embedded Noto Sans Bengali Bold font serves', raw.status === 200);
+    raw = await fetch(`${base}/fonts/..%2Fapp.js`);
+    await raw.arrayBuffer();
+    check('font route whitelist rejects traversal/other files', raw.status === 404);
+    raw = await fetch(`${base}/`);
+    pageHtml = await raw.text();
+    check('website uses embedded bold font + mobile no-overflow CSS',
+      pageHtml.includes("@font-face")
+      && pageHtml.includes("/fonts/Inter-ExtraBold.woff2")
+      && pageHtml.includes('font-weight:700')
+      && pageHtml.includes('grid-template-columns:minmax(0,1fr)')
+      && pageHtml.includes('.phone.side { display:none; }')
+      && (raw.headers.get('content-security-policy') || '').includes("font-src 'self'"));
 
     const eveRes = await req('POST', '/api/auth/register', {
       body: {
@@ -1841,6 +1865,18 @@ async function main() {
       && pageHtml.includes('eve.jpg'));
     check('public profile hides private posts',
       !pageHtml.includes('eve secret private') && !pageHtml.includes('eve-priv.jpg'));
+    check('public profile has cover banner + glass stat cells (ghost fallback)',
+      pageHtml.includes('class="cover cover-ghost"')
+      && pageHtml.includes('class="stat-cell"')
+      && pageHtml.includes('class="profile-body"'));
+    await req('PATCH', '/api/me', {
+      token: eve.token, body: { coverUrl: 'https://example.com/eve-cover.jpg' },
+    });
+    raw = await fetch(`${base}/u/evev25`);
+    pageHtml = await raw.text();
+    check('public profile shows user cover image in banner',
+      pageHtml.includes('class="cover-img"')
+      && pageHtml.includes('https://example.com/eve-cover.jpg'));
     raw = await fetch(`${base}/u/nina`);
     pageHtml = await raw.text();
     check('verified public profile shows blue tick',
@@ -1862,7 +1898,9 @@ async function main() {
     check('admin panel has Payments/Reports/Music/Settings tabs + logo',
       pageHtml.includes('data-tab="payments"') && pageHtml.includes('data-tab="reports"')
       && pageHtml.includes('data-tab="music"') && pageHtml.includes('data-tab="settings"')
-      && pageHtml.includes('src="/logo.png"'));
+      && pageHtml.includes('src="/logo.png"')
+      && pageHtml.includes('/fonts/Inter-ExtraBold.woff2')
+      && pageHtml.includes("@font-face"));
 
     // ---------- Account security: sessions, alerts, two-step ----------
     const alertEmails = () => sentEmails.filter(
