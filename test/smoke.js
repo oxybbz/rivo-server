@@ -1530,16 +1530,18 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 9, name 2.6, apkUrl GitHub release v2.6)',
-      r.status === 200 && r.data.latestVersionCode === 9
-      && r.data.latestVersionName === '2.6'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v2.6/rivo.apk'
+    check('app-version defaults (code 10, name 2.7, apkUrl GitHub release v2.7)',
+      r.status === 200 && r.data.latestVersionCode === 10
+      && r.data.latestVersionName === '2.7'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v2.7/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
-    check('subscription defaults price 99, not verified, no pending',
-      r.status === 200 && r.data.price === 99 && r.data.verified === false
+    check('subscription defaults price $0.99 USD, not verified, no pending',
+      r.status === 200 && r.data.price === 0.99 && r.data.currency === 'USD'
+      && r.data.verified === false
       && r.data.verifiedUntil === null && r.data.pendingRequest === null
-      && r.data.payment.bkash === '' && r.data.payment.nagad === '');
+      && r.data.payment.binancePayId === '' && r.data.payment.usdtAddress === ''
+      && r.data.payment.usdtNetwork === 'TRC20');
     r = await req('PATCH', '/api/admin/settings', {
       token: pete.token, body: { subscriptionPrice: 1 },
     });
@@ -1547,39 +1549,53 @@ async function main() {
     r = await req('PATCH', '/api/admin/settings', {
       token: boss.token,
       body: {
-        subscriptionPrice: 99, paymentBkash: '01700000000', paymentNagad: '01800000000',
+        subscriptionPrice: 0.99, subscriptionPrice2Months: 1.79,
+        subscriptionPrice12Months: 7.99, binancePayId: '123456789',
+        usdtAddress: 'TTestUsdtAddress123456789', usdtNetwork: 'TRC20',
         latestVersionCode: 8, latestVersionName: '2.5',
         apkUrl: 'https://example.com/rivo.apk',
         releaseNotes: 'Blue tick, music and privacy.', forceUpdate: false,
       },
     });
     check('admin saves settings',
-      r.status === 200 && r.data.settings.paymentBkash === '01700000000'
+      r.status === 200 && r.data.settings.binancePayId === '123456789'
+      && r.data.settings.subscriptionPrice === 0.99
       && r.data.settings.apkUrl === 'https://example.com/rivo.apk');
     r = await req('GET', '/api/subscription', { token: nina.token });
-    check('subscription shows payment numbers from settings',
-      r.data.payment.bkash === '01700000000' && r.data.payment.nagad === '01800000000');
+    check('subscription plans 1/2/12 months at $0.99/$1.79/$7.99',
+      JSON.stringify(r.data.plans.map((pl) => [pl.months, pl.days, pl.price]))
+        === JSON.stringify([[1, 30, 0.99], [2, 60, 1.79], [12, 365, 7.99]]));
+    check('subscription shows Binance/USDT details from settings',
+      r.data.payment.binancePayId === '123456789'
+      && r.data.payment.usdtAddress === 'TTestUsdtAddress123456789'
+      && r.data.payment.usdtNetwork === 'TRC20');
     r = await req('GET', '/api/app-version');
     check('app-version reflects settings', r.data.apkUrl === 'https://example.com/rivo.apk'
       && r.data.releaseNotes === 'Blue tick, music and privacy.');
 
     r = await req('POST', '/api/subscription/request', {
       token: nina.token,
-      body: { method: 'bkash', trxid: 'TESTTRX001', senderNumber: '01711111111' },
+      body: { method: 'binance', trxid: 'TESTTRX001', sender: '987654321' },
     });
-    check('subscription request 201 pending',
+    check('subscription request 201 pending, amount $0.99',
       r.status === 201 && r.data.request.status === 'pending'
-      && r.data.request.amount === 99);
+      && r.data.request.method === 'binance'
+      && r.data.request.amount === 0.99);
     const ninaPaymentId = r.data.request.id;
     r = await req('POST', '/api/subscription/request', {
+      token: pete.token,
+      body: { method: 'binance', trxid: 'TESTTRXBAD', sender: '111222333', months: 3 },
+    });
+    check('invalid plan months 400', r.status === 400);
+    r = await req('POST', '/api/subscription/request', {
       token: omar.token,
-      body: { method: 'bkash', trxid: 'TESTTRX001', senderNumber: '01722222222' },
+      body: { method: 'usdt', trxid: 'TESTTRX001', sender: 'TOtherWallet123' },
     });
     check('duplicate trxid from another user 409',
       r.status === 409 && r.data.code === 'DUPLICATE_TRXID');
     r = await req('POST', '/api/subscription/request', {
       token: nina.token,
-      body: { method: 'nagad', trxid: 'TESTTRX099', senderNumber: '01711111111' },
+      body: { method: 'usdt', trxid: 'TESTTRX099', sender: 'TWalletAbc123' },
     });
     check('second pending request for same user 409',
       r.status === 409 && r.data.code === 'PENDING_EXISTS');
@@ -1635,8 +1651,11 @@ async function main() {
     // Reject flow frees the trxid; renewal stacks +30 days.
     r = await req('POST', '/api/subscription/request', {
       token: quinn.token,
-      body: { method: 'nagad', trxid: 'TESTTRX002', senderNumber: '01833333333' },
+      body: { method: 'usdt', trxid: 'TESTTRX002', sender: 'TWalletXyz789', months: 2 },
     });
+    check('2-month plan request amount $1.79, months 2',
+      r.status === 201 && r.data.request.amount === 1.79
+      && r.data.request.months === 2);
     const quinnPaymentId = r.data.request.id;
     r = await req('POST', `/api/admin/payments/${quinnPaymentId}/reject`, {
       token: boss.token, body: { note: 'Wrong amount' },
@@ -1650,19 +1669,29 @@ async function main() {
         && (n.body || '').includes('Wrong amount')));
     r = await req('POST', '/api/subscription/request', {
       token: quinn.token,
-      body: { method: 'nagad', trxid: 'TESTTRX002', senderNumber: '01833333333' },
+      body: { method: 'usdt', trxid: 'TESTTRX002', sender: 'TWalletXyz789', months: 2 },
     });
     check('rejected trxid can be resubmitted', r.status === 201);
+    const quinnResubmitId = r.data.request.id;
+    const quinnApproveAt = Date.now();
+    r = await req('POST', `/api/admin/payments/${quinnResubmitId}/approve`, { token: boss.token, body: {} });
+    const quinnUntil = r.data.user ? new Date(r.data.user.verifiedUntil).getTime() : 0;
+    check('2-month approval grants about 60 days',
+      r.status === 200 && quinnUntil > quinnApproveAt + 59 * 24 * 3600 * 1000
+      && quinnUntil < quinnApproveAt + 61 * 24 * 3600 * 1000);
     r = await req('POST', '/api/subscription/request', {
       token: nina.token,
-      body: { method: 'bkash', trxid: 'TESTTRX003', senderNumber: '01711111111' },
+      body: { method: 'binance', trxid: 'TESTTRX003', sender: '987654321', months: 12 },
     });
+    check('12-month plan request amount $7.99, months 12',
+      r.status === 201 && r.data.request.amount === 7.99
+      && r.data.request.months === 12);
     const ninaRenewalId = r.data.request.id;
     r = await req('POST', `/api/admin/payments/${ninaRenewalId}/approve`, { token: boss.token, body: {} });
     const renewedUntil = new Date(r.data.user.verifiedUntil).getTime();
-    check('renewal stacks 30 more days on current expiry',
-      renewedUntil > firstUntil + 29 * 24 * 3600 * 1000
-      && renewedUntil < firstUntil + 31 * 24 * 3600 * 1000);
+    check('12-month renewal stacks 365 days on current expiry',
+      renewedUntil > firstUntil + 364 * 24 * 3600 * 1000
+      && renewedUntil < firstUntil + 366 * 24 * 3600 * 1000);
 
     // Reports.
     r = await req('POST', '/api/reports', {
@@ -1723,8 +1752,8 @@ async function main() {
     check('block unfollows blocker -> blocked',
       !r.data.users.some((u) => u.username === 'omar'));
     r = await req('GET', '/api/me/blocked', { token: omar.token });
-    check('blocked list contains quinn with verified flag',
-      r.data.users.some((u) => u.username === 'quinn' && u.verified === false));
+    check('blocked list contains quinn with verified flag (2-month subscriber)',
+      r.data.users.some((u) => u.username === 'quinn' && u.verified === true));
     r = await req('POST', `/api/users/${omar.user.id}/follow`, { token: quinn.token });
     check('blocked user cannot follow blocker 403', r.status === 403 && r.data.code === 'BLOCKED');
     r = await req('POST', '/api/messages', {
@@ -1770,7 +1799,9 @@ async function main() {
     let pageHtml = await raw.text();
     check('landing page serves hero, logo, features, blue tick, FAQ, OG meta',
       raw.status === 200 && pageHtml.includes('/logo.png')
-      && pageHtml.includes('Blue tick') && pageHtml.includes('99 BDT')
+      && pageHtml.includes('Blue tick') && pageHtml.includes('$0.99 USD')
+      && pageHtml.includes('Binance') && pageHtml.includes('$1.79')
+      && pageHtml.includes('$7.99') && pageHtml.includes('12 months')
       && pageHtml.includes('property="og:title"')
       && pageHtml.includes('id="faq"') && pageHtml.includes('id="features"'));
     check('landing download button uses settings apkUrl',
