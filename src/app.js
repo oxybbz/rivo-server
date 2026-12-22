@@ -56,9 +56,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 29,
-  latestVersionName: '4.6',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v4.6/rivo.apk',
+  latestVersionCode: 30,
+  latestVersionName: '4.7',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v4.7/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
 };
@@ -2528,10 +2528,22 @@ async function createApp(options = {}) {
   const activeCalls = new Map();
   const activeCallByUser = new Map(); // userId -> callId (for busy checks)
   const onlineSockets = new Map(); // userId -> Set of socket ids
-
+  const lastSeenAt = new Map(); // userId -> ms epoch (presence grace)
+  const PRESENCE_GRACE_MS = Number(options.presenceGraceMs || 5 * 60 * 1000);
+  function touchPresence(userId, persist=false) {
+    lastSeenAt.set(Number(userId), Date.now());
+    if (persist) query('UPDATE users SET last_seen_at = now() WHERE id = $1', [Number(userId)]).catch(()=>{});
+  }
   function isUserOnline(userId) {
     const sockets = onlineSockets.get(Number(userId));
-    return Boolean(sockets && sockets.size > 0);
+    if (sockets && sockets.size > 0) return true;
+    const seen = lastSeenAt.get(Number(userId));
+    return Boolean(seen && Date.now() - seen < PRESENCE_GRACE_MS);
+  }
+  function isRecentlyActive(userId, row) {
+    if (isUserOnline(userId)) return true;
+    const dbSeen = row && row.last_seen_at ? new Date(row.last_seen_at).getTime() : 0;
+    return Boolean(dbSeen && Date.now() - dbSeen < PRESENCE_GRACE_MS);
   }
 
   function briefUser(row) {
@@ -4916,6 +4928,7 @@ async function createApp(options = {}) {
     };
   }
 
+  app.post('/api/presence/heartbeat', auth, wrap(async (req, res) => { touchPresence(req.userId, true); return res.json({ ok: true, online: true, graceMs: PRESENCE_GRACE_MS }); }));
   app.get('/api/app-version', wrap(async (req, res) => {
     const settings = await getSettings();
     return res.json({
@@ -6083,6 +6096,8 @@ async function createApp(options = {}) {
     socket.join(`user:${userId}`);
     if (!onlineSockets.has(userId)) onlineSockets.set(userId, new Set());
     onlineSockets.get(userId).add(socket.id);
+    touchPresence(userId, true);
+    socket.on('presence:heartbeat', () => touchPresence(userId, true));
     if (socket.data.sessionId) {
       if (!socketsBySession.has(socket.data.sessionId)) {
         socketsBySession.set(socket.data.sessionId, new Set());
@@ -6251,7 +6266,7 @@ async function createApp(options = {}) {
         }
 
         // Offline: no live socket for the recipient; record as missed.
-        if (!isUserOnline(toUserId)) {
+        if (!isRecentlyActive(toUserId, callee)) {
           insertCallRow(userId, toUserId, kind, 'missed', true); // history, off the hot path
           socket.emit('call:offline', { callId, toUserId, kind });
           if (typeof ack === 'function') ack({ ok: false, code: 'OFFLINE', callId, toUserId, kind });
@@ -6400,6 +6415,7 @@ async function createApp(options = {}) {
         sockets.delete(socket.id);
         if (sockets.size > 0) return; // still online on another device
         onlineSockets.delete(userId);
+        touchPresence(userId, true); // grace: stays 'online' 5 min after exit
       }
       const callId = activeCallByUser.get(userId);
       const call = callId ? activeCalls.get(callId) : null;

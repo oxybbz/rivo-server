@@ -381,6 +381,7 @@ const MIGRATIONS_SQL = `
     -- follower total only. No fake follower rows/people are created;
     -- the followers list always shows real followers only.
     ALTER TABLE users ADD COLUMN IF NOT EXISTS demo_followers INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
     UPDATE users SET demo_followers = 0 WHERE demo_followers IS NULL;
 
     -- One row per login (JWT jti = id). Legacy tokens without a jti
