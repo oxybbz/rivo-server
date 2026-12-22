@@ -167,6 +167,23 @@ async function main() {
     check('old-schema migration creates settings + sessions tables',
       oldSettings.rows.length === 1 && oldSessions.rows.length === 1
       && oldSessions.rows[0].revoked_at === null);
+    // Suggestions + ads tables exist after migration, with defaults.
+    await oldQuery(
+      `INSERT INTO suggestion_dismissals (user_id, dismissed_user_id) VALUES (1, 1)`
+    );
+    await oldQuery(
+      `INSERT INTO ads (title, link_url, created_by)
+       VALUES ('Old ad', 'https://example.com', 1)`
+    );
+    const oldAds = await oldQuery('SELECT * FROM ads');
+    const oldDismissals = await oldQuery('SELECT * FROM suggestion_dismissals');
+    check('old-schema migration creates suggestion_dismissals + ads tables',
+      oldDismissals.rows.length === 1 && oldAds.rows.length === 1
+      && oldAds.rows[0].active === true
+      && oldAds.rows[0].cta_text === 'Learn more'
+      && Number(oldAds.rows[0].impressions) === 0
+      && Number(oldAds.rows[0].clicks) === 0
+      && oldAds.rows[0].starts_at === null && oldAds.rows[0].ends_at === null);
     await oldPool.end();
   }
 
@@ -1578,10 +1595,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 13, name 3.0, apkUrl GitHub release v3.0)',
-      r.status === 200 && r.data.latestVersionCode === 13
-      && r.data.latestVersionName === '3.0'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v3.0/rivo.apk'
+    check('app-version defaults (code 14, name 3.1, apkUrl GitHub release v3.1)',
+      r.status === 200 && r.data.latestVersionCode === 14
+      && r.data.latestVersionName === '3.1'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v3.1/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price $0.99 USD, not verified, no pending',
@@ -1859,16 +1876,41 @@ async function main() {
       && !/<link[^>]+rel="stylesheet"/.test(pageHtml));
     check('landing reference design: fan cards, floating cards, bands, footer columns',
       pageHtml.includes('class="landing"') && pageHtml.includes('fan-card fan-3')
-      && pageHtml.includes('float-card fc-reels') && pageHtml.includes('band band-blue')
+      && pageHtml.includes('float-card fc-reels') && pageHtml.includes('band band-green')
+      && pageHtml.includes('band band-dark')
       && pageHtml.includes('foot-grid') && pageHtml.includes('Admin login')
       && pageHtml.includes('data-reveal') && pageHtml.includes('/site.js')
       && pageHtml.includes('Your Rivo.'));
+    check('landing two colours only: white headline, green word, no rainbow/coral/violet/blue bands',
+      pageHtml.includes('<span class="green-word">Your Rivo.</span>')
+      && !pageHtml.includes('band-violet') && !pageHtml.includes('band-coral')
+      && !pageHtml.includes('band-blue')
+      && !/#22d3ee|#a78bfa|#fb7185|#f43f5e|#7c3aed|#db2777|#ea580c|#f59e0b/i.test(pageHtml)
+      && !pageHtml.includes('255,122,89') && !pageHtml.includes('124,58,237')
+      && pageHtml.includes('#1d9bf0')); // blue-tick badge itself stays blue
+    check('landing light/dark: dark default, nav toggle, pre-paint site.js in head, CSP self only',
+      pageHtml.includes('<html lang="en" data-theme="dark">')
+      && pageHtml.includes('data-theme-toggle')
+      && pageHtml.includes('aria-label="Switch to light mode"')
+      && pageHtml.indexOf('<script src="/site.js?v=2"></script>') > -1
+      && pageHtml.indexOf('<script src="/site.js?v=2"></script>') < pageHtml.indexOf('</head>')
+      && !pageHtml.includes('/site.js?v=2" defer')
+      && pageHtml.includes(':root[data-theme="light"]')
+      && (raw.headers.get('content-security-policy') || '').includes("script-src 'self'")
+      && !(raw.headers.get('content-security-policy') || '').includes("script-src 'self' 'unsafe-inline'"));
     raw = await fetch(`${base}/site.js`);
     pageHtml = await raw.text();
     check('/site.js serves same-origin reveal script with reduced-motion guard',
       raw.status === 200 && pageHtml.includes('IntersectionObserver')
       && pageHtml.includes('prefers-reduced-motion')
       && (raw.headers.get('content-type') || '').includes('javascript'));
+    check('/site.js theme: localStorage rivoTheme, pre-paint apply, toggle wiring',
+      pageHtml.includes("var KEY = 'rivoTheme'")
+      && pageHtml.includes('localStorage.getItem(KEY)')
+      && pageHtml.includes('localStorage.setItem(KEY, next)')
+      && pageHtml.includes("setAttribute('data-theme', theme)")
+      && pageHtml.includes("querySelector('[data-theme-toggle]')")
+      && pageHtml.includes('DOMContentLoaded'));
     raw = await fetch(`${base}/download`, { redirect: 'manual' });
     await raw.arrayBuffer();
     check('/download redirects to apkUrl when published',
@@ -1882,11 +1924,19 @@ async function main() {
     pageHtml = await raw.text();
     check('/download page honest when not published',
       raw.status === 200 && pageHtml.includes('not published yet'));
+    check('/download page has theme toggle + pre-paint site.js',
+      pageHtml.includes('data-theme-toggle')
+      && pageHtml.includes('<script src="/site.js?v=2"></script>')
+      && pageHtml.includes('data-theme="dark"'));
     raw = await fetch(`${base}/privacy`);
     pageHtml = await raw.text();
     check('privacy page covers data, email, posts, deletion',
       raw.status === 200 && pageHtml.includes('privacy policy')
       && pageHtml.includes('email') && pageHtml.includes('delet'));
+    check('privacy page has theme toggle + pre-paint site.js',
+      pageHtml.includes('data-theme-toggle')
+      && pageHtml.includes('<script src="/site.js?v=2"></script>')
+      && pageHtml.includes('data-theme="dark"'));
     raw = await fetch(`${base}/robots.txt`);
     pageHtml = await raw.text();
     check('robots.txt disallows admin/api, points to sitemap',
@@ -1969,6 +2019,10 @@ async function main() {
       && pageHtml.includes('href="/download">Download Rivo</a>')
       && pageHtml.includes('body class="profile-page"')
       && pageHtml.includes('class="brand" href="/"><img src="/logo.png?v=3"'));
+    check('public profile has theme toggle + pre-paint site.js',
+      pageHtml.includes('data-theme-toggle')
+      && pageHtml.includes('<script src="/site.js?v=2"></script>')
+      && pageHtml.includes('data-theme="dark"'));
     await req('PATCH', '/api/me', {
       token: eve.token, body: { coverUrl: 'https://example.com/eve-cover.jpg' },
     });
@@ -1995,9 +2049,11 @@ async function main() {
 
     raw = await fetch(`${base}/admin`);
     pageHtml = await raw.text();
-    check('admin panel has Payments/Reports/Music/Settings tabs + logo',
+    check('admin panel has Payments/Reports/Music/Ads/Settings tabs + logo, dark/green default',
       pageHtml.includes('data-tab="payments"') && pageHtml.includes('data-tab="reports"')
-      && pageHtml.includes('data-tab="music"') && pageHtml.includes('data-tab="settings"')
+      && pageHtml.includes('data-tab="music"') && pageHtml.includes('data-tab="ads"')
+      && pageHtml.includes('id="tab-ads"') && pageHtml.includes('data-tab="settings"')
+      && pageHtml.includes("prefs = { mode: 'dark', accent: 'green'")
       && pageHtml.includes('src="/logo.png?v=3"')
       && pageHtml.includes('/fonts/Inter-ExtraBold.woff2')
       && pageHtml.includes("@font-face"));
@@ -2211,6 +2267,285 @@ async function main() {
     check('login endpoint is rate limited (RateLimit headers present)',
       raw.status === 401
       && Boolean(raw.headers.get('ratelimit-limit') || raw.headers.get('ratelimit')));
+
+    // ---------- Suggestions (people you may know) + Ads ----------
+    const sugMe = await registerUser('sugme');
+    const sugFriend = await registerUser('sugfriend');
+    const sugFollowed = await registerUser('sugfollowed');
+    const sugMutual = await registerUser('sugmutual');
+    const sugPopular = await registerUser('sugpopular');
+    const sugBlocked = await registerUser('sugblocked');
+    const sugBlocker = await registerUser('sugblocker');
+    const sugBanned = await registerUser('sugbanned');
+    const sugDismissed = await registerUser('sugdismissed');
+    const sugPlain = await registerUser('sugplain');
+    // I follow friend + followed; both follow mutual (mutualCount 2).
+    await req('POST', `/api/users/${sugFriend.user.id}/follow`, { token: sugMe.token, body: {} });
+    await req('POST', `/api/users/${sugFollowed.user.id}/follow`, { token: sugMe.token, body: {} });
+    await req('POST', `/api/users/${sugMutual.user.id}/follow`, { token: sugFriend.token, body: {} });
+    await req('POST', `/api/users/${sugMutual.user.id}/follow`, { token: sugFollowed.token, body: {} });
+    // Popular: admin-set demo followers, no mutual connection.
+    await req('PATCH', `/api/admin/users/${sugPopular.user.id}/demo-followers`, {
+      token: boss.token, body: { count: 5000 },
+    });
+    await req('POST', `/api/users/${sugBlocked.user.id}/block`, { token: sugMe.token, body: {} });
+    await req('POST', `/api/users/${sugMe.user.id}/block`, { token: sugBlocker.token, body: {} });
+    await req('POST', `/api/admin/users/${sugBanned.user.id}/ban`, {
+      token: boss.token, body: { banned: true },
+    });
+
+    r = await req('GET', '/api/suggestions?limit=50');
+    check('suggestions require auth 401', r.status === 401);
+    r = await req('GET', '/api/suggestions?limit=50', { token: sugMe.token });
+    const sugNames = r.data.suggestions.map((s) => s.username);
+    const sugOurs = sugNames.filter((n) => n.startsWith('sug'));
+    check('suggestions ok + mutual ranked before popular',
+      r.status === 200 && r.data.ok === true
+      && sugOurs[0] === 'sugmutual' && sugOurs[1] === 'sugpopular'
+      && sugOurs.includes('sugplain') && sugOurs.includes('sugdismissed'));
+    check('suggestions exclude self/followed/blocked/blocker/banned',
+      !sugNames.includes('sugme') && !sugNames.includes('sugfriend')
+      && !sugNames.includes('sugfollowed') && !sugNames.includes('sugblocked')
+      && !sugNames.includes('sugblocker') && !sugNames.includes('sugbanned'));
+    const sugMutualRow = r.data.suggestions.find((s) => s.username === 'sugmutual');
+    const sugPopularRow = r.data.suggestions.find((s) => s.username === 'sugpopular');
+    check('suggestion shape: mutualCount/reason/isFollowing/counts',
+      sugMutualRow.mutualCount === 2
+      && sugMutualRow.reason === '2 mutual follows'
+      && sugMutualRow.isFollowing === false
+      && sugMutualRow.name === 'sugmutual R'
+      && sugMutualRow.displayName === 'sugmutual R'
+      && sugMutualRow.followersCount === 2
+      && sugMutualRow.followingCount === 0
+      && sugMutualRow.verified === false
+      && 'avatarUrl' in sugMutualRow && 'coverUrl' in sugMutualRow
+      && 'bio' in sugMutualRow);
+    check('suggestion popular reason + followersCount includes demo',
+      sugPopularRow.mutualCount === 0
+      && sugPopularRow.reason === 'Popular on Rivo'
+      && sugPopularRow.followersCount === 5000);
+    r = await req('GET', '/api/suggestions?limit=1', { token: sugMe.token });
+    check('suggestions limit=1 returns top mutual only',
+      r.data.suggestions.length === 1
+      && r.data.suggestions[0].username === 'sugmutual');
+
+    r = await req('POST', `/api/suggestions/${sugDismissed.user.id}/dismiss`, {
+      token: sugMe.token, body: {},
+    });
+    check('dismiss suggestion ok', r.status === 200 && r.data.ok === true);
+    r = await req('POST', `/api/suggestions/${sugDismissed.user.id}/dismiss`, {
+      token: sugMe.token, body: {},
+    });
+    check('dismiss suggestion idempotent', r.status === 200 && r.data.ok === true);
+    r = await req('POST', '/api/suggestions/999999/dismiss', { token: sugMe.token, body: {} });
+    check('dismiss missing user 404', r.status === 404);
+    r = await req('POST', `/api/suggestions/${sugMe.user.id}/dismiss`, {
+      token: sugMe.token, body: {},
+    });
+    check('dismiss self 400', r.status === 400);
+    r = await req('GET', '/api/suggestions?limit=50', { token: sugMe.token });
+    check('dismissed user no longer suggested',
+      !r.data.suggestions.some((s) => s.username === 'sugdismissed')
+      && r.data.suggestions.some((s) => s.username === 'sugplain'));
+
+    // Ads: admin-only CRUD, public serving window, real counters.
+    const dayMs = 24 * 60 * 60 * 1000;
+    const isoIn = (ms) => new Date(Date.now() + ms).toISOString();
+    r = await req('GET', '/api/ads');
+    check('ads require auth 401', r.status === 401);
+    r = await req('POST', '/api/admin/ads', {
+      token: sugMe.token,
+      body: { title: 'Nope', linkUrl: 'https://example.com' },
+    });
+    check('non-admin cannot create ad 403', r.status === 403);
+    r = await req('GET', '/api/admin/ads', { token: sugMe.token });
+    check('non-admin cannot list admin ads 403', r.status === 403);
+    r = await req('POST', '/api/admin/ads', {
+      token: boss.token,
+      body: { title: 'Bad link', linkUrl: 'javascript:alert(1)' },
+    });
+    check('ad javascript: linkUrl rejected 400', r.status === 400);
+    r = await req('POST', '/api/admin/ads', {
+      token: boss.token, body: { linkUrl: 'https://example.com' },
+    });
+    check('ad missing title rejected 400', r.status === 400);
+    r = await req('POST', '/api/admin/ads', {
+      token: boss.token,
+      body: {
+        title: 'Bad window', linkUrl: 'https://example.com',
+        startsAt: isoIn(dayMs), endsAt: isoIn(-dayMs),
+      },
+    });
+    check('ad endsAt before startsAt rejected 400', r.status === 400);
+    r = await req('POST', '/api/admin/ads', {
+      token: boss.token,
+      body: {
+        title: 'Bad image', linkUrl: 'https://example.com',
+        imageUrl: 'javascript:alert(1)',
+      },
+    });
+    check('ad invalid imageUrl rejected 400', r.status === 400);
+
+    r = await req('POST', '/api/admin/ads', {
+      token: boss.token,
+      body: {
+        title: 'Ad Alpha', body: 'First ad',
+        imageUrl: 'https://example.com/alpha.png',
+        linkUrl: 'https://example.com/alpha',
+      },
+    });
+    check('admin creates ad 201 with default CTA + counters 0',
+      r.status === 201 && r.data.ok === true
+      && r.data.ad.title === 'Ad Alpha' && r.data.ad.ctaText === 'Learn more'
+      && r.data.ad.active === true && r.data.ad.impressions === 0
+      && r.data.ad.clicks === 0 && r.data.ad.startsAt === null
+      && r.data.ad.endsAt === null);
+    const adAlpha = r.data.ad;
+    r = await req('POST', '/api/admin/ads', {
+      token: boss.token,
+      body: { title: 'Ad Inactive', linkUrl: 'https://example.com/off', active: false },
+    });
+    const adInactive = r.data.ad;
+    r = await req('POST', '/api/admin/ads', {
+      token: boss.token,
+      body: {
+        title: 'Ad Future', linkUrl: 'https://example.com/future',
+        startsAt: isoIn(dayMs), endsAt: isoIn(2 * dayMs),
+      },
+    });
+    const adFuture = r.data.ad;
+    r = await req('POST', '/api/admin/ads', {
+      token: boss.token,
+      body: {
+        title: 'Ad Expired', linkUrl: 'https://example.com/expired',
+        startsAt: isoIn(-2 * dayMs), endsAt: isoIn(-dayMs),
+      },
+    });
+    const adExpired = r.data.ad;
+    r = await req('POST', '/api/admin/ads', {
+      token: boss.token,
+      body: {
+        title: 'Ad Windowed', body: 'In window', ctaText: 'Shop now',
+        linkUrl: 'https://example.com/windowed',
+        startsAt: isoIn(-dayMs), endsAt: isoIn(dayMs),
+      },
+    });
+    const adWindowed = r.data.ad;
+    check('admin creates inactive/future/expired/windowed ads',
+      Boolean(adInactive.id && adFuture.id && adExpired.id && adWindowed.id)
+      && adWindowed.ctaText === 'Shop now');
+
+    r = await req('GET', '/api/ads', { token: sugMe.token });
+    const servedIds = r.data.ads.map((a) => a.id);
+    check('GET /api/ads serves active in-window only, newest first',
+      r.status === 200 && r.data.ok === true
+      && servedIds.includes(adAlpha.id) && servedIds.includes(adWindowed.id)
+      && !servedIds.includes(adInactive.id) && !servedIds.includes(adFuture.id)
+      && !servedIds.includes(adExpired.id)
+      && servedIds.indexOf(adWindowed.id) < servedIds.indexOf(adAlpha.id));
+    const servedAlpha = r.data.ads.find((a) => a.id === adAlpha.id);
+    check('served ad shape has only app fields',
+      servedAlpha.title === 'Ad Alpha' && servedAlpha.body === 'First ad'
+      && servedAlpha.imageUrl === 'https://example.com/alpha.png'
+      && servedAlpha.linkUrl === 'https://example.com/alpha'
+      && servedAlpha.ctaText === 'Learn more'
+      && !('impressions' in servedAlpha) && !('active' in servedAlpha));
+
+    r = await req('POST', `/api/ads/${adAlpha.id}/impression`, { token: sugMe.token, body: {} });
+    check('ad impression ok', r.status === 200 && r.data.ok === true);
+    await req('POST', `/api/ads/${adAlpha.id}/click`, { token: sugMe.token, body: {} });
+    r = await req('POST', `/api/ads/${adAlpha.id}/click`, { token: sugPlain.token, body: {} });
+    check('ad click ok', r.status === 200 && r.data.ok === true);
+    r = await req('POST', `/api/ads/${adInactive.id}/impression`, { token: sugMe.token, body: {} });
+    check('inactive ad impression 404', r.status === 404);
+    r = await req('POST', `/api/ads/${adFuture.id}/click`, { token: sugMe.token, body: {} });
+    check('out-of-window ad click 404', r.status === 404);
+    r = await req('POST', '/api/ads/999999/impression', { token: sugMe.token, body: {} });
+    check('missing ad impression 404', r.status === 404);
+    r = await req('GET', '/api/admin/ads', { token: boss.token });
+    const adminAlpha = r.data.ads.find((a) => a.id === adAlpha.id);
+    check('admin ad list shows all ads with real counters',
+      r.status === 200 && r.data.ads.some((a) => a.id === adInactive.id)
+      && adminAlpha.impressions === 1 && adminAlpha.clicks === 2);
+
+    // Ad image upload through POST /api/media (kind image, admin-only).
+    const tinyPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+      'base64'
+    );
+    r = await req('POST', '/api/media', {
+      token: sugMe.token,
+      body: { kind: 'image', mimeType: 'image/png', dataBase64: tinyPng.toString('base64') },
+    });
+    check('non-admin ad image upload 403', r.status === 403);
+    r = await req('POST', '/api/media', {
+      token: boss.token,
+      body: { kind: 'image', mimeType: 'image/png', dataBase64: tinyPng.toString('base64') },
+    });
+    check('admin ad image upload 201 with media url',
+      r.status === 201 && /^\/api\/media\/\d+\?t=/.test(r.data.url)
+      && r.data.mimeType === 'image/png');
+    const adImageUrl = r.data.url;
+    raw = await fetch(`${base}${adImageUrl}`);
+    await raw.arrayBuffer();
+    check('uploaded ad image serves as image/png',
+      raw.status === 200 && (raw.headers.get('content-type') || '').includes('image/png'));
+    r = await req('POST', '/api/admin/ads', {
+      token: boss.token,
+      body: {
+        title: 'Ad Uploaded Image', linkUrl: 'https://example.com/uploaded',
+        imageUrl: adImageUrl,
+      },
+    });
+    check('ad with uploaded media imageUrl created',
+      r.status === 201 && r.data.ad.imageUrl === adImageUrl);
+    const adUploaded = r.data.ad;
+    r = await req('GET', '/api/ads', { token: sugMe.token });
+    check('uploaded-image ad served with media imageUrl',
+      r.data.ads.some((a) => a.id === adUploaded.id && a.imageUrl === adImageUrl));
+
+    // Patch: deactivate hides, invalid patch rejected, reactivate works.
+    r = await req('PATCH', `/api/admin/ads/${adAlpha.id}`, {
+      token: boss.token, body: { linkUrl: 'javascript:alert(1)' },
+    });
+    check('ad patch invalid linkUrl rejected 400', r.status === 400);
+    r = await req('PATCH', `/api/admin/ads/${adAlpha.id}`, {
+      token: sugMe.token, body: { active: false },
+    });
+    check('non-admin cannot patch ad 403', r.status === 403);
+    r = await req('PATCH', `/api/admin/ads/${adAlpha.id}`, {
+      token: boss.token, body: { active: false },
+    });
+    check('admin deactivates ad via PATCH',
+      r.status === 200 && r.data.ad.active === false
+      && r.data.ad.title === 'Ad Alpha' && r.data.ad.impressions === 1);
+    r = await req('GET', '/api/ads', { token: sugMe.token });
+    check('deactivated ad no longer served',
+      !r.data.ads.some((a) => a.id === adAlpha.id));
+    r = await req('POST', `/api/ads/${adAlpha.id}/impression`, { token: sugMe.token, body: {} });
+    check('deactivated ad impression 404 (not counted)', r.status === 404);
+    r = await req('PATCH', `/api/admin/ads/${adInactive.id}`, {
+      token: boss.token, body: { active: true, title: 'Ad Activated' },
+    });
+    check('admin activates + retitles ad via PATCH',
+      r.status === 200 && r.data.ad.active === true
+      && r.data.ad.title === 'Ad Activated');
+    r = await req('GET', '/api/ads', { token: sugMe.token });
+    check('activated ad now served',
+      r.data.ads.some((a) => a.id === adInactive.id && a.title === 'Ad Activated'));
+
+    r = await req('DELETE', `/api/admin/ads/${adInactive.id}`, { token: sugMe.token });
+    check('non-admin cannot delete ad 403', r.status === 403);
+    r = await req('DELETE', `/api/admin/ads/${adInactive.id}`, { token: boss.token });
+    check('admin deletes ad', r.status === 200 && r.data.ok === true);
+    r = await req('GET', '/api/ads', { token: sugMe.token });
+    check('deleted ad no longer served',
+      !r.data.ads.some((a) => a.id === adInactive.id));
+    r = await req('GET', '/api/admin/ads', { token: boss.token });
+    check('deleted ad gone from admin list',
+      !r.data.ads.some((a) => a.id === adInactive.id));
+    r = await req('DELETE', `/api/admin/ads/${adInactive.id}`, { token: boss.token });
+    check('delete missing ad 404', r.status === 404);
 
     console.log(`\n[smoke] ALL ${passed} CHECKS PASSED`);
   } finally {
