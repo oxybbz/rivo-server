@@ -301,6 +301,8 @@
   .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; }
   .settings-grid .wide { grid-column: 1 / -1; }
   .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .demo-followers { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
+  .demo-followers input { width: 96px; padding: 6px 8px; font-size: 13px; }
   .thumb {
     width: 54px; height: 54px; border-radius: var(--radius-sm); object-fit: cover; flex: none;
     background: var(--input-bg); border: 1px solid var(--border);
@@ -1127,7 +1129,12 @@ function loadUsers() {
         + '<div class="un">@' + esc(u.username) + '</div></div></div></td>'
         + '<td>' + esc(u.email) + '</td>'
         + '<td>' + fmtNum(u.postsCount) + '</td>'
-        + '<td>' + fmtNum(u.followersCount) + '</td>'
+        + '<td>' + fmtNum(u.followersCount)
+        + '<div class="muted">demo ' + fmtNum(u.demoFollowers || 0) + ' · real ' + fmtNum(u.realFollowersCount || 0) + '</div>'
+        + '<div class="demo-followers"><input type="number" min="0" max="100000000" step="1" value="' + (u.demoFollowers || 0) + '" data-demo-input="' + u.id + '" aria-label="Demo followers for @' + esc(u.username) + '">'
+        + '<button class="small" data-act="demo-save" data-id="' + u.id + '">Save</button>'
+        + '<button class="small" data-act="demo-add" data-add="100" data-id="' + u.id + '">+100</button>'
+        + '<button class="small" data-act="demo-add" data-add="1000" data-id="' + u.id + '">+1000</button></div></td>'
         + '<td class="muted">' + esc(fmtDate(u.createdAt)) + '</td>'
         + '<td><div class="actions">' + banBtn + adminBtn
         + '<button class="small" data-act="reset" data-id="' + u.id + '" data-name="' + esc(u.username) + '">Reset password</button>'
@@ -1180,6 +1187,20 @@ $('usersBody').addEventListener('click', function (e) {
       return api('POST', '/api/admin/users/' + id + '/admin', { isAdmin: make })
         .then(function () { toast(make ? 'Admin added' : 'Admin removed'); loadUsers(); });
     }).catch(function (err) { toast(err.message, true); });
+  } else if (act === 'demo-save' || act === 'demo-add') {
+    var input = document.querySelector('input[data-demo-input="' + id + '"]');
+    var current = input ? parseInt(input.value, 10) : NaN;
+    var count = act === 'demo-add'
+      ? (isNaN(current) ? 0 : current) + parseInt(btn.getAttribute('data-add'), 10)
+      : current;
+    if (!Number.isInteger(count) || count < 0 || count > 100000000) {
+      toast('Demo followers must be a whole number from 0 to 100,000,000', true);
+      return;
+    }
+    btn.disabled = true;
+    api('PATCH', '/api/admin/users/' + id + '/demo-followers', { count: count })
+      .then(function () { toast('Demo followers set to ' + fmtNum(count)); loadUsers(); })
+      .catch(function (err) { btn.disabled = false; toast(err.message, true); });
   } else if (act === 'reset') {
     confirmModal(
       'Reset password for @' + name + '?',

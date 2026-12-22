@@ -161,6 +161,7 @@ function publicPost(row) {
         is_admin: row.author_is_admin,
         verified_until: row.author_verified_until,
       }),
+      followersCount: Number(row.author_followers_count || 0),
     },
   };
 }
@@ -2222,7 +2223,8 @@ async function createApp(options = {}) {
     const counts = await query(
       `SELECT
          (SELECT COUNT(*) FROM posts WHERE user_id = $1 AND COALESCE(privacy, 'public') = 'public') AS posts,
-         (SELECT COUNT(*) FROM follows WHERE following_id = $1) AS followers,
+         (SELECT COUNT(*) FROM follows WHERE following_id = $1)
+           + COALESCE((SELECT demo_followers FROM users WHERE id = $1), 0) AS followers,
          (SELECT COUNT(*) FROM follows WHERE follower_id = $1) AS following`,
       [user.id]
     );
@@ -2614,7 +2616,7 @@ async function createApp(options = {}) {
   const profileSelect = `
     SELECT u.*,
       COALESCE(pc.c, 0) AS posts_count,
-      COALESCE(fer.c, 0) AS followers_count,
+      (COALESCE(fer.c, 0) + COALESCE(u.demo_followers, 0)) AS followers_count,
       COALESCE(fing.c, 0) AS following_count,
       (mf.follower_id IS NOT NULL) AS is_following
     FROM users u
@@ -2874,6 +2876,7 @@ async function createApp(options = {}) {
     SELECT p.*, u.name AS author_name, u.username AS author_username,
       u.avatar_url AS author_avatar_url, p.user_id AS author_id,
       u.is_admin AS author_is_admin, u.verified_until AS author_verified_until,
+      (COALESCE(fer.c, 0) + COALESCE(u.demo_followers, 0)) AS author_followers_count,
       mt.title AS music_title, mt.artist AS music_artist,
       mt.access_token AS music_access_token,
       COALESCE(lc.c, 0) AS likes_count,
@@ -2886,7 +2889,8 @@ async function createApp(options = {}) {
     LEFT JOIN (SELECT post_id, COUNT(*) AS c FROM likes GROUP BY post_id) lc ON lc.post_id = p.id
     LEFT JOIN (SELECT post_id, COUNT(*) AS c FROM comments GROUP BY post_id) cc ON cc.post_id = p.id
     LEFT JOIN likes ml ON ml.post_id = p.id AND ml.user_id = $ME
-    LEFT JOIN saved_posts sm ON sm.post_id = p.id AND sm.user_id = $ME`;
+    LEFT JOIN saved_posts sm ON sm.post_id = p.id AND sm.user_id = $ME
+    LEFT JOIN (SELECT following_id, COUNT(*) AS c FROM follows GROUP BY following_id) fer ON fer.following_id = u.id`;
 
   // Privacy rule for a viewer placeholder like '$1': public for all,
   // followers for the author + their followers, private for the
@@ -4012,7 +4016,11 @@ async function createApp(options = {}) {
       avatarUrl: row.avatar_url || null,
       createdAt: row.created_at,
       postsCount: Number(row.posts_count || 0),
-      followersCount: Number(row.followers_count || 0),
+      // Admin-only breakdown: total shown to everyone, plus how much
+      // of it is the admin-set demo count vs real followers.
+      followersCount: Number(row.followers_count ?? row.demo_followers ?? 0),
+      realFollowersCount: Number(row.real_followers_count ?? 0),
+      demoFollowers: Number(row.demo_followers || 0),
       isAdmin: isAdminUser(row),
       isEnvAdmin: isEnvAdmin(row),
       verified: isVerifiedUser(row),
@@ -4104,7 +4112,8 @@ async function createApp(options = {}) {
     const { rows } = await query(
       `SELECT u.*,
          COALESCE(pc.c, 0) AS posts_count,
-         COALESCE(fer.c, 0) AS followers_count
+         COALESCE(fer.c, 0) AS real_followers_count,
+         (COALESCE(fer.c, 0) + COALESCE(u.demo_followers, 0)) AS followers_count
        FROM users u
        LEFT JOIN (SELECT user_id, COUNT(*) AS c FROM posts GROUP BY user_id) pc ON pc.user_id = u.id
        LEFT JOIN (SELECT following_id, COUNT(*) AS c FROM follows GROUP BY following_id) fer ON fer.following_id = u.id
@@ -4175,6 +4184,40 @@ async function createApp(options = {}) {
       [req.body.isAdmin, target.id]
     );
     return res.json({ ok: true, user: adminUserShape(rows[0]) });
+  }));
+
+  // Demo followers: admin sets a count that is added to the
+  // displayed follower total everywhere. No fake people are created
+  // and the followers list still shows real followers only. Normal
+  // users never see the demo portion separately (publicUser and the
+  // public profile page only expose the combined total).
+  app.patch('/api/admin/users/:id/demo-followers', auth, requireAdmin, wrap(async (req, res) => {
+    const count = req.body ? req.body.count : undefined;
+    if (!Number.isInteger(count) || count < 0 || count > 100000000) {
+      return fail(res, 400, 'VALIDATION', 'count must be an integer between 0 and 100000000');
+    }
+    const target = await adminTargetUser(req, res);
+    if (!target) return undefined;
+    const previousDemoFollowers = Number(target.demo_followers || 0);
+    await query('UPDATE users SET demo_followers = $1 WHERE id = $2', [count, target.id]);
+    const { rows } = await query(
+      `SELECT u.*,
+         COALESCE(pc.c, 0) AS posts_count,
+         COALESCE(fer.c, 0) AS real_followers_count,
+         (COALESCE(fer.c, 0) + COALESCE(u.demo_followers, 0)) AS followers_count
+       FROM users u
+       LEFT JOIN (SELECT user_id, COUNT(*) AS c FROM posts GROUP BY user_id) pc ON pc.user_id = u.id
+       LEFT JOIN (SELECT following_id, COUNT(*) AS c FROM follows GROUP BY following_id) fer ON fer.following_id = u.id
+       WHERE u.id = $1`,
+      [target.id]
+    );
+    return res.json({
+      ok: true,
+      user: adminUserShape(rows[0]),
+      demoFollowers: count,
+      previousDemoFollowers,
+      changedBy: req.userId,
+    });
   }));
 
   app.post('/api/admin/users/:id/reset-password', auth, requireAdmin, wrap(async (req, res) => {

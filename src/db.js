@@ -374,6 +374,12 @@ const MIGRATIONS_SQL = `
     UPDATE users SET login_alerts = true WHERE login_alerts IS NULL;
     UPDATE users SET two_step_email = false WHERE two_step_email IS NULL;
 
+    -- Demo followers: an admin-set count added to the displayed
+    -- follower total only. No fake follower rows/people are created;
+    -- the followers list always shows real followers only.
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS demo_followers INTEGER NOT NULL DEFAULT 0;
+    UPDATE users SET demo_followers = 0 WHERE demo_followers IS NULL;
+
     -- One row per login (JWT jti = id). Legacy tokens without a jti
     -- have no row and keep working under the token_version rules.
     CREATE TABLE IF NOT EXISTS sessions (
