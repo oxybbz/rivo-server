@@ -56,9 +56,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 31,
-  latestVersionName: '4.8',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v4.8/rivo.apk',
+  latestVersionCode: 32,
+  latestVersionName: '4.9',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v4.9/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
 };
@@ -1779,7 +1779,7 @@ async function createApp(options = {}) {
         ...(sessionId ? { jti: sessionId } : {}),
       },
       process.env.JWT_SECRET,
-      { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
+      { expiresIn: process.env.JWT_EXPIRES_IN || '3650d' }
     );
   }
 
