@@ -30,7 +30,7 @@
  */
 
 process.env.NODE_ENV = 'test';
-process.env.JWT_SECRET = 'smoke-test-secret';
+process.env.JWT_SECRET = 'smoke-test-secret-at-least-32-chars-long';
 delete process.env.DATABASE_URL;
 delete process.env.GOOGLE_CLIENT_ID;
 delete process.env.TURN_URL;
@@ -69,6 +69,14 @@ async function main() {
     'fake-token-link': {
       sub: 'google-sub-456', email: 'alice@example.com', email_verified: true,
       name: 'Alice A', picture: null,
+    },
+    'fake-token-reserved': {
+      sub: 'google-sub-789', email: 'admin@example.com', email_verified: true,
+      name: 'Admin Impostor', picture: null,
+    },
+    'fake-token-zzgoogle': {
+      sub: 'google-sub-zz', email: 'zzgoogle@example.com', email_verified: true,
+      name: 'ZZ Google', picture: null,
     },
   };
   const verifyGoogleToken = async (idToken) => {
@@ -191,7 +199,7 @@ async function main() {
   const sentEmails = [];
   const mailer = async (msg) => { sentEmails.push(msg); return { sent: true }; };
 
-  const { server, db, close } = await createApp({ verifyGoogleToken, mailer });
+  const { server, db, close, maintenance } = await createApp({ verifyGoogleToken, mailer });
   await new Promise((resolve) => server.listen(0, resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   console.log(`[smoke] server at ${base}`);
@@ -502,8 +510,16 @@ async function main() {
     check('google returning user login 200', r.status === 200 && r.data.isNewUser === false);
     r = await req('GET', '/api/me', { token: carolToken });
     check('google user JWT works on /api/me', r.status === 200 && r.data.user.email === 'carol@example.com');
+    const aliceOldToken = alice.token;
     r = await req('POST', '/api/auth/google', { body: { idToken: 'fake-token-link' } });
     check('google links to existing alice account', r.status === 200 && r.data.user.username === 'alice' && r.data.isNewUser === false);
+    check('google link to unverified password account invalidates password',
+      r.data.passwordInvalidated === true);
+    alice.token = r.data.token; // old sessions were revoked by the link
+    r = await req('GET', '/api/me', { token: aliceOldToken });
+    check('pre-link alice session revoked', r.status === 401);
+    r = await req('POST', '/api/auth/login', { body: { email: 'alice@example.com', password: 'alice-password-1' } });
+    check('invalidated alice password no longer logs in', r.status === 401);
     r = await req('POST', '/api/auth/google', { body: { idToken: 'not-a-real-token' } });
     check('bad google token 401', r.status === 401);
     // Google-only user cannot password-login
@@ -742,7 +758,7 @@ async function main() {
       token: gina.token,
       body: {
         kind: 'video', mimeType: 'video/webm',
-        dataBase64: `data:video/webm;base64,${Buffer.from('fake-webm-bytes').toString('base64')}`,
+        dataBase64: `data:video/webm;base64,${Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.from('fake-webm-bytes')]).toString('base64')}`,
       },
     });
     check('upload via data URI accepted', r.status === 201 && r.data.mimeType === 'video/webm');
@@ -875,8 +891,28 @@ async function main() {
       s.on('connect_error', () => { clearTimeout(timer); s.close(); resolve(true); });
     });
 
-    const boss = await registerUser('bossadmin');
-    check('env ADMIN_USERNAME user registers with isAdmin true', boss.user.isAdmin === true);
+    r = await req('POST', '/api/auth/register', {
+      body: {
+        name: 'Boss', username: 'bossadmin',
+        email: 'bossadmin@example.com', password: 'bossadmin-password-1',
+      },
+    });
+    check('env ADMIN_USERNAME is reserved at registration 409',
+      r.status === 409 && r.data.code === 'RESERVED_USERNAME');
+    // The owner account itself is seeded directly (as it exists in
+    // production), then logs in normally.
+    const bcrypt = require('bcryptjs');
+    await db.query(
+      'INSERT INTO users (name, username, email, password_hash) VALUES ($1, $2, $3, $4)',
+      ['bossadmin R', 'bossadmin', 'bossadmin@example.com',
+        await bcrypt.hash('bossadmin-password-1', 12)]
+    );
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'bossadmin@example.com', password: 'bossadmin-password-1' },
+    });
+    assert.strictEqual(r.status, 200, 'boss login');
+    const boss = { token: r.data.token, user: r.data.user, password: 'bossadmin-password-1' };
+    check('env ADMIN_USERNAME user logs in with isAdmin true', boss.user.isAdmin === true);
     const plain = await registerUser('plainuser');
     check('normal user registers with isAdmin false', plain.user.isAdmin === false);
     const victim = await registerUser('victim');
@@ -1009,7 +1045,7 @@ async function main() {
 
     // ---------- Ban: login + existing token + socket blocked ----------
     const legacyToken = jwt.sign(
-      { id: victim.user.id, username: 'victim' }, 'smoke-test-secret', { expiresIn: '1h' }
+      { id: victim.user.id, username: 'victim' }, 'smoke-test-secret-at-least-32-chars-long', { expiresIn: '1h' }
     );
     r = await req('GET', '/api/me', { token: legacyToken });
     check('pre-tv legacy token still works before any bump', r.status === 200);
@@ -1106,7 +1142,7 @@ async function main() {
       token: plain.token,
       body: {
         kind: 'video', mimeType: 'video/mp4',
-        dataBase64: Buffer.from('disposable-video-bytes').toString('base64'),
+        dataBase64: Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.from('disposable-video-bytes')]).toString('base64'),
       },
     });
     const disposableMediaId = r.data.mediaId;
@@ -1475,8 +1511,8 @@ async function main() {
     check('story create accepts privacy', r.status === 201 && r.data.story.privacy === 'followers'
       && r.data.story.music === null && r.data.story.author.verified === false);
     r = await req('GET', '/api/notifications', { token: quinn.token });
-    check('story caption mention notifies with postId null',
-      r.data.notifications.some((n) => n.type === 'mention' && n.postId === null
+    check('followers-story mention does not notify non-follower viewer',
+      !r.data.notifications.some((n) => n.type === 'mention' && n.postId === null
         && n.actor.username === 'nina'));
     r = await req('GET', `/api/users/${nina.user.id}/stories`, { token: pete.token });
     check('followers story hidden from stranger profile stories',
@@ -1494,7 +1530,7 @@ async function main() {
     r = await req('GET', '/api/music', { token: nina.token });
     check('music library ships empty (no unlicensed seed tracks)',
       r.status === 200 && Array.isArray(r.data.tracks) && r.data.tracks.length === 0);
-    const ownAudio = Buffer.from('fake-mp3-bytes-for-nina-track-0123456789');
+    const ownAudio = Buffer.concat([Buffer.from('ID3'), Buffer.from('fake-mp3-bytes-for-nina-track-0123456789')]);
     r = await req('POST', '/api/music/upload', {
       token: nina.token,
       body: {
@@ -1595,10 +1631,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 18, name 3.5, apkUrl GitHub release v3.5)',
-      r.status === 200 && r.data.latestVersionCode === 18
-      && r.data.latestVersionName === '3.5'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v3.5/rivo.apk'
+    check('app-version defaults (code 19, name 3.6, apkUrl GitHub release v3.6)',
+      r.status === 200 && r.data.latestVersionCode === 19
+      && r.data.latestVersionName === '3.6'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v3.6/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price $0.99 USD, not verified, no pending',
@@ -1700,7 +1736,9 @@ async function main() {
       && r.data.posts[0].author.verified === true);
 
     // Subscriber media cap 25 MB vs 12 MB.
-    const bigVideo = Buffer.alloc(13 * 1024 * 1024, 0x62).toString('base64');
+    const bigVideoBuf = Buffer.alloc(13 * 1024 * 1024, 0x62);
+    bigVideoBuf.write('ftypisom', 4, 'latin1');
+    const bigVideo = bigVideoBuf.toString('base64');
     r = await req('POST', '/api/media', {
       token: nina.token,
       body: { kind: 'video', mimeType: 'video/mp4', dataBase64: bigVideo },
@@ -2011,7 +2049,7 @@ async function main() {
       && pageHtml.includes('class="pcover pcover-checker"')
       && pageHtml.includes('class="cover-ghost-mark" src="/logo.png?v=4"')
       && pageHtml.includes('class="pavatar-fallback"')
-      && pageHtml.includes('class="follow-btn" href="/u/evev25">Follow in Rivo app</a>')
+      && pageHtml.includes('class="follow-btn" href="/download">Follow in Rivo app</a>')
       && pageHtml.includes('class="pstats"')
       && pageHtml.includes('<b>1</b>Posts')
       && pageHtml.includes('Following') && pageHtml.includes('Followers')
@@ -2125,7 +2163,7 @@ async function main() {
 
     // Legacy token (no jti, tv matches) still works + legacy entry.
     const saraLegacyToken = jwt.sign(
-      { id: sara.user.id, username: 'sara', tv: 0 }, 'smoke-test-secret', { expiresIn: '1h' }
+      { id: sara.user.id, username: 'sara', tv: 0 }, 'smoke-test-secret-at-least-32-chars-long', { expiresIn: '1h' }
     );
     r = await req('GET', '/api/me', { token: saraLegacyToken });
     check('legacy token without jti still works', r.status === 200);
@@ -2239,7 +2277,7 @@ async function main() {
     });
     const saraSecondToken = r.data.token;
     const saraLegacy2 = jwt.sign(
-      { id: sara.user.id, username: 'sara', tv: 1 }, 'smoke-test-secret', { expiresIn: '1h' }
+      { id: sara.user.id, username: 'sara', tv: 1 }, 'smoke-test-secret-at-least-32-chars-long', { expiresIn: '1h' }
     );
     r = await req('GET', '/api/me', { token: saraLegacy2 });
     check('legacy token with current tv works before logout-all', r.status === 200);
@@ -2546,6 +2584,636 @@ async function main() {
       !r.data.ads.some((a) => a.id === adInactive.id));
     r = await req('DELETE', `/api/admin/ads/${adInactive.id}`, { token: boss.token });
     check('delete missing ad 404', r.status === 404);
+
+    // ---------- Security hardening regression tests ----------
+    // Startup guards: short JWT secret / production without DB fail.
+    {
+      const savedSecret = process.env.JWT_SECRET;
+      const savedNodeEnv = process.env.NODE_ENV;
+      delete process.env.ALLOW_DEV_SECRET;
+      process.env.JWT_SECRET = 'short';
+      await assert.rejects(() => createApp({ mailer }), /JWT_SECRET/);
+      check('short JWT_SECRET fails startup', true);
+      process.env.ALLOW_DEV_SECRET = '1';
+      const devApp = await createApp({ mailer });
+      await devApp.close();
+      check('ALLOW_DEV_SECRET=1 allows short secret for dev', true);
+      delete process.env.ALLOW_DEV_SECRET;
+      process.env.JWT_SECRET = savedSecret;
+      process.env.NODE_ENV = 'production';
+      await assert.rejects(() => createApp({ mailer }), /DATABASE_URL/);
+      check('production without DATABASE_URL fails startup', true);
+      process.env.NODE_ENV = savedNodeEnv;
+    }
+
+    // Reserved usernames.
+    for (const reserved of ['support', 'rivo', 'admin']) {
+      r = await req('POST', '/api/auth/register', {
+        body: {
+          name: 'X', username: reserved,
+          email: `${reserved}-zz@example.com`, password: 'password-12345',
+        },
+      });
+      check(`reserved username ${reserved} register 409`, r.status === 409);
+    }
+    r = await req('POST', '/api/auth/google', { body: { idToken: 'fake-token-reserved' } });
+    check('google signup cannot claim reserved username admin',
+      r.status === 201 && r.data.user.username !== 'admin');
+
+    // Admin protection: non-owner admins cannot touch owner/other admins.
+    const zzAdmin2 = await registerUser('zzadmin2');
+    await req('POST', `/api/admin/users/${plain.user.id}/admin`, {
+      token: boss.token, body: { isAdmin: true },
+    });
+    await req('POST', `/api/admin/users/${zzAdmin2.user.id}/admin`, {
+      token: boss.token, body: { isAdmin: true },
+    });
+    r = await req('POST', `/api/admin/users/${boss.user.id}/ban`, {
+      token: plain.token, body: { banned: true },
+    });
+    check('non-owner admin cannot ban env-admin owner', r.status === 403);
+    r = await req('DELETE', `/api/admin/users/${boss.user.id}`, { token: plain.token });
+    check('non-owner admin cannot delete env-admin owner', r.status === 403);
+    r = await req('POST', `/api/admin/users/${boss.user.id}/reset-password`, {
+      token: plain.token, body: {},
+    });
+    check('non-owner admin cannot reset env-admin owner', r.status === 403);
+    r = await req('POST', `/api/admin/users/${zzAdmin2.user.id}/ban`, {
+      token: plain.token, body: { banned: true },
+    });
+    check('non-owner admin cannot ban another admin', r.status === 403);
+    r = await req('POST', `/api/admin/users/${zzAdmin2.user.id}/admin`, {
+      token: plain.token, body: { isAdmin: false },
+    });
+    check('non-owner admin cannot demote another admin', r.status === 403);
+    r = await req('POST', `/api/admin/users/${boss.user.id}/reset-password`, {
+      token: boss.token, body: {},
+    });
+    check('env-admin cannot be password-reset by anyone via API', r.status === 403);
+    await req('POST', `/api/admin/users/${plain.user.id}/admin`, {
+      token: boss.token, body: { isAdmin: false },
+    });
+    await req('POST', `/api/admin/users/${zzAdmin2.user.id}/admin`, {
+      token: boss.token, body: { isAdmin: false },
+    });
+
+    // Code guessing: atomic claim caps parallel attempts at 5.
+    const zzCode = await registerUser('zzcode');
+    await req('POST', '/api/auth/forgot-password', { body: { email: 'zzcode@example.com' } });
+    const zzCodeValue = sentEmails[sentEmails.length - 1].code;
+    const zzWrongCode = zzCodeValue === '000000' ? '111111' : '000000';
+    await Promise.all(Array.from({ length: 10 }, () => req('POST', '/api/auth/reset-password', {
+      body: { email: 'zzcode@example.com', code: zzWrongCode, newPassword: 'zzcode-new-pass-1' },
+    })));
+    {
+      const { rows } = await db.query(
+        'SELECT attempts FROM password_resets WHERE user_id = $1', [zzCode.user.id]
+      );
+      check('parallel code guesses atomically capped at 5 attempts',
+        rows.length === 1 && Number(rows[0].attempts) === 5);
+    }
+    // Rolling failure limit across regenerations: 15 failures/hour
+    // locks even the correct code.
+    for (let cycle = 0; cycle < 2; cycle += 1) {
+      await db.query(
+        "UPDATE password_resets SET created_at = now() - interval '10 minutes' WHERE user_id = $1",
+        [zzCode.user.id]
+      ).catch(async () => {
+        await db.query(
+          'UPDATE password_resets SET created_at = $1 WHERE user_id = $2',
+          [new Date(Date.now() - 600000).toISOString(), zzCode.user.id]
+        );
+      });
+      await req('POST', '/api/auth/forgot-password', { body: { email: 'zzcode@example.com' } });
+      for (let i = 0; i < 5; i += 1) {
+        await req('POST', '/api/auth/reset-password', {
+          body: { email: 'zzcode@example.com', code: zzWrongCode, newPassword: 'zzcode-new-pass-1' },
+        });
+      }
+    }
+    await db.query(
+      'UPDATE password_resets SET created_at = $1 WHERE user_id = $2',
+      [new Date(Date.now() - 600000).toISOString(), zzCode.user.id]
+    );
+    await req('POST', '/api/auth/forgot-password', { body: { email: 'zzcode@example.com' } });
+    const zzFreshCode = sentEmails[sentEmails.length - 1].code;
+    r = await req('POST', '/api/auth/reset-password', {
+      body: { email: 'zzcode@example.com', code: zzFreshCode, newPassword: 'zzcode-new-pass-1' },
+    });
+    check('rolling 15 failures/hour locks even correct reset code', r.status === 400);
+
+    // Google login honours email two-step.
+    const zzGoogle = await registerUser('zzgoogle');
+    await req('PATCH', '/api/me/security', {
+      token: zzGoogle.token,
+      body: { twoStepEmail: true, password: zzGoogle.password },
+    });
+    r = await req('POST', '/api/auth/google', { body: { idToken: 'fake-token-zzgoogle' } });
+    check('google login with two-step returns challenge, no token',
+      r.status === 200 && r.data.twoStepRequired === true && !r.data.token);
+    const zzGoogleCode = sentEmails[sentEmails.length - 1].code;
+    r = await req('POST', '/api/auth/login/verify', {
+      body: { email: 'zzgoogle@example.com', code: zzGoogleCode },
+    });
+    check('google two-step code completes login', r.status === 200 && Boolean(r.data.token));
+
+    // Media sniffing / reel kind / admin music scope / ad image ref / quota.
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+      'base64'
+    );
+    r = await req('POST', '/api/media', {
+      token: boss.token,
+      body: { kind: 'video', mimeType: 'video/mp4', dataBase64: pngBytes.toString('base64') },
+    });
+    check('magic-byte mismatch upload rejected 400', r.status === 400);
+    r = await req('POST', '/api/media', {
+      token: boss.token,
+      body: { kind: 'image', mimeType: 'image/png', dataBase64: pngBytes.toString('base64') },
+    });
+    const zzImageMediaId = r.data.mediaId;
+    r = await req('POST', '/api/posts', {
+      token: boss.token,
+      body: { caption: 'zz reel image', mediaType: 'reel', mediaId: zzImageMediaId },
+    });
+    check('reel with image media rejected 400', r.status === 400);
+    r = await req('DELETE', `/api/admin/music/${ownTrack.id}`, { token: boss.token });
+    check('admin music delete cannot delete user-owned track', r.status === 404);
+    r = await req('GET', '/api/music', { token: nina.token });
+    check('user-owned track survives admin delete attempt',
+      r.data.tracks.some((t) => t.id === ownTrack.id));
+    r = await req('POST', '/api/admin/ads', {
+      token: boss.token,
+      body: {
+        title: 'ZZ Bad Image Ad', linkUrl: 'https://example.com/zz',
+        imageUrl: '/api/media/999999?t=whatever',
+      },
+    });
+    check('ad with nonexistent media image rejected 400', r.status === 400);
+    const zzQuota = await registerUser('zzquota');
+    await db.query(
+      `INSERT INTO media (owner_id, kind, mime_type, size_bytes, access_token, data)
+       VALUES ($1, 'video', 'video/mp4', $2, 'zzquota-token', decode('', 'base64'))`,
+      [zzQuota.user.id, 200 * 1024 * 1024]
+    );
+    r = await req('POST', '/api/media', {
+      token: zzQuota.token,
+      body: {
+        kind: 'video', mimeType: 'video/mp4',
+        dataBase64: Buffer.concat([
+          Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(32, 1),
+        ]).toString('base64'),
+      },
+    });
+    check('per-user media quota exceeded 413', r.status === 413 && r.data.code === 'QUOTA_EXCEEDED');
+    await db.query('DELETE FROM media WHERE owner_id = $1', [zzQuota.user.id]);
+
+    // Block enforcement across post/profile/stories/lists/mentions.
+    const zzBlkA = await registerUser('zzblka');
+    const zzBlkB = await registerUser('zzblkb');
+    const zzBlkPost = await makePost(zzBlkB.token, {
+      caption: 'zz block post', imageUrl: 'https://example.com/zzblk.jpg',
+    });
+    await req('POST', '/api/stories', {
+      token: zzBlkB.token,
+      body: { imageUrl: 'https://example.com/zzblk-story.jpg', caption: 'zz story' },
+    });
+    await req('POST', `/api/posts/${zzBlkPost.id}/like`, { token: zzBlkA.token });
+    await req('POST', `/api/posts/${zzBlkPost.id}/save`, { token: zzBlkA.token });
+    await req('POST', `/api/users/${zzBlkB.user.id}/follow`, { token: zzBlkA.token });
+    await req('POST', `/api/users/${zzBlkB.user.id}/block`, { token: zzBlkA.token });
+    r = await req('GET', `/api/posts/${zzBlkPost.id}`, { token: zzBlkA.token });
+    check('blocked author direct post fetch 404', r.status === 404);
+    r = await req('GET', `/api/users/${zzBlkB.user.id}/posts`, { token: zzBlkA.token });
+    check('blocked author user posts empty', r.data.posts.length === 0);
+    r = await req('GET', '/api/me/liked-posts', { token: zzBlkA.token });
+    check('liked-posts hides blocked author', !r.data.posts.some((p) => p.id === zzBlkPost.id));
+    r = await req('GET', '/api/me/saved-posts', { token: zzBlkA.token });
+    check('saved-posts hides blocked author', !r.data.posts.some((p) => p.id === zzBlkPost.id));
+    for (const [method, path, body] of [
+      ['POST', `/api/posts/${zzBlkPost.id}/like`, {}],
+      ['POST', `/api/posts/${zzBlkPost.id}/view`, {}],
+      ['POST', `/api/posts/${zzBlkPost.id}/save`, {}],
+      ['POST', `/api/posts/${zzBlkPost.id}/comments`, { text: 'zz' }],
+      ['GET', `/api/posts/${zzBlkPost.id}/comments`, undefined],
+    ]) {
+      r = await req(method, path, { token: zzBlkA.token, body });
+      check(`blocked author ${method} ${path.split('/').pop()} 404`, r.status === 404);
+    }
+    r = await req('GET', '/api/users/zzblkb', { token: zzBlkA.token });
+    check('blocked profile 404', r.status === 404);
+    r = await req('GET', `/api/users/${zzBlkB.user.id}/followers`, { token: zzBlkA.token });
+    check('blocked follower list 404', r.status === 404);
+    r = await req('GET', `/api/users/${zzBlkB.user.id}/stories`, { token: zzBlkA.token });
+    check('blocked user stories empty', r.data.stories.length === 0);
+    await makePost(zzBlkB.token, {
+      caption: 'hi @zzblka', imageUrl: 'https://example.com/zzmention.jpg',
+    });
+    r = await req('GET', '/api/notifications', { token: zzBlkA.token });
+    check('mention across block does not notify',
+      !r.data.notifications.some((n) => n.type === 'mention' && n.actor.username === 'zzblkb'));
+
+    // Report requires post visibility; posts_count is viewer-visible only.
+    const zzPriv = await registerUser('zzpriv');
+    const zzPrivPost = await makePost(zzPriv.token, {
+      caption: 'zz private', imageUrl: 'https://example.com/zzpriv.jpg', privacy: 'private',
+    });
+    await makePost(zzPriv.token, {
+      caption: 'zz public', imageUrl: 'https://example.com/zzpub.jpg',
+    });
+    r = await req('POST', '/api/reports', {
+      token: zzBlkA.token,
+      body: { targetType: 'post', targetId: zzPrivPost.id, reason: 'spam' },
+    });
+    check('report invisible private post 404', r.status === 404);
+    r = await req('GET', '/api/users/zzpriv', { token: zzBlkA.token });
+    check('profile postsCount counts visible only for stranger',
+      r.data.user.postsCount === 1);
+    r = await req('GET', '/api/users/zzpriv', { token: zzPriv.token });
+    check('profile postsCount counts all for author', r.data.user.postsCount === 2);
+
+    // Banned users hidden + cannot be followed/messaged/group-added.
+    const zzBan = await registerUser('zzban');
+    await makePost(zzBan.token, {
+      caption: 'zzbanpost unique', imageUrl: 'https://example.com/zzban.jpg',
+    });
+    await req('POST', `/api/admin/users/${zzBan.user.id}/ban`, {
+      token: boss.token, body: { banned: true },
+    });
+    r = await req('GET', '/api/users/search?q=zzban', { token: zzBlkA.token });
+    check('banned hidden from user search', !r.data.users.some((u) => u.username === 'zzban'));
+    r = await req('GET', '/api/search?q=zzbanpost', { token: zzBlkA.token });
+    check('banned hidden from post search', r.data.posts.length === 0);
+    r = await req('GET', '/api/users/zzban', { token: zzBlkA.token });
+    check('banned profile 404', r.status === 404);
+    r = await req('GET', '/api/suggestions?limit=50', { token: zzBlkA.token });
+    check('banned hidden from suggestions',
+      !r.data.suggestions.some((u) => u.username === 'zzban'));
+    r = await req('POST', `/api/users/${zzBan.user.id}/follow`, { token: zzBlkA.token });
+    check('banned cannot be followed 404', r.status === 404);
+    r = await req('POST', '/api/messages', {
+      token: zzBlkA.token, body: { recipientId: zzBan.user.id, text: 'hi' },
+    });
+    check('banned cannot be messaged 404', r.status === 404);
+    r = await req('POST', '/api/groups', {
+      token: zzBlkA.token, body: { name: 'ZZ Ban Group', memberIds: [zzBan.user.id] },
+    });
+    check('banned cannot be group-added 400', r.status === 400);
+    await req('POST', `/api/admin/users/${zzBan.user.id}/ban`, {
+      token: boss.token, body: { banned: false },
+    });
+
+    // Groups: creator-only add, blocked add, 256 cap.
+    const zzGa = await registerUser('zzga');
+    const zzGb = await registerUser('zzgb');
+    const zzGc = await registerUser('zzgc');
+    r = await req('POST', '/api/groups', {
+      token: zzGa.token, body: { name: 'ZZ Group', memberIds: [zzGb.user.id] },
+    });
+    const zzGroupId = r.data.group.id;
+    r = await req('POST', `/api/groups/${zzGroupId}/members`, {
+      token: zzGb.token, body: { memberIds: [zzGc.user.id] },
+    });
+    check('non-creator member cannot add to group 403', r.status === 403);
+    await req('POST', `/api/users/${zzGc.user.id}/block`, { token: zzGa.token });
+    r = await req('POST', `/api/groups/${zzGroupId}/members`, {
+      token: zzGa.token, body: { memberIds: [zzGc.user.id] },
+    });
+    check('creator cannot add blocked user 400', r.status === 400);
+    await req('DELETE', `/api/users/${zzGc.user.id}/block`, { token: zzGa.token });
+    r = await req('POST', `/api/groups/${zzGroupId}/members`, {
+      token: zzGa.token, body: { memberIds: [zzGc.user.id] },
+    });
+    check('creator can add member', r.status === 200 && r.data.group.memberCount === 3);
+    {
+      const values = [];
+      const params = [];
+      for (let i = 0; i < 260; i += 1) {
+        params.push(`Cap ${i}`, `zzcap${i}`, `zzcap${i}@example.com`);
+        values.push(`($${params.length - 2}, $${params.length - 1}, $${params.length})`);
+      }
+      const inserted = await db.query(
+        `INSERT INTO users (name, username, email) VALUES ${values.join(', ')} RETURNING id`,
+        params
+      );
+      const capIds = inserted.rows.map((row) => Number(row.id));
+      const grp = await db.query(
+        'INSERT INTO groups (name, created_by) VALUES ($1, $2) RETURNING id',
+        ['ZZ Cap Group', zzGa.user.id]
+      );
+      const capGroupId = Number(grp.rows[0].id);
+      const memberIds = [zzGa.user.id, ...capIds.slice(0, 255)];
+      const mValues = memberIds.map((id) => `(${capGroupId}, ${id})`).join(', ');
+      await db.query(`INSERT INTO group_members (group_id, user_id) VALUES ${mValues}`);
+      r = await req('POST', `/api/groups/${capGroupId}/members`, {
+        token: zzGa.token, body: { memberIds: [capIds[259]] },
+      });
+      check('group member cap 256 enforced 400', r.status === 400);
+    }
+
+    // Sessions: logout endpoint + revoke disconnects sockets.
+    const zzSes = await registerUser('zzses');
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'zzses@example.com', password: zzSes.password },
+    });
+    const zzSesToken2 = r.data.token;
+    const zzSesSocket = ioClient(base, {
+      auth: { token: zzSesToken2 }, transports: ['websocket'], reconnection: false,
+    });
+    await new Promise((resolve, reject) => {
+      zzSesSocket.on('connect', resolve); zzSesSocket.on('connect_error', reject);
+    });
+    const zzSesDisconnected = waitEvent(zzSesSocket, 'disconnect', 4000)
+      .then(() => true).catch(() => false);
+    await req('POST', '/api/me/sessions/logout-others', { token: zzSes.token, body: {} });
+    check('logout-others disconnects other session socket', await zzSesDisconnected);
+    r = await req('GET', '/api/me', { token: zzSesToken2 });
+    check('logout-others revokes other session token', r.status === 401);
+    r = await req('POST', '/api/auth/logout', { token: zzSes.token, body: {} });
+    check('POST /api/auth/logout ok', r.status === 200 && r.data.ok === true);
+    r = await req('GET', '/api/me', { token: zzSes.token });
+    check('logged-out token rejected', r.status === 401);
+    zzSesSocket.close();
+
+    // Payments: trxid normalization, one pending, atomic review, settings.
+    const zzPay1 = await registerUser('zzpay1');
+    const zzPay2 = await registerUser('zzpay2');
+    r = await req('POST', '/api/subscription/request', {
+      token: zzPay1.token,
+      body: { method: 'binance', trxid: ' zztrx123 ', sender: 'ZZSender1', months: 1 },
+    });
+    check('payment trxid normalized trim+upper',
+      r.status === 201 && r.data.request.trxid === 'ZZTRX123');
+    const zzPayId = r.data.request.id;
+    r = await req('POST', '/api/subscription/request', {
+      token: zzPay2.token,
+      body: { method: 'binance', trxid: 'ZZTRX123', sender: 'ZZSender2', months: 1 },
+    });
+    check('duplicate normalized trxid 409', r.status === 409);
+    r = await req('POST', '/api/subscription/request', {
+      token: zzPay1.token,
+      body: { method: 'binance', trxid: 'ZZTRX999', sender: 'ZZSender1', months: 1 },
+    });
+    check('second pending payment 409', r.status === 409);
+    r = await req('POST', `/api/admin/payments/${zzPayId}/approve`, {
+      token: boss.token, body: {},
+    });
+    check('admin approves payment', r.status === 200);
+    r = await req('POST', `/api/admin/payments/${zzPayId}/approve`, {
+      token: boss.token, body: {},
+    });
+    check('re-approve reviewed payment 409', r.status === 409);
+    r = await req('PATCH', '/api/admin/settings', {
+      token: boss.token, body: { subscriptionPrice: 0 },
+    });
+    check('settings price zero rejected 400', r.status === 400);
+    r = await req('PATCH', '/api/admin/settings', {
+      token: boss.token, body: { apkUrl: 'http://example.com/rivo.apk' },
+    });
+    check('settings apkUrl http rejected 400', r.status === 400);
+
+    // Counter dedupe: views + ad impressions.
+    const zzViewPost = await makePost(zzGa.token, {
+      caption: 'zz view post', imageUrl: 'https://example.com/zzview.jpg',
+    });
+    r = await req('POST', `/api/posts/${zzViewPost.id}/view`, { token: zzGb.token, body: {} });
+    check('first view counted', r.data.viewsCount === 1 && r.data.counted === true);
+    r = await req('POST', `/api/posts/${zzViewPost.id}/view`, { token: zzGb.token, body: {} });
+    check('same-day repeat view deduped', r.data.viewsCount === 1 && r.data.counted === false);
+    r = await req('POST', '/api/admin/ads', {
+      token: boss.token,
+      body: { title: 'ZZ Dedupe Ad', linkUrl: 'https://example.com/zzad' },
+    });
+    const zzAd = r.data.ad;
+    await req('POST', `/api/ads/${zzAd.id}/impression`, { token: zzGb.token, body: {} });
+    r = await req('POST', `/api/ads/${zzAd.id}/impression`, { token: zzGb.token, body: {} });
+    check('ad impression deduped per user per day', r.data.counted === false);
+    r = await req('GET', '/api/admin/ads?limit=1&offset=0', { token: boss.token });
+    check('admin ads list limit/offset + total',
+      r.data.ads.length === 1 && r.data.limit === 1 && r.data.total >= 1);
+    r = await req('GET', '/api/admin/music?limit=1&offset=1', { token: boss.token });
+    check('admin music list limit/offset + total',
+      r.data.limit === 1 && r.data.offset === 1 && 'total' in r.data);
+    {
+      const { rows } = await db.query('SELECT impressions, updated_at, created_at FROM ads WHERE id = $1', [zzAd.id]);
+      check('ad impression counted once, updated_at untouched',
+        Number(rows[0].impressions) === 1
+        && new Date(rows[0].updated_at).getTime() === new Date(rows[0].created_at).getTime());
+    }
+
+    // Pagination + mark-read caps.
+    const zzMsgA = await registerUser('zzmsga');
+    const zzMsgB = await registerUser('zzmsgb');
+    for (const text of ['zz one', 'zz two', 'zz three']) {
+      await req('POST', '/api/messages', {
+        token: zzMsgA.token, body: { recipientId: zzMsgB.user.id, text },
+      });
+    }
+    r = await req('GET', `/api/messages/${zzMsgA.user.id}?limit=1&offset=1`, { token: zzMsgB.token });
+    check('messages limit/offset page', r.data.messages.length === 1
+      && r.data.messages[0].text === 'zz two');
+    r = await req('GET', '/api/messages/unread-count', { token: zzMsgB.token });
+    check('mark-read only up to max returned id (newest still unread)',
+      r.data.unreadCount === 1);
+    r = await req('GET', '/api/notifications?limit=1&offset=1', { token: zzMsgB.token });
+    check('notifications limit/offset page', r.data.notifications.length === 1
+      && r.data.limit === 1 && r.data.offset === 1);
+    const zzCommentPost = await makePost(zzMsgA.token, {
+      caption: 'zz comments', imageUrl: 'https://example.com/zzc.jpg',
+    });
+    for (const text of ['c1', 'c2', 'c3']) {
+      await req('POST', `/api/posts/${zzCommentPost.id}/comments`, {
+        token: zzMsgB.token, body: { text },
+      });
+    }
+    r = await req('GET', `/api/posts/${zzCommentPost.id}/comments?limit=2&offset=1`, {
+      token: zzMsgA.token,
+    });
+    check('comments limit/offset page', r.data.comments.length === 2
+      && r.data.comments[0].text === 'c2');
+    const zzCursor = r.data.comments[0].id;
+    r = await req('GET', `/api/posts/${zzCommentPost.id}/comments?cursor=${zzCursor}`, {
+      token: zzMsgA.token,
+    });
+    check('comments cursor page', r.data.comments.length === 1
+      && r.data.comments[0].text === 'c3');
+    await req('POST', `/api/groups/${zzGroupId}/messages`, {
+      token: zzGa.token, body: { text: 'zz group one' },
+    });
+    await req('POST', `/api/groups/${zzGroupId}/messages`, {
+      token: zzGa.token, body: { text: 'zz group two' },
+    });
+    r = await req('GET', `/api/groups/${zzGroupId}/messages?limit=1`, { token: zzGb.token });
+    check('group messages limit page', r.data.messages.length === 1
+      && r.data.messages[0].text === 'zz group two');
+
+    // Socket typing block + rate limits.
+    const zzRateA = await registerUser('zzratea');
+    const zzRateB = await registerUser('zzrateb');
+    const zzSockA = ioClient(base, { auth: { token: zzRateA.token }, transports: ['websocket'] });
+    const zzSockB = ioClient(base, { auth: { token: zzRateB.token }, transports: ['websocket'] });
+    await Promise.all([zzSockA, zzSockB].map((sock) => new Promise((resolve, reject) => {
+      sock.on('connect', resolve); sock.on('connect_error', reject);
+    })));
+    let zzTypingCount = 0;
+    zzSockB.on('typing:start', () => { zzTypingCount += 1; });
+    for (let i = 0; i < 30; i += 1) {
+      zzSockA.emit('typing:start', { recipientId: zzRateB.user.id });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    check('socket typing rate limited (<=22 of 30 relayed)',
+      zzTypingCount > 0 && zzTypingCount <= 22);
+    await req('POST', `/api/users/${zzRateB.user.id}/block`, { token: zzRateA.token });
+    zzTypingCount = 0;
+    zzSockB.emit('typing:start', { recipientId: zzRateA.user.id });
+    let zzTypingToA = 0;
+    zzSockA.on('typing:start', () => { zzTypingToA += 1; });
+    zzSockB.emit('typing:start', { recipientId: zzRateA.user.id });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    check('typing across block not relayed', zzTypingToA === 0);
+    await req('DELETE', `/api/users/${zzRateB.user.id}/block`, { token: zzRateA.token });
+    {
+      const acks = await Promise.all(Array.from({ length: 35 }, (_, i) => (
+        emitAck(zzSockA, 'message:send', { recipientId: zzRateB.user.id, text: `zz rate ${i}` })
+      )));
+      check('socket message rate limited', acks.some((a) => a && a.ok === false));
+    }
+    zzSockA.close();
+    zzSockB.close();
+
+    // Caller-busy invite leaves no callee history row.
+    const zzCallA = await registerUser('zzcalla');
+    const zzCallB = await registerUser('zzcallb');
+    const zzCallC = await registerUser('zzcallc');
+    const zzCallSockA = ioClient(base, { auth: { token: zzCallA.token }, transports: ['websocket'] });
+    const zzCallSockB = ioClient(base, { auth: { token: zzCallB.token }, transports: ['websocket'] });
+    const zzCallSockC = ioClient(base, { auth: { token: zzCallC.token }, transports: ['websocket'] });
+    await Promise.all([zzCallSockA, zzCallSockB, zzCallSockC].map((sock) => (
+      new Promise((resolve, reject) => {
+        sock.on('connect', resolve); sock.on('connect_error', reject);
+      })
+    )));
+    let zzAck = await emitAck(zzCallSockA, 'call:invite', { toUserId: zzCallB.user.id, kind: 'voice' });
+    check('zz call invite ringing', zzAck.ok === true);
+    const zzRingingCallId = zzAck.callId;
+    zzAck = await emitAck(zzCallSockA, 'call:invite', { toUserId: zzCallC.user.id, kind: 'voice' });
+    check('caller-busy invite refused BUSY', zzAck.ok === false && zzAck.code === 'BUSY');
+    r = await req('GET', '/api/calls', { token: zzCallC.token });
+    check('caller-busy invite leaves no callee history row',
+      !r.data.calls.some((c) => c.callerId === zzCallA.user.id));
+    await emitAck(zzCallSockA, 'call:end', { callId: zzRingingCallId });
+    zzCallSockA.close();
+    zzCallSockB.close();
+    zzCallSockC.close();
+
+    // Maintenance: expired stories, orphan media, stale calls.
+    await db.query(
+      `INSERT INTO stories (user_id, image_url, caption, expires_at)
+       VALUES ($1, 'https://example.com/old.jpg', 'zz expired', $2)`,
+      [zzGa.user.id, new Date(Date.now() - 3600000).toISOString()]
+    );
+    const zzOrphan = await db.query(
+      `INSERT INTO media (owner_id, kind, mime_type, size_bytes, access_token, data, created_at)
+       VALUES ($1, 'video', 'video/mp4', 4, 'zz-orphan-token', decode('', 'base64'), $2)
+       RETURNING id`,
+      [zzGa.user.id, new Date(Date.now() - 8 * 24 * 3600000).toISOString()]
+    );
+    const zzStaleCall = await db.query(
+      `INSERT INTO calls (caller_id, callee_id, kind, status)
+       VALUES ($1, $2, 'voice', 'ringing') RETURNING id`,
+      [zzGa.user.id, zzGb.user.id]
+    );
+    await maintenance({ staleCalls: true });
+    {
+      const storyRows = await db.query(
+        "SELECT id FROM stories WHERE caption = 'zz expired'"
+      );
+      const mediaRows = await db.query(
+        'SELECT id FROM media WHERE id = $1', [zzOrphan.rows[0].id]
+      );
+      const callRows = await db.query(
+        'SELECT status FROM calls WHERE id = $1', [zzStaleCall.rows[0].id]
+      );
+      check('maintenance deletes expired stories + orphan media, ends stale calls',
+        storyRows.rows.length === 0 && mediaRows.rows.length === 0
+        && callRows.rows[0].status === 'missed');
+    }
+
+    // Ringing timeout on a second app instance (short override).
+    {
+      const ringApp = await createApp({ mailer, ringTimeoutMs: 300 });
+      await new Promise((resolve) => ringApp.server.listen(0, resolve));
+      const ringBase = `http://127.0.0.1:${ringApp.server.address().port}`;
+      const ringReq = async (method, path, body) => {
+        const res = await fetch(`${ringBase}${path}`, {
+          method,
+          headers: { 'Content-Type': 'application/json' },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        return { status: res.status, data: await res.json().catch(() => ({})) };
+      };
+      const ringA = await ringReq('POST', '/api/auth/register', {
+        name: 'Ring A', username: 'ringa', email: 'ringa@example.com', password: 'ringa-password-1',
+      });
+      const ringB = await ringReq('POST', '/api/auth/register', {
+        name: 'Ring B', username: 'ringb', email: 'ringb@example.com', password: 'ringb-password-1',
+      });
+      const ringSockA = ioClient(ringBase, {
+        auth: { token: ringA.data.token }, transports: ['websocket'],
+      });
+      const ringSockB = ioClient(ringBase, {
+        auth: { token: ringB.data.token }, transports: ['websocket'],
+      });
+      await Promise.all([ringSockA, ringSockB].map((sock) => new Promise((resolve, reject) => {
+        sock.on('connect', resolve); sock.on('connect_error', reject);
+      })));
+      const missedPromise = waitEvent(ringSockA, 'call:missed', 5000);
+      const ringAck = await emitAck(ringSockA, 'call:invite', {
+        toUserId: ringB.data.user.id, kind: 'voice',
+      });
+      check('ring-timeout app invite ringing', ringAck.ok === true);
+      const missed = await missedPromise;
+      check('ringing timeout -> call:missed', missed.callId === ringAck.callId);
+      ringSockA.close();
+      ringSockB.close();
+      await ringApp.close();
+    }
+
+    // Website + validation caps.
+    {
+      const rawPrivacy = await fetch(`${base}/privacy`);
+      const privacyHtml = await rawPrivacy.text();
+      check('privacy discloses ads + impression/click counting',
+        privacyHtml.includes('Ads') && privacyHtml.includes('impression')
+        && privacyHtml.includes('click'));
+      const rawHome = await fetch(`${base}/`);
+      const homeHtml = await rawHome.text();
+      check('website scroll-margin + 320px nav CSS',
+        homeHtml.includes('scroll-margin-top') && homeHtml.includes('max-width: 400px'));
+      const rawFavicon = await fetch(`${base}/favicon.ico`);
+      await rawFavicon.arrayBuffer();
+      const rawLogo = await fetch(`${base}/logo.png`);
+      await rawLogo.arrayBuffer();
+      check('/favicon.ico route matches logo availability',
+        rawFavicon.status === rawLogo.status);
+    }
+    r = await req('POST', '/api/posts', {
+      token: zzGa.token,
+      body: { caption: 'zz http', imageUrl: 'http://example.com/zz.jpg' },
+    });
+    check('http (non-https) image URL rejected 400', r.status === 400);
+    r = await req('GET', '/api/posts/2147483648', { token: zzGa.token });
+    check('parseId cap rejects >int32 id 400', r.status === 400);
+    r = await req('POST', '/api/auth/register', {
+      body: {
+        name: 'Long', username: 'zzlongemail',
+        email: `${'a'.repeat(250)}@example.com`, password: 'password-12345',
+      },
+    });
+    check('email over 254 chars rejected 400', r.status === 400);
+    r = await req('GET', `/api/search?q=${'z'.repeat(500)}`, { token: zzGa.token });
+    check('search q capped at 100 chars (still 200)', r.status === 200);
+
 
     console.log(`\n[smoke] ALL ${passed} CHECKS PASSED`);
   } finally {
