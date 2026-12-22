@@ -56,9 +56,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 26,
-  latestVersionName: '4.3',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v4.3/rivo.apk',
+  latestVersionCode: 27,
+  latestVersionName: '4.4',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v4.4/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
 };
