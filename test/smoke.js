@@ -1595,10 +1595,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 16, name 3.3, apkUrl GitHub release v3.3)',
-      r.status === 200 && r.data.latestVersionCode === 16
-      && r.data.latestVersionName === '3.3'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v3.3/rivo.apk'
+    check('app-version defaults (code 17, name 3.4, apkUrl GitHub release v3.4)',
+      r.status === 200 && r.data.latestVersionCode === 17
+      && r.data.latestVersionName === '3.4'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v3.4/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price $0.99 USD, not verified, no pending',
@@ -2009,7 +2009,7 @@ async function main() {
     check('public profile is reference-style card (checker cover, avatar, follow, stats)',
       pageHtml.includes('class="pcard"')
       && pageHtml.includes('class="pcover pcover-checker"')
-      && pageHtml.includes('class="cover-ghost-mark" src="/logo.png?v=3"')
+      && pageHtml.includes('class="cover-ghost-mark" src="/logo.png?v=4"')
       && pageHtml.includes('class="pavatar-fallback"')
       && pageHtml.includes('class="follow-btn" href="/u/evev25">Follow in Rivo app</a>')
       && pageHtml.includes('class="pstats"')
@@ -2018,7 +2018,7 @@ async function main() {
       && pageHtml.includes('Open in Rivo app')
       && pageHtml.includes('href="/download">Download Rivo</a>')
       && pageHtml.includes('body class="profile-page"')
-      && pageHtml.includes('class="brand" href="/"><img src="/logo.png?v=3"'));
+      && pageHtml.includes('class="brand" href="/"><img src="/logo.png?v=4"'));
     check('public profile has theme toggle + pre-paint site.js',
       pageHtml.includes('data-theme-toggle')
       && pageHtml.includes('<script src="/site.js?v=2"></script>')
@@ -2054,7 +2054,7 @@ async function main() {
       && pageHtml.includes('data-tab="music"') && pageHtml.includes('data-tab="ads"')
       && pageHtml.includes('id="tab-ads"') && pageHtml.includes('data-tab="settings"')
       && pageHtml.includes("prefs = { mode: 'dark', accent: 'green'")
-      && pageHtml.includes('src="/logo.png?v=3"')
+      && pageHtml.includes('src="/logo.png?v=4"')
       && pageHtml.includes('/fonts/Inter-ExtraBold.woff2')
       && pageHtml.includes("@font-face"));
 
