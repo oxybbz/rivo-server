@@ -56,9 +56,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 22,
-  latestVersionName: '3.9',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v3.9/rivo.apk',
+  latestVersionCode: 23,
+  latestVersionName: '4.0',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v4.0/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
 };
@@ -3733,33 +3733,119 @@ async function createApp(options = {}) {
     return res.json({ posts: rows.map(publicPost), limit, offset });
   }));
 
-  // Search posts by caption (privacy + blocks enforced) alongside the
-  // existing user search. NOTE: must stay above /api/posts/:id.
+  // Search users + posts by caption/hashtag/author (privacy + blocks
+  // enforced). type=top|users|videos|photos picks the result tab.
+  // NOTE: must stay above /api/posts/:id.
   app.get('/api/search', auth, wrap(async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 100) : '';
-    if (!q) return res.json({ users: [], posts: [] });
-    const like = `%${q.replace(/[%_\\]/g, '\\$&')}%`;
-    const userSql = `${profileSelect.replaceAll('$ME', '$3')}
-      WHERE u.id <> $3 AND (u.username ILIKE $1 OR u.name ILIKE $2)
-        AND COALESCE(u.banned, false) = false
-        AND u.id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $3)
-        AND u.id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $3)
-      ORDER BY u.username ASC LIMIT 30`;
-    const users = await query(userSql, [like, like, req.userId]);
-    const { limit, offset } = pagination(req);
-    const postSql = `${postSelect.replaceAll('$ME', '$2')}
-      WHERE p.caption ILIKE $1
-        AND ${postVisibleSql('$2')}
-        AND ${postNotBlockedSql('$2')}
-        AND (COALESCE(u.banned, false) = false OR p.user_id = $2)
-      ORDER BY p.created_at DESC, p.id DESC LIMIT $3 OFFSET $4`;
-    const posts = await query(postSql, [like, req.userId, limit, offset]);
+    const type = ['users', 'videos', 'photos'].includes(req.query.type) ? req.query.type : 'top';
+    if (!q) return res.json({ users: [], posts: [], type });
+    const escLike = (v) => `%${v.replace(/[%_\\]/g, '\\$&')}%`;
+    const like = escLike(q);
+    let users = { rows: [] };
+    if (type === 'top' || type === 'users') {
+      const userSql = `${profileSelect.replaceAll('$ME', '$3')}
+        WHERE u.id <> $3 AND (u.username ILIKE $1 OR u.name ILIKE $2)
+          AND COALESCE(u.banned, false) = false
+          AND u.id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $3)
+          AND u.id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $3)
+        ORDER BY u.username ASC LIMIT ${type === 'users' ? 30 : 10}`;
+      users = await query(userSql, [like, like, req.userId]);
+    }
+    let posts = { rows: [] };
+    const { limit, offset } = pagination(req, type === 'top' ? 20 : 30);
+    if (type !== 'users') {
+      // Every word must match the caption or the author, so
+      // "bangla phonk" and "#phonk" both narrow properly.
+      const terms = q.split(/\s+/).filter(Boolean).slice(0, 5);
+      const params = [req.userId];
+      const termSql = terms.map((term) => {
+        params.push(escLike(term));
+        const ph = `$${params.length}`;
+        return `(p.caption ILIKE ${ph} OR u.username ILIKE ${ph} OR u.name ILIKE ${ph})`;
+      }).join(' AND ');
+      const kindSql = type === 'videos' ? "AND p.media_type = 'reel'"
+        : type === 'photos' ? "AND COALESCE(p.media_type, 'image') <> 'reel'" : '';
+      params.push(limit, offset);
+      const postSql = `${postSelect.replaceAll('$ME', '$1')}
+        WHERE ${termSql} ${kindSql}
+          AND ${postVisibleSql('$1')}
+          AND ${postNotBlockedSql('$1')}
+          AND (COALESCE(u.banned, false) = false OR p.user_id = $1)
+        ORDER BY p.created_at DESC, p.id DESC
+        LIMIT $${params.length - 1} OFFSET $${params.length}`;
+      posts = await query(postSql, params);
+    }
     return res.json({
       users: users.rows.map((r) => publicUser(r)),
       posts: posts.rows.map(publicPost),
+      type,
       limit,
       offset,
     });
+  }));
+
+  // "You may like" search suggestions from REAL data only: hashtags and
+  // repeated words from public posts (never private/followers-only,
+  // banned or blocked authors), plus popular real users. Nothing is
+  // invented — with little data the list is simply shorter. ?seed=N
+  // rotates the window so Refresh shows the next real items.
+  app.get('/api/search/suggestions', auth, wrap(async (req, res) => {
+    const seed = Math.abs(parseInt(req.query.seed, 10) || 0) % 1000;
+    const { rows } = await query(
+      `SELECT p.caption FROM posts p
+       JOIN users u ON u.id = p.user_id
+       WHERE COALESCE(p.privacy, 'public') = 'public'
+         AND COALESCE(u.banned, false) = false
+         AND p.caption IS NOT NULL AND p.caption <> ''
+         AND p.user_id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $1)
+         AND p.user_id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $1)
+       ORDER BY p.created_at DESC, p.id DESC LIMIT 500`,
+      [req.userId]
+    );
+    const STOP = new Set(('the and for you your with this that from have has are was were will would can cant dont ' +
+      'ami tumi amar tomar ache hobe kore kori koro na ki ke ka ekta ekhon ajke kalke valo bhalo ' +
+      'আমি তুমি আমার তোমার আছে হবে করে করি না কি কে একটা এখন আজকে কালকে ভালো').split(' '));
+    const tagCounts = new Map();
+    const wordCounts = new Map();
+    for (const row of rows) {
+      const caption = String(row.caption || '');
+      const tags = new Set();
+      for (const m of caption.matchAll(/#([\p{L}\p{N}_]{2,40})/gu)) {
+        tags.add(`#${m[1].toLowerCase()}`);
+      }
+      for (const tag of tags) tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+      const words = new Set();
+      for (const m of caption.toLowerCase().matchAll(/[\p{L}\p{N}]{3,30}/gu)) {
+        const w = m[0];
+        if (!STOP.has(w) && !/^\d+$/.test(w)) words.add(w);
+      }
+      for (const w of words) wordCounts.set(w, (wordCounts.get(w) || 0) + 1);
+    }
+    const byCount = (a, b) => b.count - a.count || a.text.localeCompare(b.text);
+    const pool = [
+      ...[...tagCounts].map(([text, count]) => ({ type: 'hashtag', text, count })),
+      ...[...wordCounts].filter(([, count]) => count >= 2)
+        .map(([text, count]) => ({ type: 'term', text, count })),
+    ].sort(byCount);
+    const rotateTake = (arr, take, step) => {
+      if (!arr.length) return [];
+      const start = (seed * step) % arr.length;
+      const out = [];
+      for (let i = 0; i < Math.min(take, arr.length); i += 1) {
+        out.push(arr[(start + i) % arr.length]);
+      }
+      return out;
+    };
+    const suggestions = rotateTake(pool, 8, 8);
+    const userSql = `${profileSelect.replaceAll('$ME', '$1')}
+      WHERE u.id <> $1 AND COALESCE(u.banned, false) = false
+        AND u.id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $1)
+        AND u.id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $1)
+      ORDER BY followers_count DESC, u.created_at DESC, u.id DESC LIMIT 12`;
+    const pop = await query(userSql, [req.userId]);
+    const users = rotateTake(pop.rows.map((r) => publicUser(r)), 3, 3);
+    return res.json({ ok: true, suggestions, users });
   }));
 
   app.get('/api/users/:id/posts', auth, wrap(async (req, res) => {
