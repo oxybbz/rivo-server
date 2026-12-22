@@ -1631,10 +1631,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 22, name 3.9, apkUrl GitHub release v3.9)',
-      r.status === 200 && r.data.latestVersionCode === 22
-      && r.data.latestVersionName === '3.9'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v3.9/rivo.apk'
+    check('app-version defaults (code 23, name 4.0, apkUrl GitHub release v4.0)',
+      r.status === 200 && r.data.latestVersionCode === 23
+      && r.data.latestVersionName === '4.0'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v4.0/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price $0.99 USD, not verified, no pending',
@@ -3213,6 +3213,56 @@ async function main() {
     check('email over 254 chars rejected 400', r.status === 400);
     r = await req('GET', `/api/search?q=${'z'.repeat(500)}`, { token: zzGa.token });
     check('search q capped at 100 chars (still 200)', r.status === 200);
+
+
+    // v4.0 search tabs + real-data suggestions.
+    const zzSrchA = await registerUser('zzsrcha');
+    const zzSrchB = await registerUser('zzsrchb');
+    const zzSrchC = await registerUser('zzsrchc');
+    await makePost(zzSrchA.token, {
+      caption: 'zzalpha morning #zztrend', imageUrl: 'https://example.com/zzsrch1.jpg',
+    });
+    const zzSrchReel = await makePost(zzSrchA.token, {
+      caption: 'zzalpha evening #zztrend', mediaType: 'reel',
+      videoUrl: 'https://example.com/zzsrch.mp4',
+    });
+    await makePost(zzSrchA.token, {
+      caption: 'zzsecretword #zzprivtag', imageUrl: 'https://example.com/zzsrch2.jpg',
+      privacy: 'private',
+    });
+    await makePost(zzSrchC.token, {
+      caption: 'zzblockedword #zzblockedtag', imageUrl: 'https://example.com/zzsrch3.jpg',
+    });
+    r = await req('GET', '/api/search?q=%23zztrend&type=videos', { token: zzSrchB.token });
+    check('search hashtag videos tab returns reel only',
+      r.data.posts.some((p) => p.id === zzSrchReel.id)
+      && r.data.posts.every((p) => p.mediaType === 'reel'));
+    r = await req('GET', '/api/search?q=zzalpha&type=photos', { token: zzSrchB.token });
+    check('search photos tab returns images only',
+      r.data.posts.length >= 1 && r.data.posts.every((p) => p.mediaType !== 'reel'));
+    r = await req('GET', '/api/search?q=zzalpha%20morning', { token: zzSrchB.token });
+    check('search multi-word narrows by every term',
+      r.data.posts.length === 1 && r.data.posts[0].caption.includes('morning'));
+    r = await req('GET', '/api/search?q=zzsrcha&type=users', { token: zzSrchB.token });
+    check('search users tab finds user, no posts',
+      r.data.users.some((u) => u.username === 'zzsrcha') && r.data.posts.length === 0);
+    r = await req('GET', '/api/search/suggestions', { token: zzSrchB.token });
+    check('search suggestions include real hashtag + repeated word',
+      r.data.suggestions.some((x) => x.type === 'hashtag' && x.text === '#zztrend' && x.count >= 2)
+      && r.data.suggestions.some((x) => x.type === 'term' && x.text === 'zzalpha'));
+    check('search suggestions exclude private post terms',
+      !r.data.suggestions.some((x) => x.text.includes('zzprivtag') || x.text.includes('zzsecretword')));
+    check('search suggestions include popular real users, not self',
+      Array.isArray(r.data.users) && r.data.users.length >= 1
+      && !r.data.users.some((u) => u.username === 'zzsrchb'));
+    await req('POST', `/api/users/${zzSrchC.user.id}/block`, { token: zzSrchB.token });
+    r = await req('GET', '/api/search/suggestions', { token: zzSrchB.token });
+    check('search suggestions exclude blocked author terms + user',
+      !r.data.suggestions.some((x) => x.text.includes('zzblocked'))
+      && !r.data.users.some((u) => u.username === 'zzsrchc'));
+    r = await req('GET', '/api/search/suggestions?seed=3', { token: zzSrchB.token });
+    check('search suggestions refresh seed still 200 real items',
+      r.status === 200 && Array.isArray(r.data.suggestions));
 
 
     console.log(`\n[smoke] ALL ${passed} CHECKS PASSED`);
