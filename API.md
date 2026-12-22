@@ -673,7 +673,8 @@ bytes), "newUsersToday" (UTC day), "newUsers7d", "verifiedUsers",
 
 ### `GET /api/admin/users?q=&limit=&offset=` — admin
 Search matches name/username/email. Each user: `{ id, name, username,
-email, avatarUrl, createdAt, postsCount, followersCount, isAdmin
+email, avatarUrl, createdAt, postsCount, followersCount (real +
+demo), realFollowersCount, demoFollowers, isAdmin
 (effective, incl. env), isEnvAdmin, verified, verifiedUntil, banned }`,
 newest first.
 
@@ -685,6 +686,14 @@ drops their sockets; unbanning does not revive old tokens.
 ### `POST /api/admin/users/:id/admin` — admin
 Body `{ "isAdmin": true|false }`. `400 CANNOT_DEMOTE_SELF`;
 `400 ENV_ADMIN` when trying to demote the `ADMIN_USERNAME` user.
+
+### `PATCH /api/admin/users/:id/demo-followers` — admin
+Body `{ "count": 1500 }` (integer 0–100000000). Sets the admin demo
+follower count added to the displayed follower total everywhere
+(profile, search, feed author, public web profile). No fake people
+are created; the followers list shows real followers only, and
+normal users never see the demo portion separately. Returns
+`{ ok, user, demoFollowers, previousDemoFollowers, changedBy }`.
 
 ### `POST /api/admin/users/:id/reset-password` — admin
 Generates a readable temporary password (e.g. `Rivo-K7QX2M`), revokes
