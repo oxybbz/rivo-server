@@ -905,6 +905,54 @@ async function main() {
     check('admin users list marks env admin',
       r.data.users[0].isAdmin === true && r.data.users[0].isEnvAdmin === true);
 
+    // Demo followers: admin-set count added to displayed total only.
+    await req('POST', `/api/users/${victim.user.id}/follow`, { token: plain.token });
+    r = await req('PATCH', `/api/admin/users/${victim.user.id}/demo-followers`, {
+      token: plain.token, body: { count: 1500 },
+    });
+    check('non-admin cannot set demo followers 403', r.status === 403 && r.data.code === 'NOT_ADMIN');
+    for (const bad of [-1, 1.5, '1500', 100000001, null]) {
+      r = await req('PATCH', `/api/admin/users/${victim.user.id}/demo-followers`, {
+        token: boss.token, body: { count: bad },
+      });
+      check(`demo followers validation rejects ${JSON.stringify(bad)}`,
+        r.status === 400 && r.data.code === 'VALIDATION');
+    }
+    r = await req('PATCH', `/api/admin/users/${victim.user.id}/demo-followers`, {
+      token: boss.token, body: { count: 1500 },
+    });
+    check('admin sets demo followers with audit fields',
+      r.status === 200 && r.data.demoFollowers === 1500
+      && r.data.previousDemoFollowers === 0 && r.data.changedBy === boss.user.id
+      && r.data.user.followersCount === 1501 && r.data.user.realFollowersCount === 1
+      && r.data.user.demoFollowers === 1500);
+    r = await req('GET', '/api/users/victim', { token: plain.token });
+    check('profile followersCount includes demo, following unchanged, demo portion hidden',
+      r.status === 200 && r.data.user.followersCount === 1501
+      && r.data.user.followingCount === 0 && !('demoFollowers' in r.data.user));
+    r = await req('GET', `/api/users/${victim.user.id}/followers`, { token: plain.token });
+    check('followers list shows only the real follower',
+      r.status === 200 && r.data.users.length === 1
+      && r.data.users[0].username === 'plainuser');
+    r = await req('GET', '/api/users/search?q=victim', { token: plain.token });
+    check('search followersCount includes demo',
+      r.status === 200 && r.data.users[0].followersCount === 1501);
+    const publicProfileHtml = await (await fetch(`${base}/u/victim`)).text();
+    check('public web profile followers includes demo (1.5k)',
+      publicProfileHtml.includes('title="1501 Followers"><b>1.5k</b>'));
+    r = await req('GET', '/api/admin/users?q=victim', { token: boss.token });
+    check('admin list shows demo/real breakdown',
+      r.data.users[0].followersCount === 1501
+      && r.data.users[0].realFollowersCount === 1
+      && r.data.users[0].demoFollowers === 1500);
+    r = await req('PATCH', `/api/admin/users/${victim.user.id}/demo-followers`, {
+      token: boss.token, body: { count: 0 },
+    });
+    check('admin can reset demo followers to 0',
+      r.status === 200 && r.data.user.followersCount === 1
+      && r.data.previousDemoFollowers === 1500);
+    await req('DELETE', `/api/users/${victim.user.id}/follow`, { token: plain.token });
+
     // Make/remove admin via flag
     r = await req('POST', `/api/admin/users/${plain.user.id}/admin`, {
       token: boss.token, body: { isAdmin: true },
