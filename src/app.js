@@ -56,9 +56,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 18,
-  latestVersionName: '3.5',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v3.5/rivo.apk',
+  latestVersionCode: 19,
+  latestVersionName: '3.6',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v3.6/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
 };
@@ -88,6 +88,19 @@ function isEnvAdmin(row) {
 
 function isAdminUser(row) {
   return Boolean(row && (row.is_admin || isEnvAdmin(row)));
+}
+
+/** Usernames nobody may claim by registering / Google signup. */
+const RESERVED_USERNAMES = new Set(['admin', 'support', 'rivo']);
+function isReservedUsername(username) {
+  const name = String(username || '').trim().toLowerCase();
+  return RESERVED_USERNAMES.has(name) || (name !== '' && name === envAdminUsername());
+}
+
+/** True for a unique-violation from PostgreSQL (or pg-mem). */
+function isUniqueViolation(err) {
+  return Boolean(err && (err.code === '23505'
+    || /duplicate key|unique constraint/i.test(String(err.message || ''))));
 }
 
 /**
@@ -216,13 +229,16 @@ function publicMessage(row) {
 
 function isValidImageValue(value) {
   if (typeof value !== 'string' || value.length === 0 || value.length > MAX_IMAGE_CHARS) return false;
-  if (/^https?:\/\/\S+$/.test(value)) return value.length <= 2048;
+  // External images must be https (no cleartext / mixed content).
+  if (/^https:\/\/\S+$/.test(value)) return value.length <= 2048;
   return /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(value);
 }
 
 function isValidHttpUrl(value) {
-  return typeof value === 'string' && value.length <= 2048 && /^https?:\/\/\S+$/.test(value);
+  // Name kept for compatibility; external URLs must be https now.
+  return typeof value === 'string' && value.length <= 2048 && /^https:\/\/\S+$/.test(value);
 }
+const isValidHttpsUrl = isValidHttpUrl;
 
 /**
  * Ad image: an http(s) URL, an uploaded media path returned by
@@ -297,7 +313,7 @@ function parseAdInput(body, existing = null) {
   const linkRaw = pick('linkUrl', existing ? existing.link_url : '');
   const linkUrl = typeof linkRaw === 'string' ? linkRaw.trim() : '';
   if (!isValidHttpUrl(linkUrl)) {
-    return { error: 'linkUrl is required and must be an http(s) URL' };
+    return { error: 'linkUrl is required and must be an https URL' };
   }
 
   const imageRaw = pick('imageUrl', existing ? existing.image_url : null);
@@ -305,7 +321,7 @@ function parseAdInput(body, existing = null) {
   if (imageRaw !== null && imageRaw !== undefined && imageRaw !== '') {
     imageUrl = typeof imageRaw === 'string' ? imageRaw.trim() : null;
     if (!imageUrl || !isValidAdImageValue(imageUrl)) {
-      return { error: 'imageUrl must be an http(s) URL, an uploaded /api/media/... path, or a small base64 data image' };
+      return { error: 'imageUrl must be an https URL, an uploaded /api/media/... path, or a small base64 data image' };
     }
   }
 
@@ -387,6 +403,28 @@ function decodeBase64Upload(value, maxBytes, tooLargeMessage, expectedMime) {
   return { buffer, mimeType };
 }
 
+/** Magic-byte sniff: does the buffer really look like the declared type? */
+function sniffMatchesMime(buffer, mimeType) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 4) return false;
+  const starts = (...bytes) => bytes.every((b, i) => buffer[i] === b);
+  const ascii = (start, text) => buffer.toString('latin1', start, start + text.length) === text;
+  switch (mimeType) {
+    case 'image/png': return starts(0x89, 0x50, 0x4e, 0x47);
+    case 'image/jpeg': return starts(0xff, 0xd8, 0xff);
+    case 'image/gif': return ascii(0, 'GIF8');
+    case 'image/webp': return ascii(0, 'RIFF') && ascii(8, 'WEBP');
+    case 'video/mp4':
+    case 'video/quicktime': return ascii(4, 'ftyp');
+    case 'video/webm': return starts(0x1a, 0x45, 0xdf, 0xa3);
+    case 'audio/mpeg': return ascii(0, 'ID3') || (buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0);
+    case 'audio/mp4': return ascii(4, 'ftyp');
+    case 'audio/aac': return ascii(0, 'ID3') || (buffer[0] === 0xff && (buffer[1] & 0xf6) === 0xf0);
+    case 'audio/ogg': return ascii(0, 'OggS');
+    case 'audio/wav': return ascii(0, 'RIFF') && ascii(8, 'WAVE');
+    default: return false;
+  }
+}
+
 /**
  * Serve a BYTEA row ({ mime_type, access_token, data }) to a request
  * carrying ?t=<access_token>, with HTTP Range support. Shared by reel
@@ -440,15 +478,19 @@ function serveTokenBytes(req, res, row, notFoundMessage) {
   return res.end(data);
 }
 
-function pagination(req) {
-  const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20));
-  const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
-  return { limit, offset };
+const MAX_OFFSET = 100000;
+function pagination(req, defaultLimit = 20, maxLimit = 50) {
+  const limit = Math.min(maxLimit, Math.max(1, parseInt(req.query.limit, 10) || defaultLimit));
+  const offset = Math.min(MAX_OFFSET, Math.max(0, parseInt(req.query.offset, 10) || 0));
+  // Cursor alternative: ?cursor=<last id seen> is translated by the
+  // endpoints that support it; offset remains the compatible default.
+  const cursor = parseId(req.query.cursor);
+  return { limit, offset, cursor };
 }
 
 function parseId(value) {
   const id = Number(value);
-  return Number.isInteger(id) && id > 0 ? id : null;
+  return Number.isInteger(id) && id > 0 && id <= 2147483647 ? id : null;
 }
 
 function publicGroupMessage(row, senderRow) {
@@ -559,6 +601,7 @@ async function defaultMailer({ to, subject, text, html }) {
   }
   const res = await fetch('https://api.brevo.com/v3/smtp/email', {
     method: 'POST',
+    signal: AbortSignal.timeout(8000),
     headers: {
       'api-key': apiKey,
       'Content-Type': 'application/json',
@@ -624,7 +667,8 @@ const WEB_CSS = `
     --shot-bg:linear-gradient(145deg, rgba(255,255,255,.94), rgba(34,197,94,.14) 60%, rgba(220,242,200,.6));
     --shot-a-bg:linear-gradient(145deg, rgba(74,222,128,.42), rgba(220,242,200,.75) 60%, rgba(255,255,255,.92));
     --landing-bg:#eef6f0; --profile-bg:#e7f6da; }
-  html { max-width:100%; overflow-x:hidden; }
+  html { max-width:100%; overflow-x:hidden; scroll-padding-top:110px; }
+  section[id], [id] { scroll-margin-top:110px; }
   body { font-family:'Inter','Noto Sans Bengali',system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
     background: radial-gradient(1100px 650px at 80% -10%, rgba(34,197,94,.30), transparent 60%),
       radial-gradient(900px 550px at -10% 30%, rgba(34,197,94,.18), transparent 55%), var(--bg);
@@ -1129,6 +1173,18 @@ const WEB_CSS = `
     .follow-btn { transition:none; }
     .follow-btn:hover { transform:none; }
   }
+  /* 320px phones: shrink the nav so brand + Download + toggle fit
+     without horizontal overflow. */
+  @media (max-width: 400px) {
+    .wrap { padding:0 10px; }
+    nav { padding:8px 10px; gap:8px; }
+    nav .brand { font-size:20px; gap:7px; }
+    nav .brand img { width:34px; height:34px; border-radius:10px; }
+    nav .links { gap:0; min-width:0; }
+    nav .links a { font-size:14px; }
+    nav .nav-dl { padding:8px 12px !important; }
+    .theme-toggle { padding:8px 10px; }
+  }
 `;
 
 function webPage({ title, description, canonicalPath, ogImage, body, bodyClass }) {
@@ -1408,8 +1464,12 @@ function privacyPage() {
     + '<h2>How we use it</h2>'
     + '<p>Your data is used only to run Rivo: showing your posts to the audience you choose '
     + '(everyone, your followers, or only you), delivering messages and notifications, connecting calls, '
-    + 'verifying blue-tick payments, and keeping the service safe from abuse. We do not sell personal data '
-    + 'and we do not show advertising.</p>'
+    + 'verifying blue-tick payments, and keeping the service safe from abuse. We do not sell personal data.</p>'
+    + '<h2>Ads</h2>'
+    + '<p>Rivo shows ads created by Rivo admins, labelled "Ad" in the app. When an ad is shown to you we count '
+    + 'an impression, and when you tap it we count a click, so admins can see how many times each ad was viewed '
+    + 'and tapped. These counts are totals per ad (at most one impression and one click per person per day); '
+    + 'they are not sold and are not used to build an advertising profile of you.</p>'
     + '<h2>Who processes it</h2>'
     + '<p>Rivo runs on third-party infrastructure: the server and database are hosted by our cloud providers, '
     + 'password-reset email is sent through our email provider, Google processes sign-in if you choose it, '
@@ -1497,7 +1557,7 @@ function profilePage(user, counts, posts) {
     + `<div class="pname2">${escapeHtml(user.name)}${verified ? WEB_ICONS.tick : ''}</div>`
     + `<div class="puser2">@${escapeHtml(user.username)}</div>`
     + '</div>'
-    + `<a class="follow-btn" href="/u/${escapeHtml(user.username)}">Follow in Rivo app</a>`
+    + `<a class="follow-btn" href="/download">Follow in Rivo app</a>`
     + '</div>'
     + (user.bio ? `<p class="pbio2">${linkifyBio(user.bio)}</p>` : '')
     + '<div class="pstats">'
@@ -1511,7 +1571,7 @@ function profilePage(user, counts, posts) {
     + '<p class="pnote">Following happens inside the Rivo app — open this profile there to follow, '
     + 'message and see more.</p>'
     + '<div class="cta-row">'
-    + `<a class="btn" href="/u/${escapeHtml(user.username)}">Open in Rivo app</a>`
+    + `<a class="btn" href="/download">Open in Rivo app</a>`
     + '<a class="btn ghost" href="/download">Download Rivo</a>'
     + '</div></div></div></div></div>'
     + webFooter();
@@ -1548,12 +1608,24 @@ function profileNotFoundPage() {
 }
 
 async function createApp(options = {}) {
-  if (!process.env.JWT_SECRET) {
-    if (process.env.NODE_ENV === 'production') {
-      throw new Error('JWT_SECRET environment variable is required in production');
-    }
-    process.env.JWT_SECRET = 'dev-only-insecure-secret-change-me';
-    console.warn('[rivo] WARNING: JWT_SECRET not set, using a dev-only secret. Set JWT_SECRET in .env');
+  // Fail fast on a missing/short JWT secret (a guessable secret lets
+  // anyone forge admin tokens). Only an explicit ALLOW_DEV_SECRET=1
+  // opts into the dev fallback.
+  const jwtSecret = process.env.JWT_SECRET || '';
+  if ((!jwtSecret || jwtSecret.length < 32) && process.env.ALLOW_DEV_SECRET !== '1') {
+    throw new Error(
+      'JWT_SECRET environment variable must be set to at least 32 characters '
+      + '(or set ALLOW_DEV_SECRET=1 for local development only)'
+    );
+  }
+  if (!jwtSecret) {
+    process.env.JWT_SECRET = 'dev-only-secret-change-me-please-32ch';
+    console.warn('[rivo] WARNING: JWT_SECRET not set, using a dev-only secret (ALLOW_DEV_SECRET=1).');
+  } else if (jwtSecret.length < 32) {
+    console.warn('[rivo] WARNING: JWT_SECRET is short (<32 chars); allowed only by ALLOW_DEV_SECRET=1.');
+  }
+  if (!process.env.DATABASE_URL && process.env.NODE_ENV === 'production') {
+    throw new Error('DATABASE_URL environment variable is required in production');
   }
   const verifyGoogleToken = options.verifyGoogleToken || defaultVerifyGoogleToken;
   const googleConfigured = Boolean(options.verifyGoogleToken || process.env.GOOGLE_CLIENT_ID);
@@ -1642,6 +1714,25 @@ async function createApp(options = {}) {
     maxHttpBufferSize: 1e6,
   });
 
+  // Compared against when the login email does not exist (or has no
+  // password) so response timing does not reveal account existence.
+  const DUMMY_PASSWORD_HASH = bcrypt.hashSync('rivo-dummy-password-for-timing', 12);
+  // sessionId -> Set of socket ids, so revoking a session also drops
+  // its live sockets (not just future REST calls).
+  const socketsBySession = new Map();
+  function disconnectSession(sessionId) {
+    if (!sessionId) return;
+    const ids = socketsBySession.get(sessionId);
+    if (!ids) return;
+    for (const socketId of [...ids]) {
+      const sock = io.sockets.sockets.get(socketId);
+      if (sock) sock.disconnect(true);
+    }
+  }
+  function disconnectSessions(sessionIds) {
+    for (const id of sessionIds || []) disconnectSession(id);
+  }
+
   function signToken(user, sessionId = null) {
     return jwt.sign(
       // tv = token_version at issue time. Bumping token_version (ban,
@@ -1724,21 +1815,169 @@ async function createApp(options = {}) {
 
   /** Revoke sessions: all of a user's, or all except keepSessionId. */
   async function revokeSessions(userId, keepSessionId = null) {
+    let rows;
     if (keepSessionId) {
-      const { rows } = await query(
+      ({ rows } = await query(
         `UPDATE sessions SET revoked_at = now()
          WHERE user_id = $1 AND revoked_at IS NULL AND id <> $2 RETURNING id`,
         [userId, keepSessionId]
-      );
-      return rows.length;
+      ));
+    } else {
+      ({ rows } = await query(
+        `UPDATE sessions SET revoked_at = now()
+         WHERE user_id = $1 AND revoked_at IS NULL RETURNING id`,
+        [userId]
+      ));
     }
-    const { rows } = await query(
-      `UPDATE sessions SET revoked_at = now()
-       WHERE user_id = $1 AND revoked_at IS NULL RETURNING id`,
-      [userId]
-    );
+    disconnectSessions(rows.map((r) => r.id));
     return rows.length;
   }
+
+  /** Delete any live login + password-reset codes for a user. */
+  async function deleteCodes(userId) {
+    await query('DELETE FROM login_codes WHERE user_id = $1', [userId]);
+    await query('DELETE FROM password_resets WHERE user_id = $1', [userId]);
+  }
+
+  const CODE_FAILURE_LIMIT_PER_HOUR = 15;
+  async function recentCodeFailures(userId, kind) {
+    const since = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const { rows } = await query(
+      'SELECT COUNT(*) AS c FROM code_attempt_events WHERE user_id = $1 AND kind = $2 AND failed_at > $3',
+      [userId, kind, since]
+    );
+    return Number(rows[0].c || 0);
+  }
+  async function recordCodeFailure(userId, kind) {
+    await query(
+      'INSERT INTO code_attempt_events (user_id, kind) VALUES ($1, $2)',
+      [userId, kind]
+    ).catch(() => {});
+  }
+  /** Longer resend cooldown as failures pile up (60s -> up to 15m). */
+  async function codeCooldownMs(userId, kind) {
+    const failures = await recentCodeFailures(userId, kind);
+    if (failures >= 10) return 15 * 60 * 1000;
+    if (failures >= 5) return 5 * 60 * 1000;
+    return RESET_CODE_COOLDOWN_MS;
+  }
+  /**
+   * Atomically claim one guess against a code: a single UPDATE that
+   * only succeeds while attempts < 5 and the code is unexpired, so
+   * parallel guesses cannot exceed the cap. Returns the claimed row
+   * or null. Table is internal-only ('login_codes'|'password_resets').
+   */
+  async function claimCodeAttempt(table, userId) {
+    const { rows } = await query(
+      `UPDATE ${table} SET attempts = attempts + 1
+       WHERE user_id = $1 AND attempts < $2 AND expires_at > now()
+       RETURNING *`,
+      [userId, RESET_CODE_MAX_ATTEMPTS]
+    );
+    return rows[0] || null;
+  }
+
+  /** Run fn(clientQuery) in a transaction when the pool supports it. */
+  async function withTransaction(fn) {
+    if (db.pool && typeof db.pool.connect === 'function') {
+      const client = await db.pool.connect();
+      try {
+        await client.query('BEGIN');
+        const result = await fn((text, params) => client.query(text, params));
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        if (typeof client.release === 'function') client.release();
+      }
+    }
+    return fn(query);
+  }
+
+  const MEDIA_QUOTA_BYTES = Number(process.env.MEDIA_QUOTA_BYTES || 200 * 1024 * 1024);
+  /** Per-user uploaded-bytes quota across media + own music. */
+  async function checkMediaQuota(userId, addBytes) {
+    const media = await query(
+      'SELECT COALESCE(SUM(size_bytes), 0) AS c FROM media WHERE owner_id = $1', [userId]
+    );
+    const music = await query(
+      'SELECT COALESCE(SUM(size_bytes), 0) AS c FROM music_tracks WHERE owner_id = $1', [userId]
+    );
+    const used = Number(media.rows[0].c || 0) + Number(music.rows[0].c || 0);
+    return used + addBytes <= MEDIA_QUOTA_BYTES;
+  }
+
+  /** Asia/Dhaka calendar day (UTC+6, no DST) as YYYY-MM-DD. */
+  function dhakaDay(date = new Date()) {
+    return new Date(date.getTime() + 6 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  }
+  /** Claim today's counter slot; true only for the first claim. */
+  async function claimCounter(userId, kind, targetId) {
+    const { rows } = await query(
+      `INSERT INTO counter_events (user_id, kind, target_id, day)
+       VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING user_id`,
+      [userId, kind, targetId, dhakaDay()]
+    );
+    return rows.length > 0;
+  }
+
+  /**
+   * Housekeeping: expired stories, orphan media older than 7 days
+   * (not attached to a post and not referenced by an ad image), and
+   * stale ringing/accepted call rows left by a previous process.
+   */
+  async function runMaintenance({ staleCalls = false } = {}) {
+    await query('DELETE FROM stories WHERE expires_at <= now()');
+    const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    // Candidate orphans filtered in JS (portable across PostgreSQL
+    // and the pg-mem fallback, whose correlated-subquery support is
+    // limited): old, unattached to any post, unreferenced by ads.
+    const oldMedia = await query(
+      'SELECT id FROM media WHERE created_at < $1', [cutoff]
+    );
+    if (oldMedia.rows.length > 0) {
+      const attached = await query(
+        'SELECT media_id FROM posts WHERE media_id IS NOT NULL'
+      );
+      const attachedIds = new Set(attached.rows.map((r) => Number(r.media_id)));
+      const adImages = await query(
+        'SELECT image_url FROM ads WHERE image_url IS NOT NULL'
+      );
+      const adMediaIds = new Set();
+      for (const row of adImages.rows) {
+        const match = /^\/api\/media\/(\d+)\?/.exec(row.image_url || '');
+        if (match) adMediaIds.add(Number(match[1]));
+      }
+      for (const row of oldMedia.rows) {
+        const id = Number(row.id);
+        if (!attachedIds.has(id) && !adMediaIds.has(id)) {
+          await query('DELETE FROM media WHERE id = $1', [id]);
+        }
+      }
+    }
+    if (staleCalls) {
+      // Only at startup: ringing/accepted rows from a dead process.
+      await query(
+        `UPDATE calls
+         SET status = CASE WHEN status = 'ringing' THEN 'missed' ELSE 'ended' END,
+             ended_at = now()
+         WHERE status IN ('ringing', 'accepted') AND ended_at IS NULL`
+      );
+    }
+  }
+  // Startup housekeeping + periodic cleanup (unref'd so tests and
+  // short-lived processes are never kept alive by it).
+  runMaintenance({ staleCalls: true }).catch((err) => {
+    console.error('[rivo] startup maintenance failed:', err.message);
+  });
+  const maintenanceTimer = setInterval(() => {
+    runMaintenance().catch((err) => {
+      console.error('[rivo] maintenance failed:', err.message);
+    });
+  }, 6 * 60 * 60 * 1000);
+  if (typeof maintenanceTimer.unref === 'function') maintenanceTimer.unref();
 
   /** Login-alert email (English, same visual style as the reset email). */
   async function sendLoginAlertEmail(user, deviceLabel, ip) {
@@ -1832,11 +2071,10 @@ async function createApp(options = {}) {
       [sessionId, user.id, deviceLabel, ip]
     );
     if (shouldAlert) {
-      try {
-        await sendLoginAlertEmail(user, deviceLabel, ip);
-      } catch (err) {
+      // Fire-and-forget: a slow mail provider must not delay login.
+      sendLoginAlertEmail(user, deviceLabel, ip).catch((err) => {
         console.error('[rivo] login alert email failed:', err.message);
-      }
+      });
     }
     return { token: signToken(user, sessionId), sessionId };
   }
@@ -1890,7 +2128,7 @@ async function createApp(options = {}) {
       + `<a href="${SITE_URL}" style="color:#4ade80;font-size:16px;font-weight:800;text-decoration:none;">Visit Rivo</a>`
       + '</td></tr>'
       + '</table></td></tr></table></body></html>';
-    await mailer({ to: user.email, subject, text, html, code });
+    return mailer({ to: user.email, subject, text, html, code });
   }
 
   // Runs after auth on every /api/admin/* endpoint.
@@ -1961,16 +2199,31 @@ async function createApp(options = {}) {
    * already mention-notified for this post by this actor is skipped
    * (caption edits do not re-notify).
    */
-  async function notifyMentions(text, actorId, postId = null, { dedupePost = false } = {}) {
+  async function notifyMentions(text, actorId, postId = null, {
+    dedupePost = false, privacy = 'public', ownerId = null,
+  } = {}) {
     const usernames = parseMentions(text);
     if (usernames.length === 0) return;
+    const owner = ownerId === null ? actorId : ownerId;
     const placeholders = usernames.map((_, i) => `$${i + 1}`).join(', ');
     const { rows } = await query(
       `SELECT id FROM users WHERE username IN (${placeholders}) AND banned = false`,
       usernames
     );
     for (const row of rows) {
-      if (Number(row.id) === Number(actorId)) continue;
+      const targetId = Number(row.id);
+      if (targetId === Number(actorId)) continue;
+      // Never notify across a block in either direction.
+      if (await isBlockedEither(actorId, targetId)) continue;
+      // Only notify people who may actually view the content.
+      if (privacy === 'private' && targetId !== Number(owner)) continue;
+      if (privacy === 'followers' && targetId !== Number(owner)) {
+        const follows = await query(
+          'SELECT follower_id FROM follows WHERE follower_id = $1 AND following_id = $2',
+          [targetId, owner]
+        );
+        if (follows.rows.length === 0) continue;
+      }
       if (dedupePost && postId) {
         const existing = await query(
           `SELECT id FROM notifications
@@ -2002,7 +2255,7 @@ async function createApp(options = {}) {
     const settings = { ...SETTINGS_DEFAULTS };
     if (stored.subscriptionPrice !== undefined) {
       const n = Number(stored.subscriptionPrice);
-      if (Number.isFinite(n) && n >= 0) settings.subscriptionPrice = n;
+      if (Number.isFinite(n) && n > 0) settings.subscriptionPrice = n;
       // One-time BDT -> USD migration: the old default was 99 BDT.
       // Until an admin saves a USD price (which writes the marker),
       // a stored 99 means the old BDT price, so show $0.99 instead.
@@ -2013,7 +2266,7 @@ async function createApp(options = {}) {
     for (const key of ['subscriptionPrice2Months', 'subscriptionPrice12Months']) {
       if (stored[key] !== undefined) {
         const n = Number(stored[key]);
-        if (Number.isFinite(n) && n >= 0) settings[key] = n;
+        if (Number.isFinite(n) && n > 0) settings[key] = n;
       }
     }
     if (stored.latestVersionCode !== undefined) {
@@ -2279,6 +2532,7 @@ async function createApp(options = {}) {
   }
 
   function cleanupCall(call) {
+    if (call.ringTimer) { clearTimeout(call.ringTimer); call.ringTimer = null; }
     activeCalls.delete(call.callId);
     if (activeCallByUser.get(call.callerId) === call.callId) activeCallByUser.delete(call.callerId);
     if (activeCallByUser.get(call.calleeId) === call.callId) activeCallByUser.delete(call.calleeId);
@@ -2300,6 +2554,23 @@ async function createApp(options = {}) {
     legacyHeaders: false,
     message: { error: 'Too many attempts, try again later', code: 'RATE_LIMITED' },
   });
+  // Token-protected media/music streaming gets its own generous
+  // budget (Range requests are many) instead of none at all.
+  const streamLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: Number(process.env.STREAM_RATE_LIMIT_MAX || 1200),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many requests, try again later', code: 'RATE_LIMITED' },
+  });
+  // Light limit for the public website pages.
+  const publicPageLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: Number(process.env.PUBLIC_RATE_LIMIT_MAX || 300),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: 'Too many requests, try again later',
+  });
   app.use('/api', rateLimit({
     windowMs: 15 * 60 * 1000,
     max: Number(process.env.API_RATE_LIMIT_MAX || 1000),
@@ -2314,18 +2585,18 @@ async function createApp(options = {}) {
   }));
 
   // ---------- Public website ----------
-  app.get('/', wrap(async (req, res) => {
+  app.get('/', publicPageLimiter, wrap(async (req, res) => {
     const settings = await getSettings();
     return res.type('html').send(landingPage(settings));
   }));
-  app.get('/download', wrap(async (req, res) => {
+  app.get('/download', publicPageLimiter, wrap(async (req, res) => {
     const settings = await getSettings();
     // With an APK published, /download goes straight to the file;
     // until then it is an honest "not published yet" page.
     if (settings.apkUrl && req.query.page === undefined) return res.redirect(302, settings.apkUrl);
     return res.type('html').send(downloadPage(settings));
   }));
-  app.get('/privacy', (req, res) => res.type('html').send(privacyPage()));
+  app.get('/privacy', publicPageLimiter, (req, res) => res.type('html').send(privacyPage()));
   // Website script (same-origin, no tracking), loaded in <head>
   // without defer on every website page: it applies the saved
   // light/dark choice pre-paint (dark default), wires the nav theme
@@ -2425,6 +2696,7 @@ async function createApp(options = {}) {
   }
   app.get('/logo.png', serveLogo);
   app.get('/favicon.png', serveLogo);
+  app.get('/favicon.ico', serveLogo);
   // Embedded bold fonts (OFL Inter + Noto Sans Bengali, same files as
   // the app) for the website and admin panel. Whitelist only: any
   // other name (including traversal attempts) is an honest 404.
@@ -2447,7 +2719,7 @@ async function createApp(options = {}) {
   });
   // Public profile card. Only public posts are shown; banned,
   // nonexistent, or malformed usernames get the same honest 404.
-  app.get('/u/:username', wrap(async (req, res) => {
+  app.get('/u/:username', publicPageLimiter, wrap(async (req, res) => {
     const username = String(req.params.username).toLowerCase();
     if (!USERNAME_RE.test(username)) {
       return res.status(404).type('html').send(profileNotFoundPage());
@@ -2492,6 +2764,46 @@ async function createApp(options = {}) {
     return res.type('html').send(adminHtml);
   });
 
+  /**
+   * Issue + email a two-step login code, honouring the per-account
+   * cooldown (longer after failures). If sending fails the code is
+   * removed again so the cooldown only applies after a successful
+   * send and the user can retry immediately.
+   */
+  async function maybeSendLoginCode(user) {
+    const existing = await query(
+      'SELECT created_at FROM login_codes WHERE user_id = $1', [user.id]
+    );
+    const cooldown = await codeCooldownMs(user.id, 'login');
+    if (existing.rows[0]
+      && Date.now() - new Date(existing.rows[0].created_at).getTime() < cooldown) {
+      return;
+    }
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    const codeHash = hashResetCode(code);
+    const expiresAt = new Date(Date.now() + RESET_CODE_TTL_MS).toISOString();
+    await query(
+      `INSERT INTO login_codes (user_id, code_hash, expires_at, attempts, created_at)
+       VALUES ($1, $2, $3, 0, now())
+       ON CONFLICT (user_id) DO UPDATE
+         SET code_hash = EXCLUDED.code_hash,
+             expires_at = EXCLUDED.expires_at,
+             attempts = 0,
+             created_at = now()`,
+      [user.id, codeHash, expiresAt]
+    );
+    try {
+      const result = await sendLoginCodeEmail(user, code);
+      if (result && result.sent === false) throw new Error('email not sent');
+    } catch (err) {
+      console.error('[rivo] two-step code email failed:', err.message);
+      await query(
+        'DELETE FROM login_codes WHERE user_id = $1 AND code_hash = $2',
+        [user.id, codeHash]
+      ).catch(() => {});
+    }
+  }
+
   // ---------- Auth: email + password (primary) ----------
   app.post('/api/auth/register', authLimiter, wrap(async (req, res) => {
     const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
@@ -2500,7 +2812,10 @@ async function createApp(options = {}) {
     const password = typeof req.body.password === 'string' ? req.body.password : '';
     if (name.length < 1 || name.length > 60) return fail(res, 400, 'VALIDATION', 'name must be 1-60 characters');
     if (!USERNAME_RE.test(username)) return fail(res, 400, 'VALIDATION', 'username must be 3-30 chars: a-z 0-9 . _');
-    if (!EMAIL_RE.test(email)) return fail(res, 400, 'VALIDATION', 'email is not valid');
+    if (isReservedUsername(username)) {
+      return fail(res, 409, 'RESERVED_USERNAME', 'This username is reserved');
+    }
+    if (email.length > 254 || !EMAIL_RE.test(email)) return fail(res, 400, 'VALIDATION', 'email is not valid');
     if (password.length < 8 || password.length > 128) return fail(res, 400, 'VALIDATION', 'password must be 8-128 characters');
 
     const existing = await query('SELECT id, username, email FROM users WHERE username = $1 OR email = $2', [username, email]);
@@ -2509,11 +2824,19 @@ async function createApp(options = {}) {
       return fail(res, 409, 'ALREADY_EXISTS', `${clash} is already taken`);
     }
     const passwordHash = await bcrypt.hash(password, 12);
-    const { rows } = await query(
-      `INSERT INTO users (name, username, email, password_hash)
-       VALUES ($1, $2, $3, $4) RETURNING *`,
-      [name, username, email, passwordHash]
-    );
+    let rows;
+    try {
+      ({ rows } = await query(
+        `INSERT INTO users (name, username, email, password_hash)
+         VALUES ($1, $2, $3, $4) RETURNING *`,
+        [name, username, email, passwordHash]
+      ));
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        return fail(res, 409, 'ALREADY_EXISTS', 'username or email is already taken');
+      }
+      throw err;
+    }
     const user = rows[0];
     const { token } = await issueSession(req, user);
     return res.status(201).json({ token, user: publicUser(user, { includeEmail: true }) });
@@ -2522,11 +2845,15 @@ async function createApp(options = {}) {
   app.post('/api/auth/login', authLimiter, wrap(async (req, res) => {
     const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body.password === 'string' ? req.body.password : '';
-    if (!EMAIL_RE.test(email) || !password) return fail(res, 400, 'VALIDATION', 'email and password are required');
+    if (email.length > 254 || !EMAIL_RE.test(email) || !password) return fail(res, 400, 'VALIDATION', 'email and password are required');
     const { rows } = await query('SELECT * FROM users WHERE email = $1', [email]);
     const user = rows[0];
-    // Generic error: do not reveal whether the email exists or is Google-only.
-    if (!user || !user.password_hash || !(await bcrypt.compare(password, user.password_hash))) {
+    // Generic error + dummy compare: do not reveal (by message or
+    // timing) whether the email exists or is Google-only.
+    const passwordOk = await bcrypt.compare(
+      password, (user && user.password_hash) || DUMMY_PASSWORD_HASH
+    );
+    if (!user || !user.password_hash || !passwordOk) {
       return fail(res, 401, 'BAD_CREDENTIALS', 'Invalid email or password');
     }
     if (user.banned) {
@@ -2537,31 +2864,7 @@ async function createApp(options = {}) {
     // attempts, one code per minute); POST /api/auth/login/verify
     // finishes the sign-in.
     if (user.two_step_email) {
-      const existing = await query(
-        'SELECT created_at FROM login_codes WHERE user_id = $1',
-        [user.id]
-      );
-      const coolingDown = existing.rows[0]
-        && Date.now() - new Date(existing.rows[0].created_at).getTime() < RESET_CODE_COOLDOWN_MS;
-      if (!coolingDown) {
-        const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
-        const expiresAt = new Date(Date.now() + RESET_CODE_TTL_MS).toISOString();
-        await query(
-          `INSERT INTO login_codes (user_id, code_hash, expires_at, attempts, created_at)
-           VALUES ($1, $2, $3, 0, now())
-           ON CONFLICT (user_id) DO UPDATE
-             SET code_hash = EXCLUDED.code_hash,
-                 expires_at = EXCLUDED.expires_at,
-                 attempts = 0,
-                 created_at = now()`,
-          [user.id, hashResetCode(code), expiresAt]
-        );
-        try {
-          await sendLoginCodeEmail(user, code);
-        } catch (err) {
-          console.error('[rivo] two-step code email failed:', err.message);
-        }
-      }
+      await maybeSendLoginCode(user);
       return res.json({ twoStepRequired: true, email: user.email });
     }
     const { token } = await issueSession(req, user, { alertEligible: true });
@@ -2573,32 +2876,51 @@ async function createApp(options = {}) {
   app.post('/api/auth/login/verify', authLimiter, wrap(async (req, res) => {
     const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const code = typeof req.body.code === 'string' ? req.body.code.trim() : '';
-    if (!EMAIL_RE.test(email)) return fail(res, 400, 'VALIDATION', 'email is not valid');
+    if (email.length > 254 || !EMAIL_RE.test(email)) return fail(res, 400, 'VALIDATION', 'email is not valid');
     const invalid = () => fail(res, 400, 'INVALID_CODE', 'Invalid or expired code');
     const { rows } = await query('SELECT * FROM users WHERE email = $1', [email]);
     const user = rows[0];
     if (!user || user.banned) return invalid();
-    const codeRow = await query('SELECT * FROM login_codes WHERE user_id = $1', [user.id]);
-    const row = codeRow.rows[0];
-    if (!row) return invalid();
-    if (new Date(row.expires_at).getTime() <= Date.now()) {
+    const existing = await query('SELECT * FROM login_codes WHERE user_id = $1', [user.id]);
+    if (!existing.rows[0]) return invalid();
+    if (new Date(existing.rows[0].expires_at).getTime() <= Date.now()) {
       await query('DELETE FROM login_codes WHERE user_id = $1', [user.id]);
       return fail(res, 400, 'EXPIRED_CODE', 'This code has expired. Sign in again to get a new one.');
     }
-    if (Number(row.attempts) >= RESET_CODE_MAX_ATTEMPTS) return invalid();
+    // Rolling per-account failure cap across code regenerations.
+    if (await recentCodeFailures(user.id, 'login') >= CODE_FAILURE_LIMIT_PER_HOUR) {
+      return invalid();
+    }
+    // Atomic attempt claim: parallel guesses cannot exceed 5.
+    const row = await claimCodeAttempt('login_codes', user.id);
+    if (!row) return invalid();
     const expected = Buffer.from(String(row.code_hash));
     const given = Buffer.from(hashResetCode(code));
     const matches = given.length === expected.length && crypto.timingSafeEqual(given, expected);
     if (!matches) {
-      await query(
-        'UPDATE login_codes SET attempts = attempts + 1 WHERE user_id = $1',
-        [user.id]
-      );
+      await recordCodeFailure(user.id, 'login');
       return invalid();
     }
     await query('DELETE FROM login_codes WHERE user_id = $1', [user.id]);
     const { token } = await issueSession(req, user, { alertEligible: true });
     return res.json({ token, user: publicUser(user, { includeEmail: true }) });
+  }));
+
+  // Revoke the current session (and drop its sockets). Legacy tokens
+  // have no session row, so they are revoked via token_version.
+  app.post('/api/auth/logout', auth, wrap(async (req, res) => {
+    if (req.sessionId) {
+      await query(
+        'UPDATE sessions SET revoked_at = now() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL',
+        [req.sessionId, req.userId]
+      );
+      disconnectSession(req.sessionId);
+    } else {
+      await bumpTokenVersion(req.userId);
+      await revokeSessions(req.userId);
+      disconnectUser(req.userId);
+    }
+    return res.json({ ok: true });
   }));
 
   // ---------- Auth: Google ID token (ready, needs GOOGLE_CLIENT_ID + native app sign-in) ----------
@@ -2617,45 +2939,77 @@ async function createApp(options = {}) {
     const googleSub = payload && payload.sub ? String(payload.sub) : '';
     const email = payload && payload.email ? String(payload.email).trim().toLowerCase() : '';
     const emailVerified = payload && (payload.email_verified === true || payload.email_verified === 'true');
-    if (!googleSub || !EMAIL_RE.test(email) || !emailVerified) {
+    if (!googleSub || email.length > 254 || !EMAIL_RE.test(email) || !emailVerified) {
       return fail(res, 401, 'BAD_GOOGLE_TOKEN', 'Google account email is missing or not verified');
     }
 
     let { rows } = await query('SELECT * FROM users WHERE google_sub = $1', [googleSub]);
     let user = rows[0] || null;
+    let passwordInvalidated = false;
 
     if (!user) {
       ({ rows } = await query('SELECT * FROM users WHERE email = $1', [email]));
       user = rows[0] || null;
       if (user) {
-        // Link Google to the existing email+password account.
+        if (user.banned) {
+          return fail(res, 403, 'ACCOUNT_BANNED', 'This account has been banned');
+        }
+        if (user.google_sub && String(user.google_sub) !== googleSub) {
+          return fail(res, 409, 'GOOGLE_CONFLICT',
+            'This email is already linked to a different Google account');
+        }
+        // Link Google to the existing account. Google has verified
+        // the email; if the account's password was never verified
+        // (registered with someone else's email, possibly), the
+        // password and all sessions are invalidated — a new password
+        // can be set via forgot-password.
+        passwordInvalidated = Boolean(user.password_hash && !user.email_verified);
         ({ rows } = await query(
           `UPDATE users SET google_sub = $1,
-             avatar_url = COALESCE(avatar_url, $2)
-           WHERE id = $3 RETURNING *`,
-          [googleSub, payload.picture || null, user.id]
+             email_verified = true,
+             avatar_url = COALESCE(avatar_url, $2),
+             password_hash = CASE WHEN $3 THEN NULL ELSE password_hash END,
+             token_version = CASE WHEN $3
+               THEN COALESCE(token_version, 0) + 1 ELSE token_version END
+           WHERE id = $4 RETURNING *`,
+          [googleSub, payload.picture || null, passwordInvalidated, user.id]
         ));
         user = rows[0];
+        if (passwordInvalidated) {
+          await deleteCodes(user.id);
+          await revokeSessions(user.id);
+          disconnectUser(user.id);
+        }
       }
     }
 
     if (!user) {
-      // New Google user: auto-generate a unique username from the email.
+      // New Google user: auto-generate a unique, non-reserved
+      // username from the email.
       let base = email.split('@')[0].toLowerCase().replace(/[^a-z0-9_.]/g, '_').replace(/^[_.]+|[_.]+$/g, '');
       if (base.length < 3) base = `rivo_${base}`.replace(/_+$/, '');
       base = base.slice(0, 24) || 'rivo_user';
       let username = base;
       for (let n = 2; ; n += 1) {
-        const taken = await query('SELECT id FROM users WHERE username = $1', [username]);
-        if (taken.rows.length === 0) break;
+        if (!isReservedUsername(username)) {
+          const taken = await query('SELECT id FROM users WHERE username = $1', [username]);
+          if (taken.rows.length === 0) break;
+        }
         username = `${base}_${n}`.slice(0, 30);
       }
       const name = (payload.name && String(payload.name).trim().slice(0, 60)) || username;
-      ({ rows } = await query(
-        `INSERT INTO users (name, username, email, password_hash, google_sub, avatar_url)
-         VALUES ($1, $2, $3, NULL, $4, $5) RETURNING *`,
-        [name, username, email, googleSub, payload.picture || null]
-      ));
+      try {
+        ({ rows } = await query(
+          `INSERT INTO users (name, username, email, password_hash, google_sub, avatar_url, email_verified)
+           VALUES ($1, $2, $3, NULL, $4, $5, true) RETURNING *`,
+          [name, username, email, googleSub, payload.picture || null]
+        ));
+      } catch (err) {
+        if (isUniqueViolation(err)) {
+          return fail(res, 409, 'ALREADY_EXISTS', 'username or email is already taken');
+        }
+        throw err;
+      }
       user = rows[0];
       const issued = await issueSession(req, user);
       return res.status(201).json({ token: issued.token, user: publicUser(user, { includeEmail: true }), isNewUser: true });
@@ -2664,8 +3018,21 @@ async function createApp(options = {}) {
     if (user.banned) {
       return fail(res, 403, 'ACCOUNT_BANNED', 'This account has been banned');
     }
+    // Same email two-step challenge as password login.
+    if (user.two_step_email) {
+      await maybeSendLoginCode(user);
+      return res.json({
+        twoStepRequired: true, email: user.email, isNewUser: false,
+        ...(passwordInvalidated ? { passwordInvalidated: true } : {}),
+      });
+    }
     const issued = await issueSession(req, user, { alertEligible: true });
-    return res.json({ token: issued.token, user: publicUser(user, { includeEmail: true }), isNewUser: false });
+    return res.json({
+      token: issued.token,
+      user: publicUser(user, { includeEmail: true }),
+      isNewUser: false,
+      ...(passwordInvalidated ? { passwordInvalidated: true } : {}),
+    });
   }));
 
   // ---------- Auth: forgot / reset / change password ----------
@@ -2679,20 +3046,22 @@ async function createApp(options = {}) {
   // email format is a 400.
   app.post('/api/auth/forgot-password', forgotLimiter, wrap(async (req, res) => {
     const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    if (!EMAIL_RE.test(email)) return fail(res, 400, 'VALIDATION', 'email is not valid');
+    if (email.length > 254 || !EMAIL_RE.test(email)) return fail(res, 400, 'VALIDATION', 'email is not valid');
     const genericOk = () => res.json({ ok: true });
 
     const { rows } = await query('SELECT * FROM users WHERE email = $1', [email]);
     const user = rows[0];
     if (!user || user.banned) return genericOk();
 
-    // Per-account cooldown: at most one code per minute, whatever the IP.
+    // Per-account cooldown (60s, longer after failed guesses),
+    // whatever the IP.
     const existing = await query(
       'SELECT created_at FROM password_resets WHERE user_id = $1',
       [user.id]
     );
+    const cooldown = await codeCooldownMs(user.id, 'reset');
     if (existing.rows[0]
-      && Date.now() - new Date(existing.rows[0].created_at).getTime() < RESET_CODE_COOLDOWN_MS) {
+      && Date.now() - new Date(existing.rows[0].created_at).getTime() < cooldown) {
       return genericOk();
     }
 
@@ -2760,11 +3129,17 @@ async function createApp(options = {}) {
       + '</td></tr>'
       + '</table></td></tr></table></body></html>';
     try {
-      await mailer({ to: user.email, subject, text, html, code });
+      const result = await mailer({ to: user.email, subject, text, html, code });
+      if (result && result.sent === false) throw new Error('email not sent');
     } catch (err) {
       // Swallowed on purpose: the response stays generic. The code
-      // itself is never logged.
+      // itself is never logged. Remove the unsent code so the
+      // cooldown only applies after a successful send.
       console.error('[rivo] password reset email failed:', err.message);
+      await query(
+        'DELETE FROM password_resets WHERE user_id = $1 AND code_hash = $2',
+        [user.id, hashResetCode(code)]
+      ).catch(() => {});
     }
     return genericOk();
   }));
@@ -2773,7 +3148,7 @@ async function createApp(options = {}) {
     const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const code = typeof req.body.code === 'string' ? req.body.code.trim() : '';
     const newPassword = typeof req.body.newPassword === 'string' ? req.body.newPassword : '';
-    if (!EMAIL_RE.test(email)) return fail(res, 400, 'VALIDATION', 'email is not valid');
+    if (email.length > 254 || !EMAIL_RE.test(email)) return fail(res, 400, 'VALIDATION', 'email is not valid');
     // Same password rule as register (8-128 characters).
     if (newPassword.length < 8 || newPassword.length > 128) {
       return fail(res, 400, 'VALIDATION', 'password must be 8-128 characters');
@@ -2790,16 +3165,17 @@ async function createApp(options = {}) {
       await query('DELETE FROM password_resets WHERE user_id = $1', [user.id]);
       return fail(res, 400, 'EXPIRED_CODE', 'This code has expired. Request a new one.');
     }
-    if (Number(row.attempts) >= RESET_CODE_MAX_ATTEMPTS) return invalid();
-
-    const expected = Buffer.from(String(row.code_hash));
+    if (await recentCodeFailures(user.id, 'reset') >= CODE_FAILURE_LIMIT_PER_HOUR) {
+      return invalid();
+    }
+    // Atomic attempt claim: parallel guesses cannot exceed 5.
+    const claimed = await claimCodeAttempt('password_resets', user.id);
+    if (!claimed) return invalid();
+    const expected = Buffer.from(String(claimed.code_hash));
     const given = Buffer.from(hashResetCode(code));
     const matches = given.length === expected.length && crypto.timingSafeEqual(given, expected);
     if (!matches) {
-      await query(
-        'UPDATE password_resets SET attempts = attempts + 1 WHERE user_id = $1',
-        [user.id]
-      );
+      await recordCodeFailure(user.id, 'reset');
       return invalid();
     }
 
@@ -2810,7 +3186,7 @@ async function createApp(options = {}) {
        WHERE id = $2`,
       [passwordHash, user.id]
     );
-    await query('DELETE FROM password_resets WHERE user_id = $1', [user.id]);
+    await deleteCodes(user.id);
     await revokeSessions(user.id);
     disconnectUser(user.id);
     return res.json({ ok: true });
@@ -2836,9 +3212,10 @@ async function createApp(options = {}) {
        WHERE id = $2 RETURNING *`,
       [passwordHash, me.id]
     );
+    await deleteCodes(me.id);
     // Fresh token so the current session continues; every other
-    // session is revoked (and its token dies by the token_version
-    // bump). A legacy token has no session row, so mint one now.
+    // session is revoked + its sockets dropped (and its token dies
+    // by the token_version bump). Legacy token: mint a session now.
     await revokeSessions(me.id, req.sessionId);
     if (req.sessionId) {
       return res.json({ ok: true, token: signToken(rows[0], req.sessionId) });
@@ -2857,7 +3234,14 @@ async function createApp(options = {}) {
       COALESCE(fing.c, 0) AS following_count,
       (mf.follower_id IS NOT NULL) AS is_following
     FROM users u
-    LEFT JOIN (SELECT user_id, COUNT(*) AS c FROM posts GROUP BY user_id) pc ON pc.user_id = u.id
+    LEFT JOIN (
+      SELECT user_id, COUNT(*) AS c FROM posts
+      WHERE COALESCE(privacy, 'public') = 'public'
+         OR user_id = $ME
+         OR (COALESCE(privacy, 'public') = 'followers'
+             AND user_id IN (SELECT following_id FROM follows WHERE follower_id = $ME))
+      GROUP BY user_id
+    ) pc ON pc.user_id = u.id
     LEFT JOIN (SELECT following_id, COUNT(*) AS c FROM follows GROUP BY following_id) fer ON fer.following_id = u.id
     LEFT JOIN (SELECT follower_id, COUNT(*) AS c FROM follows GROUP BY follower_id) fing ON fing.follower_id = u.id
     LEFT JOIN follows mf ON mf.follower_id = $ME AND mf.following_id = u.id`;
@@ -2880,10 +3264,10 @@ async function createApp(options = {}) {
     if (name.length < 1 || name.length > 60) return fail(res, 400, 'VALIDATION', 'name must be 1-60 characters');
     if (bio === null || bio.length > 300) return fail(res, 400, 'VALIDATION', 'bio must be at most 300 characters');
     if (avatarUrl !== null && avatarUrl !== '' && !isValidImageValue(avatarUrl)) {
-      return fail(res, 400, 'VALIDATION', 'avatarUrl must be an http(s) URL or a small base64 data image');
+      return fail(res, 400, 'VALIDATION', 'avatarUrl must be an https URL or a small base64 data image');
     }
     if (coverUrl !== null && coverUrl !== '' && !isValidImageValue(coverUrl)) {
-      return fail(res, 400, 'VALIDATION', 'coverUrl must be an http(s) URL or a small base64 data image');
+      return fail(res, 400, 'VALIDATION', 'coverUrl must be an https URL or a small base64 data image');
     }
     const { rows } = await query(
       'UPDATE users SET name = $1, bio = $2, avatar_url = $3, cover_url = $4 WHERE id = $5 RETURNING *',
@@ -2954,6 +3338,7 @@ async function createApp(options = {}) {
       [sessionId, req.userId]
     );
     if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Session not found');
+    disconnectSession(sessionId);
     return res.json({ ok: true, revokedSessionId: sessionId });
   }));
 
@@ -2994,15 +3379,17 @@ async function createApp(options = {}) {
       'UPDATE users SET login_alerts = $1, two_step_email = $2 WHERE id = $3',
       [loginAlerts, twoStepEmail, req.userId]
     );
+    if (twoStepEmail !== Boolean(me.two_step_email)) await deleteCodes(req.userId);
     return res.json({ loginAlerts, twoStepEmail });
   }));
 
   app.get('/api/users/search', auth, wrap(async (req, res) => {
-    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 100) : '';
     if (!q) return res.json({ users: [] });
     const like = `%${q.replace(/[%_\\]/g, '\\$&')}%`;
     const sql = `${profileSelect.replaceAll('$ME', '$3')}
       WHERE u.id <> $3 AND (u.username ILIKE $1 OR u.name ILIKE $2)
+        AND COALESCE(u.banned, false) = false
         AND u.id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $3)
         AND u.id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $3)
       ORDER BY u.username ASC LIMIT 30`;
@@ -3015,17 +3402,13 @@ async function createApp(options = {}) {
     const sql = `${profileSelect.replaceAll('$ME', '$2')} WHERE u.username = $1`;
     const { rows } = await query(sql, [username, req.userId]);
     if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'User not found');
-    const user = publicUser(rows[0]);
-    user.isMe = Number(rows[0].id) === req.userId;
-    if (!user.isMe) {
-      const blocked = await query(
-        'SELECT blocker_id FROM blocks WHERE blocker_id = $1 AND blocked_id = $2',
-        [req.userId, rows[0].id]
-      );
-      user.isBlocked = blocked.rows.length > 0;
-    } else {
-      user.isBlocked = false;
+    const isMe = Number(rows[0].id) === req.userId;
+    if (!isMe && (rows[0].banned || await isBlockedEither(req.userId, rows[0].id))) {
+      return fail(res, 404, 'NOT_FOUND', 'User not found');
     }
+    const user = publicUser(rows[0]);
+    user.isMe = isMe;
+    user.isBlocked = false;
     return res.json({ user });
   }));
 
@@ -3034,7 +3417,7 @@ async function createApp(options = {}) {
     if (!targetId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
     if (targetId === req.userId) return fail(res, 400, 'VALIDATION', 'You cannot follow yourself');
     const target = await getUserById(targetId);
-    if (!target) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    if (!target || target.banned) return fail(res, 404, 'NOT_FOUND', 'User not found');
     if (await isBlockedEither(req.userId, targetId)) {
       return fail(res, 403, 'BLOCKED', 'You cannot follow this user');
     }
@@ -3098,9 +3481,18 @@ async function createApp(options = {}) {
   async function followList(req, res, kind) {
     const userId = parseId(req.params.id);
     if (!userId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    if (userId !== req.userId) {
+      const target = await getUserById(userId);
+      if (!target || target.banned || await isBlockedEither(req.userId, userId)) {
+        return fail(res, 404, 'NOT_FOUND', 'User not found');
+      }
+    }
     const joinOn = kind === 'followers' ? 'f.follower_id = u.id AND f.following_id = $1' : 'f.following_id = u.id AND f.follower_id = $1';
     const sql = `${profileSelect.replaceAll('$ME', '$2')}
       JOIN follows f ON ${joinOn}
+      WHERE COALESCE(u.banned, false) = false
+        AND u.id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $2)
+        AND u.id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $2)
       ORDER BY f.created_at DESC LIMIT 100`;
     const { rows } = await query(sql, [userId, req.userId]);
     return res.json({ users: rows.map((r) => publicUser(r)) });
@@ -3124,7 +3516,14 @@ async function createApp(options = {}) {
          false AS is_following,
          COALESCE(mut.c, 0) AS mutual_count
        FROM users u
-       LEFT JOIN (SELECT user_id, COUNT(*) AS c FROM posts GROUP BY user_id) pc ON pc.user_id = u.id
+       LEFT JOIN (
+         SELECT user_id, COUNT(*) AS c FROM posts
+         WHERE COALESCE(privacy, 'public') = 'public'
+            OR user_id = $1
+            OR (COALESCE(privacy, 'public') = 'followers'
+                AND user_id IN (SELECT following_id FROM follows WHERE follower_id = $1))
+         GROUP BY user_id
+       ) pc ON pc.user_id = u.id
        LEFT JOIN (SELECT following_id, COUNT(*) AS c FROM follows GROUP BY following_id) fer ON fer.following_id = u.id
        LEFT JOIN (SELECT follower_id, COUNT(*) AS c FROM follows GROUP BY follower_id) fing ON fing.follower_id = u.id
        LEFT JOIN (
@@ -3178,7 +3577,7 @@ async function createApp(options = {}) {
       return fail(res, 400, 'VALIDATION', 'You cannot dismiss yourself');
     }
     const target = await getUserById(targetId);
-    if (!target) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    if (!target || target.banned) return fail(res, 404, 'NOT_FOUND', 'User not found');
     await query(
       `INSERT INTO suggestion_dismissals (user_id, dismissed_user_id)
        VALUES ($1, $2) ON CONFLICT DO NOTHING`,
@@ -3227,7 +3626,9 @@ async function createApp(options = {}) {
   /** Fetch one post the viewer may see, or null (missing or private). */
   async function getVisiblePost(postId, viewerId) {
     const sql = `${postSelect.replaceAll('$ME', '$2')}
-      WHERE p.id = $1 AND ${postVisibleSql('$2')}`;
+      WHERE p.id = $1 AND ${postVisibleSql('$2')}
+        AND ${postNotBlockedSql('$2')}
+        AND (COALESCE(u.banned, false) = false OR p.user_id = $2)`;
     const { rows } = await query(sql, [postId, viewerId]);
     return rows[0] || null;
   }
@@ -3240,7 +3641,7 @@ async function createApp(options = {}) {
     let mediaId = null;
     if (caption.length > 2200) return fail(res, 400, 'VALIDATION', 'caption must be at most 2200 characters');
     if (mediaType === 'image' && !isValidImageValue(imageUrl)) {
-      return fail(res, 400, 'VALIDATION', 'imageUrl is required (http(s) URL or small base64 data image)');
+      return fail(res, 400, 'VALIDATION', 'imageUrl is required (https URL or small base64 data image)');
     }
     if (mediaType === 'reel' && req.body.mediaId !== undefined && req.body.mediaId !== null) {
       // Reel from an uploaded video (POST /api/media). Takes precedence
@@ -3248,16 +3649,19 @@ async function createApp(options = {}) {
       mediaId = parseId(req.body.mediaId);
       if (!mediaId) return fail(res, 400, 'VALIDATION', 'mediaId is not valid');
       const media = await query(
-        'SELECT id, owner_id, access_token FROM media WHERE id = $1',
+        'SELECT id, owner_id, kind, access_token FROM media WHERE id = $1',
         [mediaId]
       );
       if (!media.rows[0]) return fail(res, 400, 'VALIDATION', 'mediaId does not exist');
+      if (media.rows[0].kind !== 'video') {
+        return fail(res, 400, 'VALIDATION', 'mediaId must reference an uploaded video');
+      }
       if (Number(media.rows[0].owner_id) !== req.userId) {
         return fail(res, 403, 'FORBIDDEN', 'That media belongs to another user');
       }
       videoUrl = `/api/media/${mediaId}?t=${media.rows[0].access_token}`;
     } else if (mediaType === 'reel' && !isValidHttpUrl(videoUrl)) {
-      return fail(res, 400, 'VALIDATION', 'videoUrl (http/https) or mediaId is required for a reel');
+      return fail(res, 400, 'VALIDATION', 'videoUrl (https) or mediaId is required for a reel');
     }
     if (imageUrl && !isValidImageValue(imageUrl)) return fail(res, 400, 'VALIDATION', 'imageUrl is not valid or too large');
     const parsedPrivacy = parsePrivacy(req.body.privacy);
@@ -3269,7 +3673,7 @@ async function createApp(options = {}) {
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
       [req.userId, caption, imageUrl, mediaType, videoUrl, mediaId, parsedPrivacy.privacy, music.musicId]
     );
-    await notifyMentions(caption, req.userId, rows[0].id);
+    await notifyMentions(caption, req.userId, rows[0].id, { privacy: parsedPrivacy.privacy });
     const sql = `${postSelect.replaceAll('$ME', '$2')} WHERE p.id = $1`;
     const found = await query(sql, [rows[0].id, req.userId]);
     return res.status(201).json({ post: publicPost(found.rows[0]) });
@@ -3283,6 +3687,7 @@ async function createApp(options = {}) {
       WHERE (p.user_id = $1 OR p.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1))
         AND ${postVisibleSql('$1')}
         AND ${postNotBlockedSql('$1')}
+        AND (COALESCE(u.banned, false) = false OR p.user_id = $1)
       ORDER BY (CASE WHEN (u.verified_until > now() OR u.is_admin = true
           OR ($4 <> '' AND lower(u.username) = $4)) THEN 0 ELSE 1 END),
         p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
@@ -3295,6 +3700,8 @@ async function createApp(options = {}) {
     const sql = `${postSelect.replaceAll('$ME', '$1')}
       JOIN likes lk ON lk.post_id = p.id AND lk.user_id = $1
       WHERE ${postVisibleSql('$1')}
+        AND ${postNotBlockedSql('$1')}
+        AND (COALESCE(u.banned, false) = false OR p.user_id = $1)
       ORDER BY lk.created_at DESC, p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
     const { rows } = await query(sql, [req.userId, limit, offset]);
     return res.json({ posts: rows.map(publicPost), limit, offset });
@@ -3305,6 +3712,8 @@ async function createApp(options = {}) {
     const sql = `${postSelect.replaceAll('$ME', '$1')}
       JOIN saved_posts sv ON sv.post_id = p.id AND sv.user_id = $1
       WHERE ${postVisibleSql('$1')}
+        AND ${postNotBlockedSql('$1')}
+        AND (COALESCE(u.banned, false) = false OR p.user_id = $1)
       ORDER BY sv.created_at DESC, p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
     const { rows } = await query(sql, [req.userId, limit, offset]);
     return res.json({ posts: rows.map(publicPost), limit, offset });
@@ -3318,6 +3727,7 @@ async function createApp(options = {}) {
       WHERE p.media_type = 'reel'
         AND ${postVisibleSql('$1')}
         AND ${postNotBlockedSql('$1')}
+        AND (COALESCE(u.banned, false) = false OR p.user_id = $1)
       ORDER BY p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
     const { rows } = await query(sql, [req.userId, limit, offset]);
     return res.json({ posts: rows.map(publicPost), limit, offset });
@@ -3326,11 +3736,12 @@ async function createApp(options = {}) {
   // Search posts by caption (privacy + blocks enforced) alongside the
   // existing user search. NOTE: must stay above /api/posts/:id.
   app.get('/api/search', auth, wrap(async (req, res) => {
-    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 100) : '';
     if (!q) return res.json({ users: [], posts: [] });
     const like = `%${q.replace(/[%_\\]/g, '\\$&')}%`;
     const userSql = `${profileSelect.replaceAll('$ME', '$3')}
       WHERE u.id <> $3 AND (u.username ILIKE $1 OR u.name ILIKE $2)
+        AND COALESCE(u.banned, false) = false
         AND u.id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $3)
         AND u.id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $3)
       ORDER BY u.username ASC LIMIT 30`;
@@ -3340,6 +3751,7 @@ async function createApp(options = {}) {
       WHERE p.caption ILIKE $1
         AND ${postVisibleSql('$2')}
         AND ${postNotBlockedSql('$2')}
+        AND (COALESCE(u.banned, false) = false OR p.user_id = $2)
       ORDER BY p.created_at DESC, p.id DESC LIMIT $3 OFFSET $4`;
     const posts = await query(postSql, [like, req.userId, limit, offset]);
     return res.json({
@@ -3356,6 +3768,8 @@ async function createApp(options = {}) {
     const { limit, offset } = pagination(req);
     const sql = `${postSelect.replaceAll('$ME', '$2')}
       WHERE p.user_id = $1 AND ${postVisibleSql('$2')}
+        AND ${postNotBlockedSql('$2')}
+        AND (COALESCE(u.banned, false) = false OR p.user_id = $2)
       ORDER BY p.created_at DESC, p.id DESC LIMIT $3 OFFSET $4`;
     const { rows } = await query(sql, [userId, req.userId, limit, offset]);
     return res.json({ posts: rows.map(publicPost), limit, offset });
@@ -3394,7 +3808,7 @@ async function createApp(options = {}) {
     }
     await query('UPDATE posts SET caption = $1, privacy = $2 WHERE id = $3', [caption, privacy, postId]);
     if (req.body.caption !== undefined) {
-      await notifyMentions(caption, req.userId, postId, { dedupePost: true });
+      await notifyMentions(caption, req.userId, postId, { dedupePost: true, privacy });
     }
     const row = await getVisiblePost(postId, req.userId);
     return res.json({ post: publicPost(row) });
@@ -3435,15 +3849,22 @@ async function createApp(options = {}) {
   }));
 
   async function getPostOwner(postId) {
-    const { rows } = await query('SELECT id, user_id, privacy FROM posts WHERE id = $1', [postId]);
+    const { rows } = await query(
+      `SELECT p.id, p.user_id, p.privacy, u.banned AS author_banned
+       FROM posts p JOIN users u ON u.id = p.user_id WHERE p.id = $1`,
+      [postId]
+    );
     return rows[0] || null;
   }
 
-  // Same privacy rule as postVisibleSql, for a post meta row.
+  // Same privacy + block + banned rule as getVisiblePost, for meta.
   async function canViewPostMeta(post, viewerId) {
     if (!post) return false;
+    if (Number(post.user_id) === Number(viewerId)) return true;
+    if (post.author_banned) return false;
+    if (await isBlockedEither(viewerId, post.user_id)) return false;
     const privacy = post.privacy || 'public';
-    if (privacy === 'public' || Number(post.user_id) === Number(viewerId)) return true;
+    if (privacy === 'public') return true;
     if (privacy !== 'followers') return false;
     const { rows } = await query(
       'SELECT follower_id FROM follows WHERE follower_id = $1 AND following_id = $2',
@@ -3476,12 +3897,16 @@ async function createApp(options = {}) {
     if (!post || !(await canViewPostMeta(post, req.userId))) {
       return fail(res, 404, 'NOT_FOUND', 'Post not found');
     }
-    const { rows } = await query(
-      'UPDATE posts SET views_count = COALESCE(views_count, 0) + 1 WHERE id = $1 RETURNING views_count',
-      [postId]
-    );
+    // One counted view per user per day.
+    const counted = await claimCounter(req.userId, 'post_view', postId);
+    const { rows } = counted
+      ? await query(
+        'UPDATE posts SET views_count = COALESCE(views_count, 0) + 1 WHERE id = $1 RETURNING views_count',
+        [postId]
+      )
+      : await query('SELECT views_count FROM posts WHERE id = $1', [postId]);
     if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Post not found');
-    return res.json({ viewsCount: Number(rows[0].views_count) });
+    return res.json({ viewsCount: Number(rows[0].views_count || 0), counted });
   }));
 
   app.delete('/api/posts/:id/like', auth, wrap(async (req, res) => {
@@ -3499,14 +3924,26 @@ async function createApp(options = {}) {
     if (!post || !(await canViewPostMeta(post, req.userId))) {
       return fail(res, 404, 'NOT_FOUND', 'Post not found');
     }
+    const { limit, offset, cursor } = pagination(req, 200, 200);
+    const params = [postId, req.userId];
+    let cursorSql = '';
+    if (cursor) { params.push(cursor); cursorSql = ' AND c.id > $3'; }
+    params.push(limit, offset);
     const { rows } = await query(
       `SELECT c.*, u.name AS author_name, u.username AS author_username, u.avatar_url AS author_avatar_url,
          u.is_admin AS author_is_admin, u.verified_until AS author_verified_until
        FROM comments c JOIN users u ON u.id = c.user_id
-       WHERE c.post_id = $1 ORDER BY c.created_at ASC, c.id ASC LIMIT 200`,
-      [postId]
+       WHERE c.post_id = $1${cursorSql}
+         AND (COALESCE(u.banned, false) = false OR c.user_id = $2)
+         AND c.user_id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $2)
+         AND c.user_id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $2)
+       ORDER BY c.created_at ASC, c.id ASC
+       LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
     );
     return res.json({
+      limit,
+      offset,
       comments: rows.map((r) => ({
         id: Number(r.id),
         postId: Number(r.post_id),
@@ -3538,7 +3975,7 @@ async function createApp(options = {}) {
       [postId, req.userId, text]
     );
     await notify(post.user_id, req.userId, 'comment', postId);
-    await notifyMentions(text, req.userId, postId);
+    await notifyMentions(text, req.userId, postId, { privacy: post.privacy || 'public', ownerId: post.user_id });
     const me = await getUserById(req.userId);
     return res.status(201).json({
       comment: {
@@ -3607,6 +4044,12 @@ async function createApp(options = {}) {
       return fail(res, 400, 'VALIDATION', `mimeType must be one of: ${allowedMimes.join(', ')}`);
     }
     const buffer = decoded.buffer;
+    if (!sniffMatchesMime(buffer, mimeType)) {
+      return fail(res, 400, 'VALIDATION', 'file content does not match the declared mimeType');
+    }
+    if (!(await checkMediaQuota(req.userId, buffer.length))) {
+      return fail(res, 413, 'QUOTA_EXCEEDED', 'Upload storage quota exceeded (200 MB)');
+    }
     const accessToken = crypto.randomBytes(24).toString('hex');
     // Insert empty, then append the bytes in chunks (see
     // appendByteaChunks). decode(..., 'base64') stores true binary
@@ -3634,14 +4077,34 @@ async function createApp(options = {}) {
     });
   }));
 
-  app.get('/api/media/:id', wrap(async (req, res) => {
+  /**
+   * Stream stored bytes: metadata + token are checked BEFORE the
+   * (potentially multi-MB) data column is loaded, so bad-token
+   * requests never pull file bytes out of the database.
+   * Table is internal-only ('media' | 'music_tracks').
+   */
+  async function serveStoredBytes(req, res, table, id, notFoundMessage) {
+    const meta = await query(
+      `SELECT id, mime_type, size_bytes, access_token FROM ${table} WHERE id = $1`,
+      [id]
+    );
+    const row = meta.rows[0];
+    if (!row) return fail(res, 404, 'NOT_FOUND', notFoundMessage);
+    const token = typeof req.query.t === 'string' ? req.query.t : '';
+    const expected = Buffer.from(String(row.access_token));
+    const given = Buffer.from(token);
+    if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+      return fail(res, 403, 'FORBIDDEN', 'Invalid access token');
+    }
+    const data = await query(`SELECT data FROM ${table} WHERE id = $1`, [id]);
+    if (!data.rows[0]) return fail(res, 404, 'NOT_FOUND', notFoundMessage);
+    return serveTokenBytes(req, res, { ...row, data: data.rows[0].data }, notFoundMessage);
+  }
+
+  app.get('/api/media/:id', streamLimiter, wrap(async (req, res) => {
     const mediaId = parseId(req.params.id);
     if (!mediaId) return fail(res, 404, 'NOT_FOUND', 'Media not found');
-    const { rows } = await query(
-      'SELECT id, mime_type, size_bytes, access_token, data FROM media WHERE id = $1',
-      [mediaId]
-    );
-    return serveTokenBytes(req, res, rows[0], 'Media not found');
+    return serveStoredBytes(req, res, 'media', mediaId, 'Media not found');
   }));
 
   // ---------- Music ----------
@@ -3692,11 +4155,14 @@ async function createApp(options = {}) {
     if (decoded.mimeType && MUSIC_MIME_TYPES[decoded.mimeType] !== mimeType) {
       return { error: 'mime does not match the data URI type', status: 400, code: 'VALIDATION' };
     }
+    if (!sniffMatchesMime(decoded.buffer, mimeType)) {
+      return { error: 'file content does not match the declared mime type', status: 400, code: 'VALIDATION' };
+    }
     return { title, artist, mimeType, buffer: decoded.buffer };
   }
 
   app.get('/api/music', auth, wrap(async (req, res) => {
-    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 100) : '';
     const params = [req.userId];
     let searchSql = '';
     if (q) {
@@ -3716,6 +4182,9 @@ async function createApp(options = {}) {
   app.post('/api/music/upload', auth, wrap(async (req, res) => {
     const parsed = parseMusicUpload(req.body);
     if (parsed.error) return fail(res, parsed.status, parsed.code, parsed.error);
+    if (!(await checkMediaQuota(req.userId, parsed.buffer.length))) {
+      return fail(res, 413, 'QUOTA_EXCEEDED', 'Upload storage quota exceeded (200 MB)');
+    }
     const row = await insertMusicTrack({ ownerId: req.userId, ...parsed, licence: null });
     return res.status(201).json({ track: publicTrack(row, req.userId) });
   }));
@@ -3731,14 +4200,10 @@ async function createApp(options = {}) {
     return res.json({ ok: true, deletedTrackId: trackId });
   }));
 
-  app.get('/api/music/:id/stream', wrap(async (req, res) => {
+  app.get('/api/music/:id/stream', streamLimiter, wrap(async (req, res) => {
     const trackId = parseId(req.params.id);
     if (!trackId) return fail(res, 404, 'NOT_FOUND', 'Track not found');
-    const { rows } = await query(
-      'SELECT id, mime_type, size_bytes, access_token, data FROM music_tracks WHERE id = $1',
-      [trackId]
-    );
-    return serveTokenBytes(req, res, rows[0], 'Track not found');
+    return serveStoredBytes(req, res, 'music_tracks', trackId, 'Track not found');
   }));
 
   // ---------- Stories (24h) ----------
@@ -3785,7 +4250,7 @@ async function createApp(options = {}) {
   app.post('/api/stories', auth, wrap(async (req, res) => {
     const imageUrl = req.body.imageUrl || null;
     const caption = typeof req.body.caption === 'string' ? req.body.caption.trim() : '';
-    if (!isValidImageValue(imageUrl)) return fail(res, 400, 'VALIDATION', 'imageUrl is required (http(s) URL or small base64 data image)');
+    if (!isValidImageValue(imageUrl)) return fail(res, 400, 'VALIDATION', 'imageUrl is required (https URL or small base64 data image)');
     if (caption.length > 300) return fail(res, 400, 'VALIDATION', 'caption must be at most 300 characters');
     const parsedPrivacy = parsePrivacy(req.body.privacy);
     if (parsedPrivacy.error) return fail(res, 400, 'VALIDATION', parsedPrivacy.error);
@@ -3797,7 +4262,7 @@ async function createApp(options = {}) {
        VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
       [req.userId, imageUrl, caption, expiresAt, parsedPrivacy.privacy, music.musicId]
     );
-    await notifyMentions(caption, req.userId, null);
+    await notifyMentions(caption, req.userId, null, { privacy: parsedPrivacy.privacy });
     const found = await query(`${storySelect} WHERE s.id = $1`, [rows[0].id]);
     return res.status(201).json({ story: publicStory(found.rows[0]) });
   }));
@@ -3808,6 +4273,9 @@ async function createApp(options = {}) {
        WHERE s.expires_at > now()
          AND (s.user_id = $1 OR s.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1))
          AND ${storyVisibleSql('$1')}
+         AND (COALESCE(u.banned, false) = false OR s.user_id = $1)
+         AND s.user_id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $1)
+         AND s.user_id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $1)
        ORDER BY s.created_at DESC LIMIT 100`,
       [req.userId]
     );
@@ -3823,6 +4291,9 @@ async function createApp(options = {}) {
       `${storySelect}
        WHERE s.expires_at > now() AND s.user_id = $1
          AND ${storyVisibleSql('$2')}
+         AND (COALESCE(u.banned, false) = false OR s.user_id = $2)
+         AND s.user_id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $2)
+         AND s.user_id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $2)
        ORDER BY s.created_at DESC LIMIT 100`,
       [userId, req.userId]
     );
@@ -3869,27 +4340,65 @@ async function createApp(options = {}) {
     if (!partnerId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
     const partner = await getUserById(partnerId);
     if (!partner) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    const { limit, offset, cursor } = pagination(req, 100, 100);
+    const params = [req.userId, partnerId];
+    let cursorSql = '';
+    if (cursor) { params.push(cursor); cursorSql = ' AND id < $3'; }
+    params.push(limit, offset);
     const { rows } = await query(
       `SELECT * FROM messages
-       WHERE (sender_id = $1 AND recipient_id = $2) OR (sender_id = $2 AND recipient_id = $1)
-       ORDER BY created_at DESC, id DESC LIMIT 100`,
-      [req.userId, partnerId]
+       WHERE ((sender_id = $1 AND recipient_id = $2) OR (sender_id = $2 AND recipient_id = $1))${cursorSql}
+       ORDER BY created_at DESC, id DESC
+       LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
     );
-    await query(
-      'UPDATE messages SET is_read = true WHERE sender_id = $1 AND recipient_id = $2 AND is_read = false',
-      [partnerId, req.userId]
-    );
+    // Mark read only up to the newest message actually returned, so
+    // a message arriving mid-request is not silently marked read.
+    if (rows.length > 0) {
+      const maxId = Math.max(...rows.map((r) => Number(r.id)));
+      await query(
+        `UPDATE messages SET is_read = true
+         WHERE sender_id = $1 AND recipient_id = $2 AND is_read = false AND id <= $3`,
+        [partnerId, req.userId, maxId]
+      );
+      await query(
+        `UPDATE notifications SET is_read = true
+         WHERE user_id = $1 AND actor_id = $2 AND type = 'message'
+           AND is_read = false AND message_id IS NOT NULL AND message_id <= $3`,
+        [req.userId, partnerId, maxId]
+      );
+    }
     const messages = rows.reverse().map(publicMessage);
-    return res.json({ partner: publicUser(partner), messages });
+    return res.json({ partner: publicUser(partner), messages, limit, offset });
   }));
 
   app.post('/api/messages/:userId/read', auth, wrap(async (req, res) => {
     const partnerId = parseId(req.params.userId);
     if (!partnerId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
-    await query(
-      'UPDATE messages SET is_read = true WHERE sender_id = $1 AND recipient_id = $2 AND is_read = false',
-      [partnerId, req.userId]
-    );
+    const upToId = parseId(req.body && (req.body.upToId ?? req.body.maxId));
+    if (upToId) {
+      await query(
+        `UPDATE messages SET is_read = true
+         WHERE sender_id = $1 AND recipient_id = $2 AND is_read = false AND id <= $3`,
+        [partnerId, req.userId, upToId]
+      );
+      await query(
+        `UPDATE notifications SET is_read = true
+         WHERE user_id = $1 AND actor_id = $2 AND type = 'message'
+           AND is_read = false AND message_id IS NOT NULL AND message_id <= $3`,
+        [req.userId, partnerId, upToId]
+      );
+    } else {
+      await query(
+        'UPDATE messages SET is_read = true WHERE sender_id = $1 AND recipient_id = $2 AND is_read = false',
+        [partnerId, req.userId]
+      );
+      await query(
+        `UPDATE notifications SET is_read = true
+         WHERE user_id = $1 AND actor_id = $2 AND type = 'message' AND is_read = false`,
+        [req.userId, partnerId]
+      );
+    }
     return res.json({ ok: true });
   }));
 
@@ -3900,7 +4409,7 @@ async function createApp(options = {}) {
     if (recipientId === req.userId) return fail(res, 400, 'VALIDATION', 'You cannot message yourself');
     if (text.length < 1 || text.length > 2000) return fail(res, 400, 'VALIDATION', 'text must be 1-2000 characters');
     const recipient = await getUserById(recipientId);
-    if (!recipient) return fail(res, 404, 'NOT_FOUND', 'Recipient not found');
+    if (!recipient || recipient.banned) return fail(res, 404, 'NOT_FOUND', 'Recipient not found');
     if (await isBlockedEither(req.userId, recipientId)) {
       return fail(res, 403, 'BLOCKED', 'You cannot message this user');
     }
@@ -3909,6 +4418,26 @@ async function createApp(options = {}) {
   }));
 
   // ---------- Group chat ----------
+  const MAX_GROUP_MEMBERS = 256;
+  /** Reject banned members and anyone blocked either way with adder. */
+  async function validateGroupAdds(adderId, ids) {
+    if (ids.length === 0) return null;
+    const placeholders = ids.map((_, i) => `$${i + 2}`).join(', ');
+    const { rows } = await query(
+      `SELECT id, banned,
+         (id IN (SELECT blocked_id FROM blocks WHERE blocker_id = $1)
+          OR id IN (SELECT blocker_id FROM blocks WHERE blocked_id = $1)) AS blocked_either
+       FROM users WHERE id IN (${placeholders})`,
+      [adderId, ...ids]
+    );
+    if (rows.length !== ids.length) return 'memberIds contains a user that does not exist';
+    if (rows.some((r) => r.banned)) return 'memberIds contains a banned user';
+    if (rows.some((r) => r.blocked_either)) {
+      return 'memberIds contains a user blocked with you';
+    }
+    return null;
+  }
+
   app.post('/api/groups', auth, wrap(async (req, res) => {
     const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
     if (name.length < 1 || name.length > 60) {
@@ -3919,9 +4448,11 @@ async function createApp(options = {}) {
     if (parsed.ids.length < 1) {
       return fail(res, 400, 'VALIDATION', 'At least one other member is required');
     }
-    if (!(await usersExist(parsed.ids))) {
-      return fail(res, 400, 'VALIDATION', 'memberIds contains a user that does not exist');
+    if (parsed.ids.length + 1 > MAX_GROUP_MEMBERS) {
+      return fail(res, 400, 'VALIDATION', `Groups are limited to ${MAX_GROUP_MEMBERS} members`);
     }
+    const addError = await validateGroupAdds(req.userId, parsed.ids);
+    if (addError) return fail(res, 400, 'VALIDATION', addError);
     const { rows } = await query(
       'INSERT INTO groups (name, created_by) VALUES ($1, $2) RETURNING *',
       [name, req.userId]
@@ -3975,10 +4506,16 @@ async function createApp(options = {}) {
     if (!found) return undefined;
     const group = found.group;
     const members = await getGroupMembers(group.id);
+    const { limit, offset, cursor } = pagination(req, 100, 100);
+    const params = [group.id];
+    let cursorSql = '';
+    if (cursor) { params.push(cursor); cursorSql = ' AND id < $2'; }
+    params.push(limit, offset);
     const { rows } = await query(
-      `SELECT * FROM group_messages WHERE group_id = $1
-       ORDER BY created_at DESC, id DESC LIMIT 100`,
-      [group.id]
+      `SELECT * FROM group_messages WHERE group_id = $1${cursorSql}
+       ORDER BY created_at DESC, id DESC
+       LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
     );
     // Sender may have left the group, so resolve senders beyond the
     // current member list too.
@@ -3990,8 +4527,20 @@ async function createApp(options = {}) {
       }
       messages.push(publicGroupMessage(row, senderCache.get(Number(row.sender_id))));
     }
-    await markGroupRead(group.id, req.userId);
+    // Mark read only up to the newest message actually returned
+    // (never backwards when paging older messages).
+    if (rows.length > 0) {
+      const newest = rows.reduce((a, b) => (Number(b.id) > Number(a.id) ? b : a));
+      await query(
+        `UPDATE group_members SET last_read_at = $1
+         WHERE group_id = $2 AND user_id = $3
+           AND (last_read_at IS NULL OR last_read_at < $1)`,
+        [newest.created_at, group.id, req.userId]
+      );
+    }
     return res.json({
+      limit,
+      offset,
       group: {
         id: Number(group.id),
         name: group.name,
@@ -4016,13 +4565,21 @@ async function createApp(options = {}) {
   app.post('/api/groups/:id/members', auth, wrap(async (req, res) => {
     const found = await requireGroupMember(req, res);
     if (!found) return undefined;
+    if (Number(found.group.created_by) !== req.userId) {
+      return fail(res, 403, 'FORBIDDEN', 'Only the group creator can add members');
+    }
     const parsed = parseMemberIds(req.body.memberIds, req.userId);
     if (parsed.error) return fail(res, 400, 'VALIDATION', parsed.error);
     if (!Array.isArray(req.body.memberIds) || req.body.memberIds.length === 0) {
       return fail(res, 400, 'VALIDATION', 'memberIds must be a non-empty array of user ids');
     }
-    if (!(await usersExist(parsed.ids))) {
-      return fail(res, 400, 'VALIDATION', 'memberIds contains a user that does not exist');
+    const addError = await validateGroupAdds(req.userId, parsed.ids);
+    if (addError) return fail(res, 400, 'VALIDATION', addError);
+    const current = await getGroupMembers(found.group.id);
+    const currentIds = new Set(current.map((m) => Number(m.id)));
+    const newCount = parsed.ids.filter((id) => !currentIds.has(id)).length;
+    if (current.length + newCount > MAX_GROUP_MEMBERS) {
+      return fail(res, 400, 'VALIDATION', `Groups are limited to ${MAX_GROUP_MEMBERS} members`);
     }
     await addGroupMembers(found.group.id, parsed.ids);
     const members = await getGroupMembers(found.group.id);
@@ -4057,12 +4614,19 @@ async function createApp(options = {}) {
 
   // ---------- Notifications ----------
   app.get('/api/notifications', auth, wrap(async (req, res) => {
+    const { limit, offset, cursor } = pagination(req, 50, 100);
+    const params = [req.userId];
+    let cursorSql = '';
+    if (cursor) { params.push(cursor); cursorSql = ' AND n.id < $2'; }
+    params.push(limit, offset);
     const { rows } = await query(
       `SELECT n.*, u.name AS actor_name, u.username AS actor_username, u.avatar_url AS actor_avatar_url,
          u.is_admin AS actor_is_admin, u.verified_until AS actor_verified_until
        FROM notifications n JOIN users u ON u.id = n.actor_id
-       WHERE n.user_id = $1 ORDER BY n.created_at DESC, n.id DESC LIMIT 50`,
-      [req.userId]
+       WHERE n.user_id = $1${cursorSql}
+       ORDER BY n.created_at DESC, n.id DESC
+       LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
     );
     const unread = await query(
       'SELECT COUNT(*) AS c FROM notifications WHERE user_id = $1 AND is_read = false',
@@ -4070,6 +4634,8 @@ async function createApp(options = {}) {
     );
     return res.json({
       unreadCount: Number(unread.rows[0].c),
+      limit,
+      offset,
       notifications: rows.map((r) => ({
         id: Number(r.id),
         type: r.type,
@@ -4094,7 +4660,15 @@ async function createApp(options = {}) {
   }));
 
   app.post('/api/notifications/read', auth, wrap(async (req, res) => {
-    await query('UPDATE notifications SET is_read = true WHERE user_id = $1 AND is_read = false', [req.userId]);
+    const upToId = parseId(req.body && (req.body.upToId ?? req.body.maxId));
+    if (upToId) {
+      await query(
+        'UPDATE notifications SET is_read = true WHERE user_id = $1 AND is_read = false AND id <= $2',
+        [req.userId, upToId]
+      );
+    } else {
+      await query('UPDATE notifications SET is_read = true WHERE user_id = $1 AND is_read = false', [req.userId]);
+    }
     return res.json({ ok: true });
   }));
 
@@ -4227,7 +4801,7 @@ async function createApp(options = {}) {
 
   app.post('/api/subscription/request', auth, wrap(async (req, res) => {
     const method = typeof req.body.method === 'string' ? req.body.method.trim().toLowerCase() : '';
-    const trxid = typeof req.body.trxid === 'string' ? req.body.trxid.trim() : '';
+    const trxid = typeof req.body.trxid === 'string' ? req.body.trxid.trim().toUpperCase() : '';
     const months = req.body.months === undefined ? 1 : Number(req.body.months);
     if (![1, 2, 12].includes(months)) {
       return fail(res, 400, 'VALIDATION', 'months must be 1, 2 or 12');
@@ -4266,11 +4840,20 @@ async function createApp(options = {}) {
     const planPrice = months === 12 ? settings.subscriptionPrice12Months
       : months === 2 ? settings.subscriptionPrice2Months
         : settings.subscriptionPrice;
-    const { rows } = await query(
-      `INSERT INTO payment_requests (user_id, method, trxid, sender_number, amount, plan_months)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-      [req.userId, method, trxid, senderNumber, planPrice, months]
-    );
+    let rows;
+    try {
+      ({ rows } = await query(
+        `INSERT INTO payment_requests (user_id, method, trxid, sender_number, amount, plan_months)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+        [req.userId, method, trxid, senderNumber, planPrice, months]
+      ));
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        return fail(res, 409, 'DUPLICATE_TRXID',
+          'This transaction ID has already been submitted, or you already have a pending request');
+      }
+      throw err;
+    }
     const request = publicPayment(rows[0]);
     return res.status(201).json({ request, pendingRequest: request });
   }));
@@ -4296,7 +4879,9 @@ async function createApp(options = {}) {
       if (!target) return fail(res, 404, 'NOT_FOUND', 'User not found');
     } else {
       const post = await getPostOwner(targetId);
-      if (!post) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+      if (!post || !(await canViewPostMeta(post, req.userId))) {
+        return fail(res, 404, 'NOT_FOUND', 'Post not found');
+      }
       if (Number(post.user_id) === req.userId) {
         return fail(res, 400, 'VALIDATION', 'You cannot report your own post');
       }
@@ -4309,11 +4894,19 @@ async function createApp(options = {}) {
     if (existing.rows.length > 0) {
       return fail(res, 409, 'DUPLICATE_REPORT', 'You already reported this; it is waiting for review');
     }
-    const { rows } = await query(
-      `INSERT INTO reports (reporter_id, target_type, target_id, reason, note)
-       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-      [req.userId, targetType, targetId, reason, note || null]
-    );
+    let rows;
+    try {
+      ({ rows } = await query(
+        `INSERT INTO reports (reporter_id, target_type, target_id, reason, note)
+         VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+        [req.userId, targetType, targetId, reason, note || null]
+      ));
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        return fail(res, 409, 'DUPLICATE_REPORT', 'You already reported this; it is waiting for review');
+      }
+      throw err;
+    }
     const row = rows[0];
     return res.status(201).json({
       report: {
@@ -4344,26 +4937,73 @@ async function createApp(options = {}) {
   async function countAdEvent(req, res, column) {
     const adId = parseId(req.params.id);
     if (!adId) return fail(res, 400, 'VALIDATION', 'Invalid ad id');
-    // Column name is internal-only ('impressions' | 'clicks').
-    const { rows } = await query(
-      `UPDATE ads SET ${column} = COALESCE(${column}, 0) + 1, updated_at = now()
+    const served = await query(
+      `SELECT id FROM ads
        WHERE id = $1 AND active = true
          AND (starts_at IS NULL OR starts_at <= now())
-         AND (ends_at IS NULL OR ends_at > now())
-       RETURNING id`,
+         AND (ends_at IS NULL OR ends_at > now())`,
       [adId]
     );
-    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Ad not found');
-    return res.json({ ok: true });
+    if (!served.rows[0]) return fail(res, 404, 'NOT_FOUND', 'Ad not found');
+    // One counted impression/click per user per day; counting does
+    // not touch updated_at.
+    const counted = await claimCounter(
+      req.userId, column === 'impressions' ? 'ad_impression' : 'ad_click', adId
+    );
+    if (counted) {
+      // Column name is internal-only ('impressions' | 'clicks').
+      await query(
+        `UPDATE ads SET ${column} = COALESCE(${column}, 0) + 1 WHERE id = $1`,
+        [adId]
+      );
+    }
+    return res.json({ ok: true, counted });
   }
   app.post('/api/ads/:id/impression', auth, wrap((req, res) => countAdEvent(req, res, 'impressions')));
   app.post('/api/ads/:id/click', auth, wrap((req, res) => countAdEvent(req, res, 'clicks')));
 
   // ---------- Admin API (every endpoint: auth + requireAdmin) ----------
-  function adminPagination(req) {
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 30));
-    const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+  function adminPagination(req, defaultLimit = 30, maxLimit = 100) {
+    const limit = Math.min(maxLimit, Math.max(1, parseInt(req.query.limit, 10) || defaultLimit));
+    const offset = Math.min(MAX_OFFSET, Math.max(0, parseInt(req.query.offset, 10) || 0));
     return { limit, offset };
+  }
+
+  /**
+   * Guard for harmful admin actions (ban/delete/reset/demote):
+   * the env-admin owner can never be targeted by anyone; other
+   * admins can only be targeted by the env-admin owner.
+   * Returns true when the response has been sent (blocked).
+   */
+  function adminTargetBlocked(req, res, target, envStatus = 403) {
+    if (isEnvAdmin(target)) {
+      fail(res, envStatus, 'ENV_ADMIN',
+        'The owner account (ADMIN_USERNAME) cannot be banned, deleted, password-reset or demoted via the API');
+      return true;
+    }
+    if (isAdminUser(target) && !isEnvAdmin(req.user)
+      && Number(target.id) !== req.userId) {
+      fail(res, 403, 'ADMIN_PROTECTED',
+        'Only the owner account can ban, delete, password-reset or demote another admin');
+      return true;
+    }
+    return false;
+  }
+
+  /** Validate an ad imageUrl media reference (exists, kind image, token). */
+  async function validateAdImageRef(imageUrl) {
+    if (!imageUrl) return null;
+    const match = /^\/api\/media\/(\d+)\?t=([A-Za-z0-9_-]+)$/.exec(imageUrl);
+    if (!match) return null; // https/data image already validated
+    const mediaId = parseId(match[1]);
+    if (!mediaId) return 'imageUrl media reference is not valid';
+    const { rows } = await query(
+      'SELECT id, kind, access_token FROM media WHERE id = $1', [mediaId]
+    );
+    if (!rows[0]) return 'imageUrl media does not exist';
+    if (rows[0].kind !== 'image') return 'imageUrl media must be an uploaded image';
+    if (String(rows[0].access_token) !== match[2]) return 'imageUrl media token is not valid';
+    return null;
   }
 
   function likePattern(q) {
@@ -4399,7 +5039,12 @@ async function createApp(options = {}) {
 
   app.get('/api/admin/stats', auth, requireAdmin, wrap(async (req, res) => {
     const now = new Date();
-    const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    // "Today" in Asia/Dhaka (UTC+6): Dhaka midnight as a UTC instant.
+    const dhakaNow = new Date(now.getTime() + 6 * 60 * 60 * 1000);
+    const todayStart = new Date(
+      Date.UTC(dhakaNow.getUTCFullYear(), dhakaNow.getUTCMonth(), dhakaNow.getUTCDate())
+      - 6 * 60 * 60 * 1000
+    );
     const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
     const envName = envAdminUsername();
     const [
@@ -4422,7 +5067,10 @@ async function createApp(options = {}) {
       countOf('SELECT COUNT(*) AS c FROM group_messages'),
       countOf('SELECT COUNT(*) AS c FROM stories WHERE expires_at > now()'),
       countOf('SELECT COUNT(*) AS c FROM media'),
-      countOf('SELECT COALESCE(SUM(octet_length(data)), 0) AS c FROM media'),
+      countOf(
+        `SELECT (SELECT COALESCE(SUM(octet_length(data)), 0) FROM media)
+              + (SELECT COALESCE(SUM(octet_length(data)), 0) FROM music_tracks) AS c`
+      ),
       countOf('SELECT COUNT(*) AS c FROM users WHERE created_at >= $1', [todayStart.toISOString()]),
       countOf('SELECT COUNT(*) AS c FROM users WHERE created_at >= $1', [weekAgo.toISOString()]),
       countOf(
@@ -4460,7 +5108,7 @@ async function createApp(options = {}) {
   }));
 
   app.get('/api/admin/users', auth, requireAdmin, wrap(async (req, res) => {
-    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 100) : '';
     const { limit, offset } = adminPagination(req);
     const like = likePattern(q);
     const where = q
@@ -4511,6 +5159,7 @@ async function createApp(options = {}) {
     if (req.body.banned && Number(target.id) === req.userId) {
       return fail(res, 400, 'CANNOT_BAN_SELF', 'You cannot ban yourself');
     }
+    if (req.body.banned && adminTargetBlocked(req, res, target)) return undefined;
     // Banning also bumps token_version, so existing tokens die at
     // once; unbanning does not revive them (the user logs in again).
     const { rows } = await query(
@@ -4520,6 +5169,7 @@ async function createApp(options = {}) {
       [req.body.banned, target.id]
     );
     if (req.body.banned) {
+      await deleteCodes(target.id);
       await revokeSessions(target.id);
       disconnectUser(target.id);
     }
@@ -4532,13 +5182,7 @@ async function createApp(options = {}) {
     }
     const target = await adminTargetUser(req, res);
     if (!target) return undefined;
-    if (!req.body.isAdmin && isEnvAdmin(target)) {
-      return fail(
-        res, 400, 'ENV_ADMIN',
-        'This user is admin via the ADMIN_USERNAME environment variable and cannot be demoted here. '
-        + 'Change or remove ADMIN_USERNAME on the server instead.'
-      );
-    }
+    if (!req.body.isAdmin && adminTargetBlocked(req, res, target, 400)) return undefined;
     if (!req.body.isAdmin && Number(target.id) === req.userId) {
       return fail(res, 400, 'CANNOT_DEMOTE_SELF', 'You cannot remove your own admin access');
     }
@@ -4586,6 +5230,7 @@ async function createApp(options = {}) {
   app.post('/api/admin/users/:id/reset-password', auth, requireAdmin, wrap(async (req, res) => {
     const target = await adminTargetUser(req, res);
     if (!target) return undefined;
+    if (adminTargetBlocked(req, res, target)) return undefined;
     // Readable temporary password, e.g. Rivo-K7QX2M. Returned once in
     // this response, never stored or logged in plain text.
     const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -4599,7 +5244,7 @@ async function createApp(options = {}) {
        WHERE id = $2 RETURNING *`,
       [passwordHash, target.id]
     );
-    await query('DELETE FROM password_resets WHERE user_id = $1', [target.id]);
+    await deleteCodes(target.id);
     await revokeSessions(target.id);
     disconnectUser(target.id);
     return res.json({
@@ -4615,6 +5260,7 @@ async function createApp(options = {}) {
     if (Number(target.id) === req.userId) {
       return fail(res, 400, 'CANNOT_DELETE_SELF', 'You cannot delete yourself');
     }
+    if (adminTargetBlocked(req, res, target)) return undefined;
     // FK cascades remove posts (+likes/comments), media, stories,
     // messages, follows, notifications, group memberships/messages,
     // groups this user created, calls, and any password-reset row.
@@ -4624,7 +5270,7 @@ async function createApp(options = {}) {
   }));
 
   app.get('/api/admin/posts', auth, requireAdmin, wrap(async (req, res) => {
-    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 100) : '';
     const type = typeof req.query.type === 'string' ? req.query.type.trim() : '';
     if (type && type !== 'all' && type !== 'image' && type !== 'reel') {
       return fail(res, 400, 'VALIDATION', "type must be 'image', 'reel', or 'all'");
@@ -4719,7 +5365,7 @@ async function createApp(options = {}) {
   }));
 
   app.get('/api/admin/groups', auth, requireAdmin, wrap(async (req, res) => {
-    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 100) : '';
     const { limit, offset } = adminPagination(req);
     const where = q ? 'WHERE g.name ILIKE $1' : '';
     const total = await countOf(
@@ -4832,34 +5478,55 @@ async function createApp(options = {}) {
   }
 
   app.post('/api/admin/payments/:id/approve', auth, requireAdmin, wrap(async (req, res) => {
-    const payment = await adminPendingPayment(req, res);
-    if (!payment) return undefined;
-    const user = await getUserById(payment.user_id);
-    if (!user) return fail(res, 404, 'NOT_FOUND', 'User not found');
-    // Plan days from now, or stacked on the current expiry when renewing.
-    const planMonths = Number(payment.plan_months || 1);
-    const planDays = planMonths === 12 ? 365 : planMonths * 30;
-    const currentUntil = user.verified_until
-      ? new Date(user.verified_until).getTime() : 0;
-    const verifiedUntil = new Date(
-      Math.max(Date.now(), currentUntil) + planDays * 24 * 60 * 60 * 1000
-    ).toISOString();
-    await query('UPDATE users SET verified_until = $1 WHERE id = $2', [verifiedUntil, user.id]);
-    const { rows } = await query(
-      `UPDATE payment_requests
-       SET status = 'approved', reviewed_at = now(), reviewed_by = $1
-       WHERE id = $2 RETURNING *`,
-      [req.userId, payment.id]
-    );
+    const paymentId = parseId(req.params.id);
+    if (!paymentId) return fail(res, 400, 'VALIDATION', 'Invalid payment id');
+    let outcome;
+    try {
+      outcome = await withTransaction(async (q) => {
+        // Atomic status transition: only a still-pending row moves.
+        const claimed = await q(
+          `UPDATE payment_requests
+           SET status = 'approved', reviewed_at = now(), reviewed_by = $1
+           WHERE id = $2 AND status = 'pending' RETURNING *`,
+          [req.userId, paymentId]
+        );
+        if (!claimed.rows[0]) return { conflict: true };
+        const payment = claimed.rows[0];
+        const userRows = await q('SELECT * FROM users WHERE id = $1', [payment.user_id]);
+        const user = userRows.rows[0];
+        if (!user) return { noUser: true };
+        const planMonths = Number(payment.plan_months || 1);
+        const planDays = planMonths === 12 ? 365 : planMonths * 30;
+        const currentUntil = user.verified_until
+          ? new Date(user.verified_until).getTime() : 0;
+        const verifiedUntil = new Date(
+          Math.max(Date.now(), currentUntil) + planDays * 24 * 60 * 60 * 1000
+        ).toISOString();
+        await q('UPDATE users SET verified_until = $1 WHERE id = $2', [verifiedUntil, user.id]);
+        return { payment, user, planDays, verifiedUntil };
+      });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        return fail(res, 409, 'ALREADY_REVIEWED', 'This payment request was already reviewed');
+      }
+      throw err;
+    }
+    if (outcome.conflict) {
+      const existing = await query('SELECT id FROM payment_requests WHERE id = $1', [paymentId]);
+      if (!existing.rows[0]) return fail(res, 404, 'NOT_FOUND', 'Payment request not found');
+      return fail(res, 409, 'ALREADY_REVIEWED', 'This payment request was already reviewed');
+    }
+    if (outcome.noUser) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    const { payment, user, planDays, verifiedUntil } = outcome;
     await notify(user.id, req.userId, 'subscription', null, null, null, {
       allowSelf: true,
       title: 'Blue tick activated',
       body: `Your Rivo blue tick is active for ${planDays} days. Thank you for subscribing.`,
-      text: `Blue tick activated\nYour Rivo blue tick is active for ${planDays} days. Thank you for subscribing.`, 
+      text: `Blue tick activated\nYour Rivo blue tick is active for ${planDays} days. Thank you for subscribing.`,
     });
     return res.json({
       ok: true,
-      payment: publicPayment(rows[0]),
+      payment: publicPayment(payment),
       user: { id: Number(user.id), username: user.username, verified: true, verifiedUntil },
     });
   }));
@@ -4867,14 +5534,23 @@ async function createApp(options = {}) {
   app.post('/api/admin/payments/:id/reject', auth, requireAdmin, wrap(async (req, res) => {
     const note = typeof req.body.note === 'string' ? req.body.note.trim() : '';
     if (note.length > 500) return fail(res, 400, 'VALIDATION', 'note must be at most 500 characters');
-    const payment = await adminPendingPayment(req, res);
-    if (!payment) return undefined;
-    const { rows } = await query(
-      `UPDATE payment_requests
-       SET status = 'rejected', note = $1, reviewed_at = now(), reviewed_by = $2
-       WHERE id = $3 RETURNING *`,
-      [note || null, req.userId, payment.id]
-    );
+    const paymentId = parseId(req.params.id);
+    if (!paymentId) return fail(res, 400, 'VALIDATION', 'Invalid payment id');
+    const outcome = await withTransaction(async (q) => {
+      const claimed = await q(
+        `UPDATE payment_requests
+         SET status = 'rejected', note = $1, reviewed_at = now(), reviewed_by = $2
+         WHERE id = $3 AND status = 'pending' RETURNING *`,
+        [note || null, req.userId, paymentId]
+      );
+      return claimed.rows[0] ? { payment: claimed.rows[0] } : { conflict: true };
+    });
+    if (outcome.conflict) {
+      const existing = await query('SELECT id FROM payment_requests WHERE id = $1', [paymentId]);
+      if (!existing.rows[0]) return fail(res, 404, 'NOT_FOUND', 'Payment request not found');
+      return fail(res, 409, 'ALREADY_REVIEWED', 'This payment request was already reviewed');
+    }
+    const payment = outcome.payment;
     const body = note
       ? `Your blue-tick payment could not be verified: ${note}`
       : 'Your blue-tick payment could not be verified. Please check the transaction ID and try again.';
@@ -4884,7 +5560,7 @@ async function createApp(options = {}) {
       body,
       text: `Blue tick payment not verified\n${body}`,
     });
-    return res.json({ ok: true, payment: publicPayment(rows[0]) });
+    return res.json({ ok: true, payment: publicPayment(payment) });
   }));
 
   // ---------- Admin: reports ----------
@@ -4983,12 +5659,20 @@ async function createApp(options = {}) {
 
   // ---------- Admin: music library ----------
   app.get('/api/admin/music', auth, requireAdmin, wrap(async (req, res) => {
+    const { limit, offset } = adminPagination(req, 200, 200);
+    const total = await countOf(
+      'SELECT COUNT(*) AS c FROM music_tracks WHERE owner_id IS NULL'
+    );
     const { rows } = await query(
       `SELECT id, owner_id, title, artist, mime_type, size_bytes, access_token, licence, created_at
        FROM music_tracks WHERE owner_id IS NULL
-       ORDER BY title ASC, id ASC LIMIT 200`
+       ORDER BY title ASC, id ASC LIMIT $1 OFFSET $2`,
+      [limit, offset]
     );
     return res.json({
+      total,
+      limit,
+      offset,
       tracks: rows.map((r) => ({
         ...publicTrack(r, req.userId),
         mimeType: r.mime_type,
@@ -5018,23 +5702,33 @@ async function createApp(options = {}) {
   app.delete('/api/admin/music/:id', auth, requireAdmin, wrap(async (req, res) => {
     const trackId = parseId(req.params.id);
     if (!trackId) return fail(res, 400, 'VALIDATION', 'Invalid track id');
-    const { rows } = await query('DELETE FROM music_tracks WHERE id = $1 RETURNING id', [trackId]);
+    const { rows } = await query(
+      'DELETE FROM music_tracks WHERE id = $1 AND owner_id IS NULL RETURNING id', [trackId]
+    );
     if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Track not found');
     return res.json({ ok: true, deletedTrackId: trackId });
   }));
 
   // ---------- Admin: ads ----------
   app.get('/api/admin/ads', auth, requireAdmin, wrap(async (req, res) => {
+    const { limit, offset } = adminPagination(req, 200, 200);
+    const total = await countOf('SELECT COUNT(*) AS c FROM ads');
     const { rows } = await query(
-      'SELECT * FROM ads ORDER BY created_at DESC, id DESC LIMIT 200'
+      'SELECT * FROM ads ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2',
+      [limit, offset]
     );
-    return res.json({ ok: true, ads: rows.map((row) => publicAd(row, { admin: true })) });
+    return res.json({
+      ok: true, total, limit, offset,
+      ads: rows.map((row) => publicAd(row, { admin: true })),
+    });
   }));
 
   app.post('/api/admin/ads', auth, requireAdmin, wrap(async (req, res) => {
     const parsed = parseAdInput(req.body);
     if (parsed.error) return fail(res, 400, 'VALIDATION', parsed.error);
     const v = parsed.values;
+    const imageError = await validateAdImageRef(v.imageUrl);
+    if (imageError) return fail(res, 400, 'VALIDATION', imageError);
     const { rows } = await query(
       `INSERT INTO ads
          (title, body, image_url, link_url, cta_text, active,
@@ -5055,6 +5749,8 @@ async function createApp(options = {}) {
     const parsed = parseAdInput(req.body, existing.rows[0]);
     if (parsed.error) return fail(res, 400, 'VALIDATION', parsed.error);
     const v = parsed.values;
+    const imageError = await validateAdImageRef(v.imageUrl);
+    if (imageError) return fail(res, 400, 'VALIDATION', imageError);
     const { rows } = await query(
       `UPDATE ads SET title = $1, body = $2, image_url = $3,
          link_url = $4, cta_text = $5, active = $6,
@@ -5087,8 +5783,8 @@ async function createApp(options = {}) {
       'subscriptionPrice12Months']) {
       if (body[key] !== undefined) {
         const price = Number(body[key]);
-        if (!Number.isFinite(price) || price < 0 || price > 100000) {
-          return fail(res, 400, 'VALIDATION', `${key} must be a number between 0 and 100000`);
+        if (!Number.isFinite(price) || price <= 0 || price > 100000) {
+          return fail(res, 400, 'VALIDATION', `${key} must be a number greater than 0 and at most 100000`);
         }
         updates[key] = Math.round(price * 100) / 100;
         updates.subscriptionPriceCurrency = 'USD';
@@ -5122,8 +5818,8 @@ async function createApp(options = {}) {
     }
     if (body.apkUrl !== undefined) {
       const value = typeof body.apkUrl === 'string' ? body.apkUrl.trim() : null;
-      if (value === null || (value !== '' && !isValidHttpUrl(value))) {
-        return fail(res, 400, 'VALIDATION', 'apkUrl must be empty or an http(s) URL');
+      if (value === null || (value !== '' && !isValidHttpsUrl(value))) {
+        return fail(res, 400, 'VALIDATION', 'apkUrl must be empty or an https URL');
       }
       updates.apkUrl = value;
     }
@@ -5195,6 +5891,9 @@ async function createApp(options = {}) {
     if (err && err.type === 'entity.parse.failed') {
       return fail(res, 400, 'BAD_JSON', 'Request body is not valid JSON');
     }
+    if (isUniqueViolation(err)) {
+      return fail(res, 409, 'ALREADY_EXISTS', 'That already exists');
+    }
     console.error('[rivo] error:', err);
     return fail(res, 500, 'SERVER_ERROR', 'Something went wrong on the server');
   });
@@ -5226,15 +5925,39 @@ async function createApp(options = {}) {
     socket.join(`user:${userId}`);
     if (!onlineSockets.has(userId)) onlineSockets.set(userId, new Set());
     onlineSockets.get(userId).add(socket.id);
+    if (socket.data.sessionId) {
+      if (!socketsBySession.has(socket.data.sessionId)) {
+        socketsBySession.set(socket.data.sessionId, new Set());
+      }
+      socketsBySession.get(socket.data.sessionId).add(socket.id);
+    }
+    // Per-socket token buckets: burst capacity + refill per second.
+    const buckets = new Map();
+    function socketAllow(key, capacity, refillPerSec) {
+      const nowMs = Date.now();
+      let bucket = buckets.get(key);
+      if (!bucket) {
+        bucket = { tokens: capacity, at: nowMs };
+        buckets.set(key, bucket);
+      }
+      bucket.tokens = Math.min(
+        capacity, bucket.tokens + ((nowMs - bucket.at) / 1000) * refillPerSec
+      );
+      bucket.at = nowMs;
+      if (bucket.tokens < 1) return false;
+      bucket.tokens -= 1;
+      return true;
+    }
 
     socket.on('message:send', async (payload, ack) => {
       try {
+        if (!socketAllow('message', 30, 0.5)) throw new Error('Too many messages, slow down');
         const recipientId = parseId(payload && payload.recipientId);
         const text = payload && typeof payload.text === 'string' ? payload.text.trim() : '';
         if (!recipientId || recipientId === userId) throw new Error('Invalid recipientId');
         if (text.length < 1 || text.length > 2000) throw new Error('text must be 1-2000 characters');
         const recipient = await getUserById(recipientId);
-        if (!recipient) throw new Error('Recipient not found');
+        if (!recipient || recipient.banned) throw new Error('Recipient not found');
         if (await isBlockedEither(userId, recipientId)) {
           throw new Error('You cannot message this user');
         }
@@ -5245,18 +5968,22 @@ async function createApp(options = {}) {
       }
     });
 
-    socket.on('typing:start', (payload) => {
-      const recipientId = parseId(payload && payload.recipientId);
-      if (recipientId) io.to(`user:${recipientId}`).emit('typing:start', { fromUserId: userId });
-    });
-    socket.on('typing:stop', (payload) => {
-      const recipientId = parseId(payload && payload.recipientId);
-      if (recipientId) io.to(`user:${recipientId}`).emit('typing:stop', { fromUserId: userId });
-    });
+    async function relayTyping(event, payload) {
+      try {
+        if (!socketAllow('typing', 20, 2)) return;
+        const recipientId = parseId(payload && payload.recipientId);
+        if (!recipientId || recipientId === userId) return;
+        if (await isBlockedEither(userId, recipientId)) return;
+        io.to(`user:${recipientId}`).emit(event, { fromUserId: userId });
+      } catch { /* typing is best-effort */ }
+    }
+    socket.on('typing:start', (payload) => relayTyping('typing:start', payload));
+    socket.on('typing:stop', (payload) => relayTyping('typing:stop', payload));
 
     // ---------- Group chat realtime ----------
     socket.on('group:message:send', async (payload, ack) => {
       try {
+        if (!socketAllow('message', 30, 0.5)) throw new Error('Too many messages, slow down');
         const groupId = parseId(payload && payload.groupId);
         const text = payload && typeof payload.text === 'string' ? payload.text.trim() : '';
         if (!groupId) throw new Error('Invalid groupId');
@@ -5275,12 +6002,19 @@ async function createApp(options = {}) {
 
     async function relayGroupTyping(event, payload) {
       try {
+        if (!socketAllow('typing', 20, 2)) return;
         const groupId = parseId(payload && payload.groupId);
         if (!groupId) return;
         if (!(await isGroupMember(groupId, userId))) return; // silent drop
         const members = await getGroupMembers(groupId);
+        const blockedRows = await query(
+          `SELECT blocked_id AS id FROM blocks WHERE blocker_id = $1
+           UNION SELECT blocker_id AS id FROM blocks WHERE blocked_id = $1`,
+          [userId]
+        );
+        const blockedIds = new Set(blockedRows.rows.map((r) => Number(r.id)));
         for (const member of members) {
-          if (Number(member.id) !== userId) {
+          if (Number(member.id) !== userId && !blockedIds.has(Number(member.id))) {
             io.to(`user:${member.id}`).emit(event, { groupId, fromUserId: userId });
           }
         }
@@ -5316,6 +6050,9 @@ async function createApp(options = {}) {
 
     socket.on('call:invite', async (payload, ack) => {
       try {
+        if (!socketAllow('call_invite', 5, 5 / 60)) {
+          return callError(ack, 'RATE_LIMITED', 'Too many call attempts, try again later');
+        }
         const toUserId = parseId(payload && (payload.toUserId ?? payload.recipientId ?? payload.calleeId));
         const kind = payload && payload.kind === undefined ? 'voice' : payload && payload.kind;
         if (!toUserId) return callError(ack, 'VALIDATION', 'toUserId is required');
@@ -5333,15 +6070,22 @@ async function createApp(options = {}) {
           [userId, toUserId]
         );
         const callee = calleeRows[0];
-        if (!callee) return callError(ack, 'NOT_FOUND', 'User not found');
+        if (!callee || callee.banned) return callError(ack, 'NOT_FOUND', 'User not found');
         if (callee.blocked_either) {
           return callError(ack, 'BLOCKED', 'You cannot call this user');
         }
 
         const callId = crypto.randomUUID();
 
-        // Busy: recipient (or the caller) is already in a ringing/active call.
-        if (activeCallByUser.has(toUserId) || activeCallByUser.has(userId)) {
+        // Caller already in a call: busy, and NO history row (the
+        // callee was never actually rung and must not see one).
+        if (activeCallByUser.has(userId)) {
+          socket.emit('call:busy', { callId, toUserId, kind });
+          if (typeof ack === 'function') ack({ ok: false, code: 'BUSY', callId, toUserId, kind });
+          return undefined;
+        }
+        // Callee busy: history row records the busy attempt.
+        if (activeCallByUser.has(toUserId)) {
           insertCallRow(userId, toUserId, kind, 'busy', true); // history, off the hot path
           socket.emit('call:busy', { callId, toUserId, kind });
           if (typeof ack === 'function') ack({ ok: false, code: 'BUSY', callId, toUserId, kind });
@@ -5378,6 +6122,22 @@ async function createApp(options = {}) {
         // call state changes, so history stays consistent.
         call.dbPromise = insertCallRow(userId, toUserId, kind, 'ringing')
           .then((id) => { call.dbId = id; return id; });
+        // Ringing timeout (45s): unanswered calls become missed and
+        // both sides are told, freeing both users.
+        const ringTimeoutMs = Number(options.ringTimeoutMs || 45000);
+        call.ringTimer = setTimeout(async () => {
+          if (!activeCalls.has(callId) || call.state !== 'ringing') return;
+          cleanupCall(call);
+          io.to(`user:${userId}`).emit('call:missed', { callId, toUserId, kind, reason: 'timeout' });
+          io.to(`user:${userId}`).emit(
+            'call:ended', callPayload(call, toUserId, { reason: 'timeout' })
+          );
+          io.to(`user:${toUserId}`).emit(
+            'call:ended', callPayload(call, userId, { reason: 'timeout' })
+          );
+          await updateCallRow(call, 'missed', true);
+        }, ringTimeoutMs);
+        if (typeof call.ringTimer.unref === 'function') call.ringTimer.unref();
 
         io.to(`user:${toUserId}`).emit('call:incoming', {
           callId,
@@ -5446,6 +6206,9 @@ async function createApp(options = {}) {
     });
 
     socket.on('call:signal', (payload, ack) => {
+      if (!socketAllow('call_signal', 120, 20)) {
+        return callError(ack, 'RATE_LIMITED', 'Too many signals, slow down');
+      }
       const call = getParticipantCall(payload, ack);
       if (!call) return;
       if (!payload || payload.data === undefined) {
@@ -5467,6 +6230,13 @@ async function createApp(options = {}) {
     });
 
     socket.on('disconnect', async () => {
+      if (socket.data.sessionId) {
+        const sessionSockets = socketsBySession.get(socket.data.sessionId);
+        if (sessionSockets) {
+          sessionSockets.delete(socket.id);
+          if (sessionSockets.size === 0) socketsBySession.delete(socket.data.sessionId);
+        }
+      }
       const sockets = onlineSockets.get(userId);
       if (sockets) {
         sockets.delete(socket.id);
@@ -5492,7 +6262,9 @@ async function createApp(options = {}) {
     server,
     io,
     db,
+    maintenance: runMaintenance,
     async close() {
+      clearInterval(maintenanceTimer);
       io.close();
       await new Promise((resolve) => server.close(resolve));
       await db.close();

@@ -12,6 +12,9 @@
  */
 
 async function createDb() {
+  if (!process.env.DATABASE_URL && process.env.NODE_ENV === 'production') {
+    throw new Error('DATABASE_URL environment variable is required in production');
+  }
   let pool;
   let mode;
 
@@ -439,10 +442,57 @@ const MIGRATIONS_SQL = `
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
     CREATE INDEX IF NOT EXISTS idx_ads_active_created ON ads(active, created_at DESC);
+
+    -- Security-hardening additions (additive/idempotent).
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT false;
+    UPDATE users SET email_verified = false WHERE email_verified IS NULL;
+    -- Rolling failed-code-guess ledger (survives code regeneration).
+    CREATE TABLE IF NOT EXISTS code_attempt_events (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL,
+      failed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS idx_code_attempts_user_time
+      ON code_attempt_events(user_id, kind, failed_at DESC);
+    -- Per-user-per-day view/ad counter dedupe.
+    CREATE TABLE IF NOT EXISTS counter_events (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL,
+      target_id INTEGER NOT NULL,
+      day TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (user_id, kind, target_id, day)
+    );
+    -- Normalize payment trxids so the partial unique index below is
+    -- case-insensitive in effect.
+    UPDATE payment_requests SET trxid = upper(trxid)
+     WHERE trxid <> upper(trxid);
 `;
+
+// Partial unique indexes are created separately and best-effort: if a
+// legacy live database already contains duplicates, index creation
+// would fail and must not stop the server booting (app-level checks
+// still enforce the rules; an admin can clean duplicates and the
+// index will be created on the next boot).
+const PARTIAL_INDEX_SQL = [
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_trxid_unique
+     ON payment_requests(trxid) WHERE status <> 'rejected'`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_one_pending
+     ON payment_requests(user_id) WHERE status = 'pending'`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_reports_one_open
+     ON reports(reporter_id, target_type, target_id) WHERE status = 'open'`,
+];
 
 async function applyMigrations(query) {
   await query(MIGRATIONS_SQL);
+  for (const sql of PARTIAL_INDEX_SQL) {
+    try {
+      await query(sql);
+    } catch (err) {
+      console.warn('[rivo] could not create partial unique index (legacy duplicates?):', err.message);
+    }
+  }
 }
 
 async function applySchema(query) {
