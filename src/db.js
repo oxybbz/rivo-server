@@ -403,6 +403,42 @@ const MIGRATIONS_SQL = `
       attempts INTEGER NOT NULL DEFAULT 0,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
+
+    -- People-you-may-know dismissals: one row per (user, dismissed
+    -- user) pair; dismissed users stop appearing in that user's
+    -- suggestions. Suggestions themselves are computed live from
+    -- real users/follows, nothing is seeded.
+    CREATE TABLE IF NOT EXISTS suggestion_dismissals (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      dismissed_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (user_id, dismissed_user_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_suggestion_dismissals_dismissed
+      ON suggestion_dismissals(dismissed_user_id);
+
+    -- Ads: created only by admins from the panel, labelled "Ad" in
+    -- the app. image_url is an http(s) URL, a data image, or an
+    -- uploaded /api/media/<id>?t=... path. starts_at/ends_at are an
+    -- optional display window (NULL = open-ended). impressions and
+    -- clicks are real counters incremented by the app endpoints.
+    CREATE TABLE IF NOT EXISTS ads (
+      id SERIAL PRIMARY KEY,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL DEFAULT '',
+      image_url TEXT,
+      link_url TEXT NOT NULL,
+      cta_text TEXT NOT NULL DEFAULT 'Learn more',
+      active BOOLEAN NOT NULL DEFAULT true,
+      starts_at TIMESTAMPTZ,
+      ends_at TIMESTAMPTZ,
+      impressions BIGINT NOT NULL DEFAULT 0,
+      clicks BIGINT NOT NULL DEFAULT 0,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS idx_ads_active_created ON ads(active, created_at DESC);
 `;
 
 async function applyMigrations(query) {

@@ -62,7 +62,6 @@
     --danger: #f87171;
     --danger-soft: rgba(248,113,113,.14);
     --danger-text: color-mix(in srgb, var(--danger) 68%, var(--text));
-    --warn: #fbbf24;
     --input-bg: rgba(0,0,0,.34);
     --row-bg: rgba(255,255,255,.04);
     --row-hover: rgba(255,255,255,.085);
@@ -315,6 +314,12 @@
 
   /* Announcement */
   .announce-grid { display: grid; gap: 14px; max-width: 640px; }
+
+  /* Ads */
+  .ad-check { display: flex; align-items: center; gap: 10px; margin-top: 26px; cursor: pointer; }
+  .ad-check input { width: auto; accent-color: var(--accent); }
+  .ad-preview { width: 96px; height: 96px; border-radius: var(--radius-sm); object-fit: cover;
+    border: 1px solid var(--border); background: var(--input-bg); }
   textarea { min-height: 130px; resize: vertical; }
 
   /* Themes panel */
@@ -514,6 +519,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
         <span class="nav-label">Music</span>
       </button>
+      <button type="button" data-tab="ads">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/><path d="M7 15.5h6M7 12.5h3"/></svg>
+        <span class="nav-label">Ads</span>
+      </button>
       <button type="button" data-tab="settings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg>
         <span class="nav-label">Settings</span>
@@ -697,6 +706,42 @@
           </table>
         </div>
         <div id="musicEmpty" class="empty hidden">The music library is empty. Add a licensed track above.</div>
+      </div>
+    </section>
+
+    <section id="tab-ads" class="hidden">
+      <div class="card" style="margin-bottom:16px">
+        <h2 id="adFormTitle" style="font-size:20px;font-weight:800;margin-bottom:6px">Create ad</h2>
+        <p class="muted" style="margin-bottom:14px">Ads you create here are shown in the app labelled "Ad". Only active ads inside their start/end window are served. Upload an image (max 2 MB: png, jpeg, webp, gif) or paste an image URL.</p>
+        <div class="settings-grid">
+          <div><label for="adTitle">Title</label><input id="adTitle" type="text" maxlength="120" placeholder="Ad title"></div>
+          <div><label for="adLinkUrl">Link URL</label><input id="adLinkUrl" type="url" placeholder="https://example.com"></div>
+          <div class="wide"><label for="adBody">Body</label><textarea id="adBody" maxlength="500" style="min-height:80px" placeholder="Ad text (optional)"></textarea></div>
+          <div><label for="adCtaText">Button text</label><input id="adCtaText" type="text" maxlength="40" placeholder="Learn more"></div>
+          <div><label for="adImageFile">Image file</label><input id="adImageFile" type="file" accept="image/png,image/jpeg,image/webp,image/gif"></div>
+          <div><label for="adImageUrl">Image URL (if no file)</label><input id="adImageUrl" type="url" placeholder="https://..."></div>
+          <div><label for="adStartsAt">Starts at (optional)</label><input id="adStartsAt" type="datetime-local"></div>
+          <div><label for="adEndsAt">Ends at (optional)</label><input id="adEndsAt" type="datetime-local"></div>
+          <div><label class="ad-check" for="adActive"><input id="adActive" type="checkbox" checked> Active</label></div>
+          <div id="adPreviewWrap" class="hidden"><label>Current image</label><img id="adPreview" class="ad-preview" alt=""></div>
+        </div>
+        <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+          <button id="adSave" class="primary" type="button">Create ad</button>
+          <button id="adCancel" type="button" class="hidden">Cancel edit</button>
+          <span class="muted" id="adResult"></span>
+        </div>
+      </div>
+      <div class="card">
+        <div class="toolbar">
+          <button id="adsRefresh" type="button">Refresh</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Ad</th><th>Status</th><th>Impressions</th><th>Clicks</th><th>Window</th><th>Actions</th></tr></thead>
+            <tbody id="adsBody"></tbody>
+          </table>
+        </div>
+        <div id="adsEmpty" class="empty hidden">No ads yet. Create the first ad above.</div>
       </div>
     </section>
 
@@ -991,6 +1036,7 @@ var PAGE_TITLES = {
   payments: ['Payments', 'Approve or reject blue-tick payment requests.'],
   reports: ['Reports', 'Review open reports and act on reported users and posts.'],
   music: ['Music', 'Licensed tracks available in the app library.'],
+  ads: ['Ads', 'Create and manage ads shown in the app, labelled "Ad".'],
   settings: ['Settings', 'Panel theme, blue-tick price, payment numbers and app version.'],
   announce: ['Announcement', 'Send a notification to every user who is not banned.']
 };
@@ -1008,7 +1054,7 @@ $('tabs').addEventListener('click', function (e) {
   Array.prototype.forEach.call($('tabs').children, function (b) {
     b.classList.toggle('active', b === btn);
   });
-  ['dashboard', 'users', 'posts', 'groups', 'payments', 'reports', 'music', 'settings', 'announce'].forEach(function (name) {
+  ['dashboard', 'users', 'posts', 'groups', 'payments', 'reports', 'music', 'ads', 'settings', 'announce'].forEach(function (name) {
     $('tab-' + name).classList.toggle('hidden', name !== tab);
   });
   updatePageHead(tab);
@@ -1019,6 +1065,7 @@ $('tabs').addEventListener('click', function (e) {
   if (tab === 'payments') loadPayments();
   if (tab === 'reports') loadReports();
   if (tab === 'music') loadMusic();
+  if (tab === 'ads') loadAds();
   if (tab === 'settings') loadSettings();
 });
 
@@ -1544,6 +1591,175 @@ $('musicUpload').addEventListener('click', function () {
     $('musicUpload').disabled = false;
   };
   reader.readAsDataURL(file);
+});
+
+/* Ads */
+var adsById = {};
+var adEditingId = null;
+function safeAdImgUrl(url) {
+  if (typeof url !== 'string') return '';
+  if (/^https:\/\//.test(url) || /^data:image\//.test(url)
+    || /^\/api\/media\/\d+\?t=[A-Za-z0-9_-]+$/.test(url)) return url;
+  return '';
+}
+function adWindowText(ad) {
+  if (!ad.startsAt && !ad.endsAt) return 'Always';
+  return (ad.startsAt ? fmtDate(ad.startsAt) : 'Now')
+    + ' to ' + (ad.endsAt ? fmtDate(ad.endsAt) : 'no end');
+}
+function loadAds() {
+  api('GET', '/api/admin/ads').then(function (data) {
+    adsById = {};
+    $('adsEmpty').classList.toggle('hidden', data.ads.length > 0);
+    $('adsBody').innerHTML = data.ads.map(function (ad) {
+      adsById[ad.id] = ad;
+      var img = safeAdImgUrl(ad.imageUrl);
+      var thumb = img
+        ? '<img class="thumb" src="' + esc(img) + '" alt="">'
+        : '<span class="thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/></svg></span>';
+      return '<tr><td><div class="person">' + thumb
+        + '<div><div class="nm">' + esc(ad.title) + '</div>'
+        + '<div class="un">' + esc(ad.body || '') + '</div>'
+        + '<div class="un">' + esc(ad.linkUrl) + ' · ' + esc(ad.ctaText) + '</div></div></div></td>'
+        + '<td>' + (ad.active
+          ? '<span class="badge">Active</span>'
+          : '<span class="badge gray">Inactive</span>') + '</td>'
+        + '<td>' + esc(fmtNum(ad.impressions)) + '</td>'
+        + '<td>' + esc(fmtNum(ad.clicks)) + '</td>'
+        + '<td>' + esc(adWindowText(ad)) + '</td>'
+        + '<td><div class="actions">'
+        + '<button type="button" class="small" data-ad-edit="' + esc(ad.id) + '">Edit</button>'
+        + '<button type="button" class="small" data-ad-toggle="' + esc(ad.id) + '">'
+        + (ad.active ? 'Deactivate' : 'Activate') + '</button>'
+        + '<button type="button" class="small danger" data-ad-delete="' + esc(ad.id) + '">Delete</button>'
+        + '</div></td></tr>';
+    }).join('');
+  }).catch(function (err) { if (err.status !== 401) toast(err.message, true); });
+}
+function toLocalInputValue(iso) {
+  if (!iso) return '';
+  var d = new Date(iso);
+  if (isNaN(d)) return '';
+  function pad(n) { return String(n).padStart(2, '0'); }
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+    + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+function resetAdForm() {
+  adEditingId = null;
+  $('adFormTitle').textContent = 'Create ad';
+  $('adSave').textContent = 'Create ad';
+  $('adCancel').classList.add('hidden');
+  $('adTitle').value = ''; $('adBody').value = '';
+  $('adLinkUrl').value = ''; $('adCtaText').value = '';
+  $('adImageFile').value = ''; $('adImageUrl').value = '';
+  $('adStartsAt').value = ''; $('adEndsAt').value = '';
+  $('adActive').checked = true;
+  $('adPreviewWrap').classList.add('hidden');
+  $('adPreview').removeAttribute('src');
+}
+function editAd(ad) {
+  adEditingId = ad.id;
+  $('adFormTitle').textContent = 'Edit ad';
+  $('adSave').textContent = 'Save changes';
+  $('adCancel').classList.remove('hidden');
+  $('adTitle').value = ad.title || '';
+  $('adBody').value = ad.body || '';
+  $('adLinkUrl').value = ad.linkUrl || '';
+  $('adCtaText').value = ad.ctaText || '';
+  $('adImageFile').value = '';
+  // An uploaded media path is kept as-is unless a new file/URL is set.
+  $('adImageUrl').value = ad.imageUrl || '';
+  $('adStartsAt').value = toLocalInputValue(ad.startsAt);
+  $('adEndsAt').value = toLocalInputValue(ad.endsAt);
+  $('adActive').checked = Boolean(ad.active);
+  var img = safeAdImgUrl(ad.imageUrl);
+  if (img) {
+    $('adPreview').src = img;
+    $('adPreviewWrap').classList.remove('hidden');
+  } else {
+    $('adPreviewWrap').classList.add('hidden');
+    $('adPreview').removeAttribute('src');
+  }
+  $('tab-ads').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+$('adsRefresh').addEventListener('click', loadAds);
+$('adCancel').addEventListener('click', resetAdForm);
+$('adsBody').addEventListener('click', function (e) {
+  var editBtn = e.target.closest('button[data-ad-edit]');
+  var toggleBtn = e.target.closest('button[data-ad-toggle]');
+  var deleteBtn = e.target.closest('button[data-ad-delete]');
+  if (editBtn) {
+    var ad = adsById[editBtn.getAttribute('data-ad-edit')];
+    if (ad) editAd(ad);
+    return;
+  }
+  if (toggleBtn) {
+    var toggleAd = adsById[toggleBtn.getAttribute('data-ad-toggle')];
+    if (!toggleAd) return;
+    toggleBtn.disabled = true;
+    api('PATCH', '/api/admin/ads/' + toggleAd.id, { active: !toggleAd.active })
+      .then(function () {
+        toast(toggleAd.active ? 'Ad deactivated' : 'Ad activated');
+        loadAds();
+      }).catch(function (err) { toast(err.message, true); })
+      .then(function () { toggleBtn.disabled = false; });
+    return;
+  }
+  if (deleteBtn) {
+    var deleteAd = adsById[deleteBtn.getAttribute('data-ad-delete')];
+    if (!deleteAd) return;
+    confirmModal('Delete this ad?', '"' + deleteAd.title + '" will stop being shown and its counters will be removed.', 'Delete ad')
+      .then(function (yes) {
+        if (!yes) return undefined;
+        return api('DELETE', '/api/admin/ads/' + deleteAd.id).then(function () {
+          toast('Ad deleted');
+          if (adEditingId === deleteAd.id) resetAdForm();
+          loadAds();
+        });
+      }).catch(function (err) { toast(err.message, true); });
+  }
+});
+$('adSave').addEventListener('click', function () {
+  var title = $('adTitle').value.trim();
+  var linkUrl = $('adLinkUrl').value.trim();
+  if (!title || !linkUrl) { toast('Title and link URL are required', true); return; }
+  var file = $('adImageFile').files[0];
+  if (file && file.size > 2 * 1024 * 1024) { toast('Image is too large (max 2 MB)', true); return; }
+  var payload = {
+    title: title,
+    body: $('adBody').value.trim(),
+    linkUrl: linkUrl,
+    ctaText: $('adCtaText').value.trim(),
+    imageUrl: $('adImageUrl').value.trim() || null,
+    active: $('adActive').checked,
+    startsAt: $('adStartsAt').value ? new Date($('adStartsAt').value).toISOString() : null,
+    endsAt: $('adEndsAt').value ? new Date($('adEndsAt').value).toISOString() : null
+  };
+  $('adSave').disabled = true;
+  var uploadImage = file ? new Promise(function (resolve, reject) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      var base64 = String(reader.result).split(',')[1] || '';
+      var ext = (file.name.split('.').pop() || '').toLowerCase();
+      var mime = file.type || ({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' })[ext] || '';
+      api('POST', '/api/media', { kind: 'image', mimeType: mime, dataBase64: base64 })
+        .then(function (data) { payload.imageUrl = data.url; resolve(); })
+        .catch(reject);
+    };
+    reader.onerror = function () { reject(new Error('Could not read that file')); };
+    reader.readAsDataURL(file);
+  }) : Promise.resolve();
+  uploadImage.then(function () {
+    return adEditingId
+      ? api('PATCH', '/api/admin/ads/' + adEditingId, payload)
+      : api('POST', '/api/admin/ads', payload);
+  }).then(function () {
+    toast(adEditingId ? 'Ad updated' : 'Ad created');
+    $('adResult').textContent = 'Saved ' + new Date().toLocaleTimeString();
+    resetAdForm();
+    loadAds();
+  }).catch(function (err) { toast(err.message, true); })
+    .then(function () { $('adSave').disabled = false; });
 });
 
 /* Settings */

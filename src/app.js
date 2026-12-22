@@ -20,6 +20,8 @@ const MAX_VIDEO_BYTES = 12 * 1024 * 1024; // 12 MB decoded reel video cap
 const MAX_VIDEO_BYTES_VERIFIED = 25 * 1024 * 1024; // blue-tick subscribers
 const MAX_MUSIC_BYTES = 8 * 1024 * 1024; // 8 MB decoded audio cap
 const VIDEO_MIME_TYPES = ['video/mp4', 'video/webm', 'video/quicktime'];
+const IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+const MAX_AD_IMAGE_BYTES = 2 * 1024 * 1024; // 2 MB decoded ad image cap
 // Accepted music uploads. Both full MIME types and bare extensions
 // ('mp3', 'm4a', ...) are accepted and normalized to the MIME type.
 const MUSIC_MIME_TYPES = {
@@ -54,9 +56,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 13,
-  latestVersionName: '3.0',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v3.0/rivo.apk',
+  latestVersionCode: 14,
+  latestVersionName: '3.1',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v3.1/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
 };
@@ -220,6 +222,126 @@ function isValidImageValue(value) {
 
 function isValidHttpUrl(value) {
   return typeof value === 'string' && value.length <= 2048 && /^https?:\/\/\S+$/.test(value);
+}
+
+/**
+ * Ad image: an http(s) URL, an uploaded media path returned by
+ * POST /api/media (kind 'image', admin-only), or a small base64 data
+ * image (same cap as avatars). Anything else (javascript:, relative
+ * paths other than the media path, ...) is rejected.
+ */
+function isValidAdImageValue(value) {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  if (/^\/api\/media\/\d+\?t=[A-Za-z0-9_-]+$/.test(value)) return true;
+  return isValidImageValue(value);
+}
+
+function adDateValue(value) {
+  if (!value) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+/** Ad shape for the app; admin=true adds counters/window/audit fields. */
+function publicAd(row, { admin = false } = {}) {
+  const ad = {
+    id: Number(row.id),
+    title: row.title,
+    body: row.body || '',
+    imageUrl: row.image_url || null,
+    linkUrl: row.link_url,
+    ctaText: row.cta_text || 'Learn more',
+  };
+  if (admin) {
+    ad.active = Boolean(row.active);
+    ad.startsAt = adDateValue(row.starts_at);
+    ad.endsAt = adDateValue(row.ends_at);
+    ad.impressions = Number(row.impressions || 0);
+    ad.clicks = Number(row.clicks || 0);
+    ad.createdBy = row.created_by ? Number(row.created_by) : null;
+    ad.createdAt = adDateValue(row.created_at);
+    ad.updatedAt = adDateValue(row.updated_at);
+  }
+  return ad;
+}
+
+/**
+ * Validate ad create/patch input. With `existing` (a DB row) the
+ * input is a partial patch merged over the current values, then the
+ * merged ad is validated as a whole. Returns { values } with DB-ready
+ * fields or { error }.
+ */
+function parseAdInput(body, existing = null) {
+  const input = body && typeof body === 'object' ? body : {};
+  const pick = (key, fallback) => (input[key] === undefined ? fallback : input[key]);
+
+  const titleRaw = pick('title', existing ? existing.title : '');
+  const title = typeof titleRaw === 'string' ? titleRaw.trim() : null;
+  if (title === null || title.length < 1 || title.length > 120) {
+    return { error: 'title must be 1-120 characters' };
+  }
+
+  const bodyRaw = pick('body', existing ? existing.body : '');
+  const adBody = bodyRaw === null ? '' : (typeof bodyRaw === 'string' ? bodyRaw.trim() : null);
+  if (adBody === null || adBody.length > 500) {
+    return { error: 'body must be at most 500 characters' };
+  }
+
+  const ctaRaw = pick('ctaText', existing ? existing.cta_text : 'Learn more');
+  let ctaText = typeof ctaRaw === 'string' ? ctaRaw.trim() : null;
+  if (ctaText === null || ctaText.length > 40) {
+    return { error: 'ctaText must be at most 40 characters' };
+  }
+  if (!ctaText) ctaText = 'Learn more';
+
+  const linkRaw = pick('linkUrl', existing ? existing.link_url : '');
+  const linkUrl = typeof linkRaw === 'string' ? linkRaw.trim() : '';
+  if (!isValidHttpUrl(linkUrl)) {
+    return { error: 'linkUrl is required and must be an http(s) URL' };
+  }
+
+  const imageRaw = pick('imageUrl', existing ? existing.image_url : null);
+  let imageUrl = null;
+  if (imageRaw !== null && imageRaw !== undefined && imageRaw !== '') {
+    imageUrl = typeof imageRaw === 'string' ? imageRaw.trim() : null;
+    if (!imageUrl || !isValidAdImageValue(imageUrl)) {
+      return { error: 'imageUrl must be an http(s) URL, an uploaded /api/media/... path, or a small base64 data image' };
+    }
+  }
+
+  const activeRaw = pick('active', existing ? Boolean(existing.active) : true);
+  if (typeof activeRaw !== 'boolean') {
+    return { error: 'active must be true or false' };
+  }
+
+  const parseWindowDate = (key, fallback) => {
+    const raw = pick(key, fallback);
+    if (raw === null || raw === undefined || raw === '') return { value: null };
+    if (typeof raw !== 'string' && !(raw instanceof Date)) return { error: true };
+    const date = raw instanceof Date ? raw : new Date(raw);
+    if (Number.isNaN(date.getTime())) return { error: true };
+    return { value: date.toISOString() };
+  };
+  const starts = parseWindowDate('startsAt', existing ? existing.starts_at : null);
+  if (starts.error) return { error: 'startsAt must be a valid date/time' };
+  const ends = parseWindowDate('endsAt', existing ? existing.ends_at : null);
+  if (ends.error) return { error: 'endsAt must be a valid date/time' };
+  if (starts.value && ends.value && new Date(ends.value) <= new Date(starts.value)) {
+    return { error: 'endsAt must be after startsAt' };
+  }
+
+  return {
+    values: {
+      title,
+      body: adBody,
+      imageUrl,
+      linkUrl,
+      ctaText,
+      active: activeRaw,
+      startsAt: starts.value,
+      endsAt: ends.value,
+    },
+  };
 }
 
 /**
@@ -458,7 +580,9 @@ async function defaultMailer({ to, subject, text, html }) {
 
 // ---------- Public website (landing / download / privacy / profiles) ----------
 // Self-contained server-rendered HTML: inline CSS, inline SVG icons,
-// no CDN, no scripts, no tracking. Dark green glass theme, bold type.
+// no CDN, no tracking; one same-origin /site.js for theme + reveal. Two colours only (reference:
+// white/pale glass + green, black/dark glass + green), bold type.
+// The one exception is the blue-tick badge itself, which stays blue.
 // The ghost logo is served from src/logo.png at /logo.png (another
 // builder owns that file; pages reference it and degrade gracefully
 // with alt text if it is missing).
@@ -471,9 +595,35 @@ const WEB_CSS = `
   @font-face { font-family:'Noto Sans Bengali'; src:url('/fonts/NotoSansBengali-Bold.woff2') format('woff2');
     font-weight:700 800; font-style:normal; font-display:swap; }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  :root { --bg:#04120a; --panel:rgba(255,255,255,.07); --panel2:rgba(255,255,255,.10);
+  /* Two colours, two modes (reference): dark = black glass + green
+     (default), light = white/pale glass + green. /site.js sets
+     data-theme on <html> pre-paint from localStorage. */
+  :root, :root[data-theme="dark"] { color-scheme:dark;
+    --bg:#04120a; --panel:rgba(255,255,255,.07); --panel2:rgba(255,255,255,.10);
     --line:rgba(255,255,255,.15); --text:#f2fff6; --muted:#b7d6c2;
-    --accent:#22c55e; --accent2:#4ade80; --blue:#1d9bf0; }
+    --accent:#22c55e; --accent2:#4ade80; --accent-ink:#04120a; --btn-hover:#4ade80;
+    --nav-bg:rgba(4,18,10,.62); --glass:rgba(255,255,255,.08);
+    --glass-line:rgba(255,255,255,.18); --dot:rgba(255,255,255,.13);
+    --fan-bg:linear-gradient(160deg, rgba(255,255,255,.10), rgba(34,197,94,.10) 60%, rgba(0,0,0,.35));
+    --fan3-bg:linear-gradient(160deg, rgba(74,222,128,.22), rgba(34,197,94,.12) 55%, rgba(0,0,0,.4));
+    --band-dark-bg:linear-gradient(150deg, rgba(255,255,255,.07), rgba(34,197,94,.10) 55%, rgba(0,0,0,.3)), #070a08;
+    --band-green-bg:linear-gradient(150deg, rgba(34,197,94,.38), rgba(21,128,61,.28) 55%, rgba(0,0,0,.25)), #04140a;
+    --shot-bg:linear-gradient(145deg, rgba(255,255,255,.09), rgba(34,197,94,.12) 60%, rgba(0,0,0,.4));
+    --shot-a-bg:linear-gradient(145deg, rgba(74,222,128,.26), rgba(20,83,45,.35) 60%, rgba(0,0,0,.45));
+    --landing-bg:#050807; --profile-bg:#03240f; }
+  :root[data-theme="light"] { color-scheme:light;
+    --bg:#eef6f0; --panel:rgba(255,255,255,.72); --panel2:rgba(255,255,255,.88);
+    --line:rgba(20,83,45,.16); --text:#0b2e16; --muted:#476354;
+    --accent:#16a34a; --accent2:#15803d; --accent-ink:#fff; --btn-hover:#15803d;
+    --nav-bg:rgba(255,255,255,.74); --glass:rgba(255,255,255,.78);
+    --glass-line:rgba(20,83,45,.18); --dot:rgba(20,83,45,.12);
+    --fan-bg:linear-gradient(160deg, rgba(255,255,255,.92), rgba(34,197,94,.14) 60%, rgba(220,242,200,.55));
+    --fan3-bg:linear-gradient(160deg, rgba(220,242,200,.95), rgba(74,222,128,.35) 55%, rgba(255,255,255,.9));
+    --band-dark-bg:linear-gradient(150deg, rgba(255,255,255,.92), rgba(34,197,94,.12) 55%, rgba(238,246,240,.8)), #f4fbef;
+    --band-green-bg:linear-gradient(150deg, rgba(74,222,128,.38), rgba(34,197,94,.22) 55%, rgba(255,255,255,.65)), #e7f6da;
+    --shot-bg:linear-gradient(145deg, rgba(255,255,255,.94), rgba(34,197,94,.14) 60%, rgba(220,242,200,.6));
+    --shot-a-bg:linear-gradient(145deg, rgba(74,222,128,.42), rgba(220,242,200,.75) 60%, rgba(255,255,255,.92));
+    --landing-bg:#eef6f0; --profile-bg:#e7f6da; }
   html { max-width:100%; overflow-x:hidden; }
   body { font-family:'Inter','Noto Sans Bengali',system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
     background: radial-gradient(1100px 650px at 80% -10%, rgba(34,197,94,.30), transparent 60%),
@@ -485,7 +635,7 @@ const WEB_CSS = `
   h1,h2,h3,.pname,nav .brand,.price { font-weight:800; }
   .wrap { width:100%; max-width:1180px; margin:0 auto; padding:0 22px; }
   nav { display:flex; align-items:center; gap:14px; padding:13px 20px; position:sticky; top:12px; z-index:50;
-    margin-top:14px; max-width:100%; background:rgba(4,18,10,.62); border:1px solid var(--line);
+    margin-top:14px; max-width:100%; background:var(--nav-bg); border:1px solid var(--line);
     border-radius:999px; backdrop-filter:blur(14px); box-shadow:0 14px 38px rgba(0,0,0,.38); }
   nav .brand { display:flex; align-items:center; gap:12px; color:var(--text); text-decoration:none;
     font-size:29px; letter-spacing:-.5px; min-width:0; flex:none; }
@@ -493,17 +643,29 @@ const WEB_CSS = `
   nav .links { margin-left:auto; display:flex; gap:24px; flex-wrap:wrap; justify-content:flex-end; }
   nav .links a { color:var(--muted); text-decoration:none; font-weight:800; font-size:17px; white-space:nowrap; }
   nav .links a:hover { color:var(--text); }
-  .btn { display:inline-block; max-width:100%; background:var(--accent); color:#04120a; text-decoration:none;
+  .theme-toggle { flex:none; display:inline-flex; align-items:center; gap:8px; cursor:pointer;
+    font:inherit; font-weight:800; font-size:15px; color:var(--text);
+    background:var(--glass); border:1px solid var(--glass-line); border-radius:999px;
+    padding:10px 17px; backdrop-filter:blur(8px);
+    transition:border-color .18s ease, box-shadow .18s ease, transform .18s ease; }
+  .theme-toggle:hover { border-color:rgba(74,222,128,.65);
+    box-shadow:0 8px 24px rgba(34,197,94,.28); transform:translateY(-1px); }
+  .theme-toggle svg { width:18px; height:18px; flex:none; color:var(--accent2); }
+  :root[data-theme="dark"] .theme-toggle .icon-moon { display:none; }
+  :root[data-theme="light"] .theme-toggle .icon-sun { display:none; }
+  @media (prefers-reduced-motion: reduce) { .theme-toggle { transition:none; }
+    .theme-toggle:hover { transform:none; } }
+  .btn { display:inline-block; max-width:100%; background:var(--accent); color:var(--accent-ink); text-decoration:none;
     font-weight:800; font-size:18px; line-height:1.35; text-align:center; overflow-wrap:break-word;
     padding:16px 32px; border-radius:999px; border:0; cursor:pointer;
     box-shadow:0 8px 26px rgba(34,197,94,.38);
     transition:background .18s ease, box-shadow .18s ease, transform .18s ease; }
-  .btn:hover { background:var(--accent2); transform:translateY(-1px);
+  .btn:hover { background:var(--btn-hover); transform:translateY(-1px);
     box-shadow:0 12px 34px rgba(34,197,94,.5); }
   .btn.ghost { background:var(--panel); color:var(--text); border:1px solid var(--line); box-shadow:none; }
   .btn.ghost:hover { border-color:rgba(74,222,128,.55); box-shadow:0 10px 28px rgba(34,197,94,.22); }
   @media (prefers-reduced-motion: reduce) { .btn, .card { transition:none; } .btn:hover, .card:hover { transform:none; } }
-  .btn[disabled] { background:rgba(255,255,255,.14); color:var(--muted); cursor:not-allowed; }
+  .btn[disabled] { background:var(--panel2); color:var(--muted); cursor:not-allowed; }
   .btn[disabled]:hover { transform:none; box-shadow:none; }
   .hero { display:grid; grid-template-columns:minmax(0,1.05fr) minmax(0,.95fr); gap:44px;
     align-items:center; padding:68px 0 52px; max-width:100%; }
@@ -529,11 +691,11 @@ const WEB_CSS = `
   .bar { height:12px; border-radius:99px; background:rgba(255,255,255,.16); margin-bottom:10px; }
   .bar.short { width:55%; } .bar.green { background:rgba(74,222,128,.55); }
   .tile { height:126px; border-radius:18px; margin-bottom:12px;
-    background:linear-gradient(140deg, rgba(34,197,94,.55), rgba(29,155,240,.35)); }
+    background:linear-gradient(140deg, rgba(34,197,94,.55), rgba(20,83,45,.45)); }
   .tile.alt { background:linear-gradient(140deg, rgba(74,222,128,.4), rgba(34,197,94,.15)); }
   .bubble { border-radius:16px; padding:10px 12px; margin-bottom:10px; font-size:14px; font-weight:800;
     background:rgba(255,255,255,.10); max-width:88%; overflow-wrap:break-word; }
-  .bubble.me { background:var(--accent); color:#04120a; margin-left:auto; }
+  .bubble.me { background:var(--accent); color:var(--accent-ink); margin-left:auto; }
   .play { width:56px; height:56px; border-radius:50%; background:rgba(4,18,10,.55);
     display:flex; align-items:center; justify-content:center; margin:36px auto 0; }
   section.block { padding:56px 0; max-width:100%; }
@@ -550,7 +712,7 @@ const WEB_CSS = `
   .card h3 { font-size:22px; margin-bottom:8px; }
   .card p { color:var(--muted); font-size:16.5px; }
   .tick-card { display:grid; grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr); gap:36px; align-items:center;
-    background:linear-gradient(150deg, rgba(29,155,240,.16), rgba(34,197,94,.13));
+    background:linear-gradient(150deg, rgba(34,197,94,.20), rgba(255,255,255,.04));
     border:1px solid var(--line); border-radius:30px; padding:44px; max-width:100%; }
   .tick-card > * { min-width:0; }
   .price { font-size:62px; letter-spacing:-1.5px; overflow-wrap:break-word; }
@@ -559,7 +721,7 @@ const WEB_CSS = `
   ul.ticks li { padding:8px 0 8px 34px; position:relative; color:var(--muted); font-size:17px; }
   ul.ticks li strong { color:var(--text); }
   ul.ticks li::before { content:""; position:absolute; left:0; top:12px; width:21px; height:21px;
-    border-radius:50%; background:var(--blue);
+    border-radius:50%; background:var(--accent);
     background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 13l4 4L19 7'/%3E%3C/svg%3E");
     background-size:12px; background-position:center; background-repeat:no-repeat; }
   details { background:var(--panel); border:1px solid var(--line); border-radius:20px;
@@ -586,7 +748,7 @@ const WEB_CSS = `
     border:1px solid var(--line); border-radius:32px; padding:0; text-align:center;
     backdrop-filter:blur(8px); overflow:hidden; box-shadow:0 28px 70px rgba(0,0,0,.42); }
   .cover { height:205px; width:100%; position:relative; overflow:hidden;
-    background:linear-gradient(135deg, rgba(34,197,94,.75), rgba(21,128,61,.55) 55%, rgba(29,155,240,.45)); }
+    background:linear-gradient(135deg, rgba(34,197,94,.75), rgba(21,128,61,.55) 55%, rgba(4,18,10,.65)); }
   .cover img.cover-img { width:100%; height:100%; object-fit:cover; display:block; }
   .cover-ghost::before { content:""; position:absolute; inset:0;
     background-image:radial-gradient(rgba(255,255,255,.20) 2.2px, transparent 2.3px);
@@ -597,12 +759,12 @@ const WEB_CSS = `
     background:linear-gradient(transparent, rgba(4,18,10,.45)); }
   .profile-body { padding:0 34px 38px; max-width:100%; }
   .avatar { width:128px; height:128px; border-radius:50%; object-fit:cover; margin:-64px auto 18px;
-    display:block; border:5px solid #0a2415; outline:2px solid rgba(74,222,128,.55);
+    display:block; border:5px solid var(--bg); outline:2px solid rgba(74,222,128,.55);
     position:relative; z-index:2; background:#0a2415; }
   .avatar-fallback { width:128px; height:128px; border-radius:50%; margin:-64px auto 18px;
     background:linear-gradient(140deg, var(--accent), #15803d); color:#04120a;
     display:flex; align-items:center; justify-content:center; font-size:54px; font-weight:800;
-    border:5px solid #0a2415; outline:2px solid rgba(74,222,128,.55); position:relative; z-index:2; }
+    border:5px solid var(--bg); outline:2px solid rgba(74,222,128,.55); position:relative; z-index:2; }
   .pname { font-size:36px; line-height:1.15; display:flex; align-items:center; justify-content:center;
     gap:8px; flex-wrap:wrap; overflow-wrap:anywhere; }
   .pname svg { flex:none; width:29px; height:29px; }
@@ -616,7 +778,7 @@ const WEB_CSS = `
   .thumbs { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:9px; margin:10px 0 30px; width:100%; }
   .thumbs img, .thumbs .nothumb { width:100%; max-width:100%; aspect-ratio:1; object-fit:cover;
     border-radius:16px; display:block; }
-  .thumbs .nothumb { background:linear-gradient(140deg, rgba(34,197,94,.5), rgba(29,155,240,.3));
+  .thumbs .nothumb { background:linear-gradient(140deg, rgba(34,197,94,.5), rgba(20,83,45,.4));
     display:flex; align-items:center; justify-content:center; color:#fff; }
   .profile .cta-row { justify-content:center; }
   .profile-plain { padding:44px 34px 40px; }
@@ -634,8 +796,10 @@ const WEB_CSS = `
   @media (max-width: 560px) {
     body { font-size:17px; }
     .wrap { padding:0 14px; }
-    nav { padding:10px 14px; top:8px; margin-top:10px; }
+    nav { padding:10px 14px; top:8px; margin-top:10px; gap:10px; }
     nav .brand { font-size:24px; gap:9px; }
+    .theme-toggle { padding:9px 12px; }
+    .theme-toggle .theme-label { display:none; }
     nav .brand img { width:40px; height:40px; border-radius:11px; }
     nav .links { gap:0; }
     nav .links a { font-size:16px; }
@@ -680,21 +844,21 @@ const WEB_CSS = `
   /* ---- Landing page (reference style: dotted dark hero, floating
      cards, tilted card fan, immersive gradient sections) ---- */
   body.landing { background:
-      radial-gradient(1000px 620px at 85% -5%, rgba(255,122,89,.20), transparent 60%),
-      radial-gradient(1100px 700px at 8% 12%, rgba(34,197,94,.28), transparent 60%),
-      radial-gradient(900px 600px at 50% 55%, rgba(124,58,237,.16), transparent 62%),
-      #05070d; }
+      radial-gradient(1000px 620px at 85% -5%, rgba(34,197,94,.24), transparent 60%),
+      radial-gradient(1100px 700px at 8% 12%, rgba(34,197,94,.20), transparent 60%),
+      radial-gradient(900px 600px at 50% 55%, rgba(74,222,128,.10), transparent 62%),
+      var(--landing-bg); }
   body.landing::before { content:""; position:fixed; inset:0; pointer-events:none; z-index:0;
-    background-image:radial-gradient(rgba(255,255,255,.13) 1.4px, transparent 1.5px);
+    background-image:radial-gradient(var(--dot) 1.4px, transparent 1.5px);
     background-size:26px 26px;
     -webkit-mask-image:linear-gradient(180deg,#000 0,#000 55%,transparent 92%);
     mask-image:linear-gradient(180deg,#000 0,#000 55%,transparent 92%); }
   body.landing .wrap, body.landing nav { position:relative; z-index:1; }
-  nav .nav-dl { background:#fff; color:#05070d !important; padding:11px 24px; border-radius:999px;
+  nav .nav-dl { background:#fff; color:#050807 !important; padding:11px 24px; border-radius:999px;
     box-shadow:0 8px 26px rgba(255,255,255,.18); transition:transform .18s ease, box-shadow .18s ease; }
   nav .nav-dl:hover { transform:translateY(-1px); box-shadow:0 12px 32px rgba(74,222,128,.4); }
   .lp-hero { position:relative; text-align:center; padding:84px 0 30px; max-width:100%; }
-  .lp-badge { display:inline-flex; align-items:center; gap:9px; background:rgba(255,255,255,.08);
+  .lp-badge { display:inline-flex; align-items:center; gap:9px; background:var(--glass);
     border:1px solid var(--line); border-radius:999px; padding:9px 19px; font-size:15px; font-weight:800;
     color:var(--muted); backdrop-filter:blur(8px); margin-bottom:30px; }
   .lp-badge .dot { width:9px; height:9px; border-radius:50%; background:var(--accent2);
@@ -702,47 +866,51 @@ const WEB_CSS = `
   .lp-hero .logo { width:118px; height:118px; border-radius:29px; object-fit:cover; display:block;
     margin:0 auto 30px; box-shadow:0 22px 60px rgba(34,197,94,.4), 0 0 0 1px rgba(255,255,255,.14); }
   .lp-hero h1 { font-size:82px; line-height:1.02; letter-spacing:-2.4px; max-width:920px; margin:0 auto; }
-  .lp-hero h1 .grad { background:linear-gradient(92deg,#4ade80 0%,#22d3ee 45%,#a78bfa 78%,#fb7185 100%);
-    -webkit-background-clip:text; background-clip:text; -webkit-text-fill-color:transparent; color:transparent; }
+  .lp-hero h1 { color:var(--text); }
+  .lp-hero h1 .green-word { color:var(--accent2); }
   .lp-hero .lead { margin:26px auto 36px; max-width:640px; font-size:21px; }
   .lp-hero .cta-row { justify-content:center; }
   .lp-hero .note { text-align:center; }
   .lp-hero .chips { justify-content:center; }
   .float-card { position:absolute; z-index:2; display:flex; align-items:center; gap:11px;
-    background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.18); border-radius:20px;
+    background:var(--glass); border:1px solid var(--glass-line); border-radius:20px;
     padding:15px 19px; font-weight:800; font-size:16px; color:var(--text); backdrop-filter:blur(12px);
     box-shadow:0 22px 50px rgba(0,0,0,.45); animation:lp-float 6s ease-in-out infinite; white-space:nowrap; }
-  .float-card .fc-icon { width:42px; height:42px; border-radius:13px; flex:none; color:#fff;
+  .float-card .fc-icon { width:42px; height:42px; border-radius:13px; flex:none; color:var(--accent2);
+    background:rgba(34,197,94,.18); border:1px solid rgba(74,222,128,.4);
     display:flex; align-items:center; justify-content:center; }
   .float-card small { display:block; color:var(--muted); font-size:13px; font-weight:800; text-align:left; }
   .fc-feed { left:-8px; top:150px; transform:rotate(-7deg); }
-  .fc-feed .fc-icon { background:linear-gradient(140deg,#22c55e,#15803d); }
   .fc-reels { right:-8px; top:120px; transform:rotate(6deg); animation-delay:-1.6s; }
-  .fc-reels .fc-icon { background:linear-gradient(140deg,#f43f5e,#fb923c); }
   .fc-chat { left:6px; bottom:120px; transform:rotate(5deg); animation-delay:-3s; }
-  .fc-chat .fc-icon { background:linear-gradient(140deg,#0ea5e9,#6366f1); }
   .fc-call { right:6px; bottom:150px; transform:rotate(-6deg); animation-delay:-4.4s; }
-  .fc-call .fc-icon { background:linear-gradient(140deg,#a855f7,#ec4899); }
   @keyframes lp-float { 0%,100% { margin-top:0; } 50% { margin-top:-13px; } }
   .fan { display:flex; justify-content:center; align-items:flex-end; padding:64px 0 8px;
     max-width:100%; overflow:visible; }
   .fan-card { width:212px; flex:0 1 212px; min-width:0; height:300px; border-radius:28px;
-    padding:24px 21px; color:#fff; position:relative; margin:0 -14px;
-    border:1px solid rgba(255,255,255,.28); box-shadow:0 30px 64px rgba(0,0,0,.5);
+    padding:24px 21px; color:var(--text); position:relative; margin:0 -14px;
+    background:var(--fan-bg);
+    backdrop-filter:blur(10px);
+    border:1px solid rgba(74,222,128,.35);
+    box-shadow:0 30px 64px rgba(0,0,0,.5), 0 12px 34px rgba(34,197,94,.16);
     transition:transform .28s ease, box-shadow .28s ease; }
   .fan-card:hover { transform:translateY(-16px) rotate(0deg) scale(1.04) !important; z-index:6;
-    box-shadow:0 40px 80px rgba(0,0,0,.55); }
-  .fan-card .fc-icon { width:52px; height:52px; border-radius:16px; background:rgba(255,255,255,.22);
-    display:flex; align-items:center; justify-content:center; margin-bottom:16px; color:#fff; }
+    box-shadow:0 40px 80px rgba(0,0,0,.55), 0 18px 44px rgba(34,197,94,.32); }
+  .fan-card .fc-icon { width:52px; height:52px; border-radius:16px; background:rgba(34,197,94,.20);
+    border:1px solid rgba(74,222,128,.45);
+    display:flex; align-items:center; justify-content:center; margin-bottom:16px; color:var(--accent2); }
   .fan-card h3 { font-size:25px; letter-spacing:-.4px; margin-bottom:7px; }
-  .fan-card p { font-size:15px; font-weight:700; color:rgba(255,255,255,.88); line-height:1.5; }
+  .fan-card p { font-size:15px; font-weight:700; color:var(--muted); line-height:1.5; }
   .fan-card .ghost-mark { position:absolute; right:14px; bottom:12px; width:54px; height:54px;
     border-radius:15px; object-fit:cover; opacity:.9; }
-  .fan-1 { background:linear-gradient(160deg,#7c3aed,#4c1d95); transform:rotate(-11deg) translateY(26px); z-index:1; }
-  .fan-2 { background:linear-gradient(160deg,#f43f5e,#9f1239); transform:rotate(-5.5deg) translateY(8px); z-index:2; }
-  .fan-3 { background:linear-gradient(160deg,#06b6d4,#155e75); transform:rotate(0deg) translateY(-8px); z-index:3; height:326px; }
-  .fan-4 { background:linear-gradient(160deg,#22c55e,#14532d); transform:rotate(5.5deg) translateY(8px); z-index:2; }
-  .fan-5 { background:linear-gradient(160deg,#f59e0b,#92400e); transform:rotate(11deg) translateY(26px); z-index:1; }
+  .fan-1 { transform:rotate(-11deg) translateY(26px); z-index:1; }
+  .fan-2 { transform:rotate(-5.5deg) translateY(8px); z-index:2; }
+  .fan-3 { transform:rotate(0deg) translateY(-8px); z-index:3; height:326px;
+    border-color:rgba(74,222,128,.65);
+    background:var(--fan3-bg);
+    box-shadow:0 34px 72px rgba(0,0,0,.55), 0 16px 44px rgba(34,197,94,.38); }
+  .fan-4 { transform:rotate(5.5deg) translateY(8px); z-index:2; }
+  .fan-5 { transform:rotate(11deg) translateY(26px); z-index:1; }
   .lp-section { position:relative; padding:78px 0; max-width:100%; }
   .lp-kicker { display:inline-block; font-size:14px; font-weight:800; letter-spacing:2.6px;
     text-transform:uppercase; color:var(--accent2); margin-bottom:15px; }
@@ -752,38 +920,35 @@ const WEB_CSS = `
   .band { border-radius:38px; padding:58px 48px; position:relative; overflow:hidden; max-width:100%;
     border:1px solid rgba(255,255,255,.16); }
   .band::before { content:""; position:absolute; inset:0; pointer-events:none;
-    background-image:radial-gradient(rgba(255,255,255,.14) 1.4px, transparent 1.5px);
+    background-image:radial-gradient(var(--dot) 1.4px, transparent 1.5px);
     background-size:26px 26px; opacity:.5; }
   .band > * { position:relative; z-index:1; }
-  .band-violet { background:linear-gradient(150deg, rgba(124,58,237,.5), rgba(76,29,149,.35) 55%, rgba(5,7,13,.2)), #120826; }
-  .band-coral { background:linear-gradient(150deg, rgba(255,122,89,.42), rgba(190,24,93,.32) 55%, rgba(5,7,13,.2)), #1c0a12; }
-  .band-green { background:linear-gradient(150deg, rgba(34,197,94,.42), rgba(21,128,61,.3) 55%, rgba(5,7,13,.2)), #04140a; }
-  .band-blue { background:linear-gradient(150deg, rgba(29,155,240,.42), rgba(37,99,235,.3) 55%, rgba(5,7,13,.2)), #04101f; }
+  .band-dark { background:var(--band-dark-bg); }
+  .band-green { background:var(--band-green-bg); }
   .gallery { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px; max-width:100%; }
-  .gallery .shot { border-radius:24px; min-height:190px; padding:22px; color:#fff; position:relative;
-    overflow:hidden; border:1px solid rgba(255,255,255,.2); min-width:0;
+  .gallery .shot { border-radius:24px; min-height:190px; padding:22px; color:var(--text); position:relative;
+    overflow:hidden; border:1px solid rgba(74,222,128,.32); min-width:0;
+    background:var(--shot-bg);
+    backdrop-filter:blur(8px);
     display:flex; flex-direction:column; justify-content:flex-end; gap:4px;
     transition:transform .24s ease, box-shadow .24s ease; }
-  .gallery .shot:hover { transform:translateY(-5px); box-shadow:0 24px 50px rgba(0,0,0,.5); }
+  .gallery .shot:hover { transform:translateY(-5px); border-color:rgba(74,222,128,.6);
+    box-shadow:0 24px 50px rgba(0,0,0,.5), 0 14px 36px rgba(34,197,94,.28); }
   .gallery .shot h3 { font-size:22px; }
-  .gallery .shot p { font-size:14.5px; color:rgba(255,255,255,.88); font-weight:700; }
+  .gallery .shot p { font-size:14.5px; color:var(--muted); font-weight:700; }
   .gallery .shot .fc-icon { position:absolute; top:18px; left:18px; width:46px; height:46px;
-    border-radius:14px; background:rgba(255,255,255,.22); display:flex; align-items:center;
-    justify-content:center; color:#fff; }
+    border-radius:14px; background:rgba(34,197,94,.20); border:1px solid rgba(74,222,128,.45);
+    display:flex; align-items:center; justify-content:center; color:var(--accent2); }
   .gallery .shot.wide { grid-column:span 2; }
-  .shot-a { background:linear-gradient(145deg,#16a34a,#065f46); }
-  .shot-b { background:linear-gradient(145deg,#db2777,#7e22ce); }
-  .shot-c { background:linear-gradient(145deg,#0284c7,#1e3a8a); }
-  .shot-d { background:linear-gradient(145deg,#ea580c,#991b1b); }
-  .shot-e { background:linear-gradient(145deg,#7c3aed,#312e81); }
+  .shot-a { background:var(--shot-a-bg); }
   .steps { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:18px; max-width:100%; }
-  .step { background:rgba(255,255,255,.07); border:1px solid var(--line); border-radius:26px;
+  .step { background:var(--panel); border:1px solid var(--line); border-radius:26px;
     padding:30px; backdrop-filter:blur(8px); min-width:0;
     transition:transform .22s ease, border-color .22s ease; }
   .step:hover { transform:translateY(-4px); border-color:rgba(74,222,128,.5); }
   .step .num { width:48px; height:48px; border-radius:50%; display:flex; align-items:center;
     justify-content:center; font-size:21px; font-weight:800; color:#04120a; margin-bottom:17px;
-    background:linear-gradient(140deg,#4ade80,#22d3ee); box-shadow:0 10px 26px rgba(34,197,94,.4); }
+    background:linear-gradient(140deg,#4ade80,#22c55e); box-shadow:0 10px 26px rgba(34,197,94,.4); }
   .step h3 { font-size:21px; margin-bottom:8px; }
   .step p { color:var(--muted); font-size:16px; }
   .cta-band { text-align:center; }
@@ -852,11 +1017,11 @@ const WEB_CSS = `
   /* ---- Public profile card (reference style: rounded pale card on
      dark green, bright green checker cover, overlapping avatar) ---- */
   body.profile-page { background:
-      radial-gradient(900px 560px at 85% -5%, rgba(163,230,53,.20), transparent 60%),
+      radial-gradient(900px 560px at 85% -5%, rgba(74,222,128,.20), transparent 60%),
       radial-gradient(1000px 640px at 5% 30%, rgba(34,197,94,.22), transparent 60%),
-      #03240f; }
+      var(--profile-bg); }
   body.profile-page::before { content:""; position:fixed; inset:0; pointer-events:none; z-index:0;
-    background-image:radial-gradient(rgba(255,255,255,.10) 1.4px, transparent 1.5px);
+    background-image:radial-gradient(var(--dot) 1.4px, transparent 1.5px);
     background-size:26px 26px;
     -webkit-mask-image:linear-gradient(180deg,#000 0,#000 60%,transparent 95%);
     mask-image:linear-gradient(180deg,#000 0,#000 60%,transparent 95%); }
@@ -868,7 +1033,7 @@ const WEB_CSS = `
     background:
       linear-gradient(45deg, rgba(255,255,255,.20) 25%, transparent 25%, transparent 75%, rgba(255,255,255,.20) 75%),
       linear-gradient(45deg, rgba(255,255,255,.20) 25%, transparent 25%, transparent 75%, rgba(255,255,255,.20) 75%),
-      linear-gradient(140deg, #bef264 0%, #a3e635 55%, #84cc16 100%);
+      linear-gradient(140deg, #86efac 0%, #4ade80 55%, #22c55e 100%);
     background-size:92px 92px, 92px 92px, 100% 100%;
     background-position:0 0, 46px 46px, 0 0; }
   .pcover img.cover-img { width:100%; height:100%; object-fit:cover; display:block; }
@@ -877,10 +1042,10 @@ const WEB_CSS = `
     box-shadow:0 18px 44px rgba(20,83,45,.35); }
   .pbody { padding:0 36px 36px; max-width:100%; text-align:left; }
   .pavatar { width:120px; height:120px; border-radius:50%; object-fit:cover; display:block;
-    margin:-60px 0 18px; border:6px solid #fff; background:#a3e635; position:relative; z-index:2;
+    margin:-60px 0 18px; border:6px solid #fff; background:#22c55e; position:relative; z-index:2;
     box-shadow:0 14px 34px rgba(20,83,45,.30); }
   .pavatar-fallback { width:120px; height:120px; border-radius:50%; margin:-60px 0 18px;
-    background:linear-gradient(140deg,#a3e635,#65a30d); color:#fff; position:relative; z-index:2;
+    background:linear-gradient(140deg,#4ade80,#15803d); color:#fff; position:relative; z-index:2;
     display:flex; align-items:center; justify-content:center; font-size:54px; font-weight:800;
     border:6px solid #fff; box-shadow:0 14px 34px rgba(20,83,45,.30); }
   .phead { display:flex; align-items:flex-start; gap:18px; max-width:100%; }
@@ -935,15 +1100,44 @@ const WEB_CSS = `
     .pstats .pstat b { font-size:18px; }
     .pcard-plain { padding:36px 22px 32px; }
   }
+
+  /* Light mode: white/pale glass + green (reference). Components that
+     hard-code dark glass above get pale equivalents here. */
+  :root[data-theme="light"] body { background:
+      radial-gradient(1100px 650px at 80% -10%, rgba(74,222,128,.30), transparent 60%),
+      radial-gradient(900px 550px at -10% 30%, rgba(34,197,94,.16), transparent 55%), var(--bg); }
+  :root[data-theme="light"] nav { box-shadow:0 14px 38px rgba(20,83,45,.16); }
+  :root[data-theme="light"] nav .nav-dl { background:var(--accent); color:#fff !important;
+    box-shadow:0 8px 26px rgba(34,197,94,.38); }
+  :root[data-theme="light"] .phone { background:linear-gradient(170deg, rgba(255,255,255,.92), rgba(255,255,255,.55));
+    box-shadow:0 24px 60px rgba(20,83,45,.18); }
+  :root[data-theme="light"] .phone .notch { background:rgba(20,83,45,.22); }
+  :root[data-theme="light"] .bar { background:rgba(20,83,45,.14); }
+  :root[data-theme="light"] .bar.green { background:rgba(34,197,94,.55); }
+  :root[data-theme="light"] .bubble { background:rgba(34,197,94,.12); }
+  :root[data-theme="light"] .card, :root[data-theme="light"] .prose-card,
+  :root[data-theme="light"] .profile { box-shadow:0 24px 60px rgba(20,83,45,.14); }
+  :root[data-theme="light"] .card:hover { box-shadow:0 18px 42px rgba(20,83,45,.18), 0 10px 30px rgba(34,197,94,.22); }
+  :root[data-theme="light"] .float-card { box-shadow:0 22px 50px rgba(20,83,45,.18); }
+  :root[data-theme="light"] .fan-card { box-shadow:0 30px 64px rgba(20,83,45,.20), 0 12px 34px rgba(34,197,94,.20); }
+  :root[data-theme="light"] .fan-3 { box-shadow:0 34px 72px rgba(20,83,45,.24), 0 16px 44px rgba(34,197,94,.34); }
+  :root[data-theme="light"] .gallery .shot:hover { box-shadow:0 24px 50px rgba(20,83,45,.20), 0 14px 36px rgba(34,197,94,.28); }
+  :root[data-theme="light"] .pcard { background:#fff; box-shadow:0 34px 84px rgba(20,83,45,.22), 0 0 0 1px rgba(20,83,45,.10); }
+  :root[data-theme="light"] .lp-hero .logo, :root[data-theme="light"] .hero .logo,
+  :root[data-theme="light"] .download-card .dl-logo { box-shadow:0 18px 50px rgba(34,197,94,.32); }
   @media (prefers-reduced-motion: reduce) {
     .follow-btn { transition:none; }
     .follow-btn:hover { transform:none; }
   }
 `;
 
-function webPage({ title, description, canonicalPath, ogImage, body, bodyClass, script }) {
+function webPage({ title, description, canonicalPath, ogImage, body, bodyClass }) {
   const canonical = `${SITE_URL}${canonicalPath || '/'}`;
-  return '<!DOCTYPE html>\n<html lang="en">\n<head>\n'
+  // data-theme="dark" is the default; /site.js (same-origin, so the
+  // web CSP scriptSrc 'self' allows it with no inline script) loads
+  // in <head> WITHOUT defer and applies a saved light choice from
+  // localStorage before first paint, so there is no theme flash.
+  return '<!DOCTYPE html>\n<html lang="en" data-theme="dark">\n<head>\n'
     + '<meta charset="utf-8">\n'
     + '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
     + `<title>${escapeHtml(title)}</title>\n`
@@ -959,8 +1153,8 @@ function webPage({ title, description, canonicalPath, ogImage, body, bodyClass, 
     + `<meta property="og:url" content="${escapeHtml(canonical)}">\n`
     + `<meta property="og:image" content="${escapeHtml(ogImage || `${SITE_URL}/logo.png?v=3`)}">\n`
     + '<meta name="twitter:card" content="summary_large_image">\n'
+    + '<script src="/site.js?v=2"></script>\n'
     + `<style>${WEB_CSS}</style>\n</head>\n<body${bodyClass ? ` class="${escapeHtml(bodyClass)}"` : ''}>\n${body}\n`
-    + (script ? '<script src="/site.js" defer></script>\n' : '')
     + '</body>\n</html>';
 }
 
@@ -971,6 +1165,11 @@ function webNav() {
     + '<a href="/#verified">Blue tick</a><a href="/#faq">FAQ</a>'
     + '<a href="/privacy">Privacy</a>'
     + '<a class="nav-dl" href="/download">Download</a></div>'
+    + '<button type="button" class="theme-toggle" data-theme-toggle aria-pressed="false"'
+    + ' aria-label="Switch to light mode">'
+    + '<svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.8 1.8M16.7 16.7l1.8 1.8M18.5 5.5l-1.8 1.8M7.3 16.7l-1.8 1.8"/></svg>'
+    + '<svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a7 7 0 0 0 11 11z"/></svg>'
+    + '<span class="theme-label">Light</span></button>'
     + '</nav></div>';
 }
 
@@ -1040,7 +1239,7 @@ function landingPage(settings) {
     + floatCard('fc-call', 'call', 'Video calls', 'Face to face')
     + '<div class="lp-badge"><span class="dot"></span>Free for Android</div>'
     + '<img class="logo" src="/logo.png?v=3" alt="Rivo ghost logo">'
-    + '<h1>Your people.<br>Your posts.<br><span class="grad">Your Rivo.</span></h1>'
+    + '<h1>Your people.<br>Your posts.<br><span class="green-word">Your Rivo.</span></h1>'
     + '<p class="lead">Rivo is a social app for sharing photos, reels and stories, '
     + 'chatting with friends, and calling them by voice or video — all in one place.</p>'
     + `<div class="cta-row">${downloadButton(settings)}`
@@ -1064,9 +1263,9 @@ function landingPage(settings) {
     + features.map(([icon, title, text]) => `<div class="card"><div class="icon">${WEB_ICONS[icon]}</div>`
       + `<h3>${escapeHtml(title)}</h3><p>${escapeHtml(text)}</p></div>`).join('')
     + '</div></section>'
-    + '<section class="lp-section" data-reveal><div class="band band-violet">'
+    + '<section class="lp-section" data-reveal><div class="band band-dark">'
     + '<span class="lp-kicker">Inside Rivo</span><h2>Made to be looked at</h2>'
-    + '<p class="sub">A dark glass design, bold type and colour everywhere — '
+    + '<p class="sub">A dark glass design, bold type and green on black everywhere — '
     + 'your feed, your reels and your profile all feel like one place.</p>'
     + '<div class="gallery">'
     + `<div class="shot shot-a wide"><span class="fc-icon">${WEB_ICONS.feed}</span>`
@@ -1080,7 +1279,7 @@ function landingPage(settings) {
     + `<div class="shot shot-e"><span class="fc-icon">${WEB_ICONS.music}</span>`
     + '<h3>Music</h3><p>Songs on your posts.</p></div>'
     + '</div></div></section>'
-    + '<section class="lp-section" id="verified" data-reveal><div class="band band-blue">'
+    + '<section class="lp-section" id="verified" data-reveal><div class="band band-green">'
     + '<div class="tick-card" style="background:none;border:0;padding:0">'
     + '<div><span class="lp-kicker">Blue tick</span>'
     + `<h2>Get the blue tick ${WEB_ICONS.tick}</h2>`
@@ -1113,7 +1312,7 @@ function landingPage(settings) {
     + '<div class="step"><div class="num">3</div><h3>Post, chat, call</h3>'
     + '<p>Follow your friends, share reels and stories, and call them any time.</p></div>'
     + '</div></section>'
-    + '<section class="lp-section" data-reveal><div class="band band-green">'
+    + '<section class="lp-section" data-reveal><div class="band band-dark">'
     + '<span class="lp-kicker">Safety</span><h2>Your account, your control</h2>'
     + '<p class="sub">Security and privacy are built in, not bolted on.</p>'
     + '<div class="grid">'
@@ -1141,7 +1340,7 @@ function landingPage(settings) {
     + '<details><summary>How do I delete my account?</summary><p>Ask the Rivo admin from inside the app and your '
     + 'account and content will be deleted. See the <a href="/privacy">privacy policy</a> for what data Rivo stores.</p></details>'
     + '</section>'
-    + '<section class="lp-section" data-reveal><div class="band band-coral cta-band">'
+    + '<section class="lp-section" data-reveal><div class="band band-green cta-band">'
     + '<img class="logo" src="/logo.png?v=3" alt="Rivo ghost logo">'
     + '<h2>Your people are waiting.</h2>'
     + '<p class="sub" style="margin-left:auto;margin-right:auto">Download Rivo for Android '
@@ -1159,7 +1358,6 @@ function landingPage(settings) {
     canonicalPath: '/',
     body,
     bodyClass: 'landing',
-    script: true,
   });
 }
 
@@ -1401,9 +1599,10 @@ async function createApp(options = {}) {
     },
   });
   // Public website pages (landing, download, privacy, public profile):
-  // inline styles, one same-origin script (/site.js, scroll reveal on
-  // the landing page), images from self/data:/https: (avatars and
-  // post thumbnails can be https or data URIs).
+  // inline styles, one same-origin script (/site.js in <head> for
+  // pre-paint theme + toggle + scroll reveal; scriptSrc stays
+  // 'self' only, no inline script), images from self/data:/https:
+  // (avatars and post thumbnails can be https or data URIs).
   const webHelmet = helmet({
     crossOriginResourcePolicy: false,
     contentSecurityPolicy: {
@@ -2127,28 +2326,66 @@ async function createApp(options = {}) {
     return res.type('html').send(downloadPage(settings));
   }));
   app.get('/privacy', (req, res) => res.type('html').send(privacyPage()));
-  // Landing-page scroll reveal (same-origin, no tracking). Elements
-  // stay visible without JS; below-fold elements are hidden only by
-  // this script and revealed with IntersectionObserver.
+  // Website script (same-origin, no tracking), loaded in <head>
+  // without defer on every website page: it applies the saved
+  // light/dark choice pre-paint (dark default), wires the nav theme
+  // toggle, and runs the landing scroll reveal. Elements stay
+  // visible without JS; below-fold elements are hidden only by this
+  // script and revealed with IntersectionObserver.
   const SITE_JS = `(function () {
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    var els = Array.prototype.slice.call(document.querySelectorAll('[data-reveal]'));
-    if (!('IntersectionObserver' in window)) return;
-    var io = new IntersectionObserver(function (entries) {
-      entries.forEach(function (entry) {
-        if (entry.isIntersecting) {
-          entry.target.classList.add('in');
-          io.unobserve(entry.target);
+    var KEY = 'rivoTheme';
+    function applyTheme(theme) {
+      document.documentElement.setAttribute('data-theme', theme);
+      var meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) meta.setAttribute('content', theme === 'light' ? '#eef6f0' : '#04120a');
+    }
+    var saved = null;
+    try { saved = window.localStorage.getItem(KEY); } catch (e) { saved = null; }
+    applyTheme(saved === 'light' ? 'light' : 'dark');
+    function ready() {
+      var btn = document.querySelector('[data-theme-toggle]');
+      function syncToggle() {
+        if (!btn) return;
+        var light = document.documentElement.getAttribute('data-theme') === 'light';
+        btn.setAttribute('aria-pressed', light ? 'true' : 'false');
+        btn.setAttribute('aria-label', light ? 'Switch to dark mode' : 'Switch to light mode');
+        var label = btn.querySelector('.theme-label');
+        if (label) label.textContent = light ? 'Dark' : 'Light';
+      }
+      if (btn) {
+        btn.addEventListener('click', function () {
+          var next = document.documentElement.getAttribute('data-theme') === 'light'
+            ? 'dark' : 'light';
+          applyTheme(next);
+          try { window.localStorage.setItem(KEY, next); } catch (e) { /* private mode */ }
+          syncToggle();
+        });
+        syncToggle();
+      }
+      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      var els = Array.prototype.slice.call(document.querySelectorAll('[data-reveal]'));
+      if (!('IntersectionObserver' in window)) return;
+      var io = new IntersectionObserver(function (entries) {
+        entries.forEach(function (entry) {
+          if (entry.isIntersecting) {
+            entry.target.classList.add('in');
+            io.unobserve(entry.target);
+          }
+        });
+      }, { threshold: 0.12, rootMargin: '0px 0px -6% 0px' });
+      els.forEach(function (el) {
+        var rect = el.getBoundingClientRect();
+        if (rect.top > window.innerHeight * 0.92) {
+          el.classList.add('rv');
+          io.observe(el);
         }
       });
-    }, { threshold: 0.12, rootMargin: '0px 0px -6% 0px' });
-    els.forEach(function (el) {
-      var rect = el.getBoundingClientRect();
-      if (rect.top > window.innerHeight * 0.92) {
-        el.classList.add('rv');
-        io.observe(el);
-      }
-    });
+    }
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', ready);
+    } else {
+      ready();
+    }
   })();
 `;
   app.get('/site.js', (req, res) => {
@@ -2871,6 +3108,85 @@ async function createApp(options = {}) {
   app.get('/api/users/:id/followers', auth, wrap((req, res) => followList(req, res, 'followers')));
   app.get('/api/users/:id/following', auth, wrap((req, res) => followList(req, res, 'following')));
 
+  // ---------- People you may know ----------
+  // Real users only, ranked by mutual follows (people I follow who
+  // follow them), then follower count (incl. the admin-set demo
+  // count, same as profiles show), then newest account. Excludes me,
+  // people I already follow, blocked either way, banned, and people
+  // I dismissed.
+  app.get('/api/suggestions', auth, wrap(async (req, res) => {
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20));
+    const { rows } = await query(
+      `SELECT u.*,
+         COALESCE(pc.c, 0) AS posts_count,
+         (COALESCE(fer.c, 0) + COALESCE(u.demo_followers, 0)) AS followers_count,
+         COALESCE(fing.c, 0) AS following_count,
+         false AS is_following,
+         COALESCE(mut.c, 0) AS mutual_count
+       FROM users u
+       LEFT JOIN (SELECT user_id, COUNT(*) AS c FROM posts GROUP BY user_id) pc ON pc.user_id = u.id
+       LEFT JOIN (SELECT following_id, COUNT(*) AS c FROM follows GROUP BY following_id) fer ON fer.following_id = u.id
+       LEFT JOIN (SELECT follower_id, COUNT(*) AS c FROM follows GROUP BY follower_id) fing ON fing.follower_id = u.id
+       LEFT JOIN (
+         SELECT f2.following_id AS uid, COUNT(*) AS c
+         FROM follows f1
+         JOIN follows f2 ON f2.follower_id = f1.following_id
+         WHERE f1.follower_id = $1
+         GROUP BY f2.following_id
+       ) mut ON mut.uid = u.id
+       WHERE u.id <> $1
+         AND COALESCE(u.banned, false) = false
+         AND u.id NOT IN (SELECT following_id FROM follows WHERE follower_id = $1)
+         AND u.id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $1)
+         AND u.id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $1)
+         AND u.id NOT IN (SELECT dismissed_user_id FROM suggestion_dismissals WHERE user_id = $1)
+       ORDER BY COALESCE(mut.c, 0) DESC,
+         (COALESCE(fer.c, 0) + COALESCE(u.demo_followers, 0)) DESC,
+         u.created_at DESC, u.id DESC
+       LIMIT $2`,
+      [req.userId, limit]
+    );
+    const suggestions = rows.map((row) => {
+      const mutualCount = Number(row.mutual_count || 0);
+      const followersCount = Number(row.followers_count || 0);
+      const ageMs = Date.now() - new Date(row.created_at).getTime();
+      let reason;
+      if (mutualCount > 0) {
+        reason = mutualCount === 1 ? '1 mutual follow' : `${mutualCount} mutual follows`;
+      } else if (followersCount >= 10) {
+        reason = 'Popular on Rivo';
+      } else if (ageMs >= 0 && ageMs <= 30 * 24 * 60 * 60 * 1000) {
+        reason = 'New on Rivo';
+      } else {
+        reason = 'Suggested for you';
+      }
+      return {
+        ...publicUser(row),
+        displayName: row.name,
+        isFollowing: false,
+        mutualCount,
+        reason,
+      };
+    });
+    return res.json({ ok: true, suggestions });
+  }));
+
+  app.post('/api/suggestions/:id/dismiss', auth, wrap(async (req, res) => {
+    const targetId = parseId(req.params.id);
+    if (!targetId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    if (targetId === req.userId) {
+      return fail(res, 400, 'VALIDATION', 'You cannot dismiss yourself');
+    }
+    const target = await getUserById(targetId);
+    if (!target) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    await query(
+      `INSERT INTO suggestion_dismissals (user_id, dismissed_user_id)
+       VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+      [req.userId, targetId]
+    );
+    return res.json({ ok: true });
+  }));
+
   // ---------- Posts / feed / reels ----------
   const postSelect = `
     SELECT p.*, u.name AS author_name, u.username AS author_username,
@@ -3257,26 +3573,38 @@ async function createApp(options = {}) {
     }
   }
 
-  // ---------- Media upload / playback (reel videos) ----------
+  // ---------- Media upload / playback (reel videos, ad images) ----------
   // Videos are stored as BYTEA in Postgres (12 MB decoded cap, 25 MB
   // for blue-tick subscribers). The playback URL carries an
   // unguessable access token because a video element cannot send an
-  // Authorization header.
+  // Authorization header. kind 'image' (2 MB cap) is admin-only and
+  // exists for ad images uploaded from the admin panel; the returned
+  // /api/media/<id>?t=... path is stored as the ad's imageUrl.
   app.post('/api/media', auth, wrap(async (req, res) => {
     const kind = req.body.kind;
-    if (kind !== 'video') return fail(res, 400, 'VALIDATION', "kind must be 'video'");
+    if (kind !== 'video' && kind !== 'image') {
+      return fail(res, 400, 'VALIDATION', "kind must be 'video' or 'image'");
+    }
+    if (kind === 'image' && !req.isAdmin) {
+      return fail(res, 403, 'NOT_ADMIN', 'Image uploads are admin-only');
+    }
     const declaredMime = typeof req.body.mimeType === 'string'
       ? req.body.mimeType.trim().toLowerCase() : '';
     const verified = isVerifiedUser(req.user);
-    const maxBytes = verified ? MAX_VIDEO_BYTES_VERIFIED : MAX_VIDEO_BYTES;
-    const maxLabel = verified ? '25 MB' : '12 MB';
+    const isImage = kind === 'image';
+    const maxBytes = isImage
+      ? MAX_AD_IMAGE_BYTES
+      : (verified ? MAX_VIDEO_BYTES_VERIFIED : MAX_VIDEO_BYTES);
+    const maxLabel = isImage ? '2 MB' : (verified ? '25 MB' : '12 MB');
     const decoded = decodeBase64Upload(
-      req.body.dataBase64, maxBytes, `Video is too large (max ${maxLabel})`, declaredMime
+      req.body.dataBase64, maxBytes,
+      `${isImage ? 'Image' : 'Video'} is too large (max ${maxLabel})`, declaredMime
     );
     if (decoded.error) return fail(res, decoded.status, decoded.code, decoded.error);
     const mimeType = decoded.mimeType;
-    if (!VIDEO_MIME_TYPES.includes(mimeType)) {
-      return fail(res, 400, 'VALIDATION', `mimeType must be one of: ${VIDEO_MIME_TYPES.join(', ')}`);
+    const allowedMimes = isImage ? IMAGE_MIME_TYPES : VIDEO_MIME_TYPES;
+    if (!allowedMimes.includes(mimeType)) {
+      return fail(res, 400, 'VALIDATION', `mimeType must be one of: ${allowedMimes.join(', ')}`);
     }
     const buffer = decoded.buffer;
     const accessToken = crypto.randomBytes(24).toString('hex');
@@ -3996,6 +4324,41 @@ async function createApp(options = {}) {
     });
   }));
 
+  // ---------- Ads (admin-created, labelled "Ad" in the app) ----------
+  // Only active ads inside their optional start/end window are
+  // served, newest first. Impression/click counters are real: they
+  // increment only for an existing, currently-served ad (missing,
+  // inactive, or out-of-window ads 404 and count nothing).
+  app.get('/api/ads', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT * FROM ads
+       WHERE active = true
+         AND (starts_at IS NULL OR starts_at <= now())
+         AND (ends_at IS NULL OR ends_at > now())
+       ORDER BY created_at DESC, id DESC
+       LIMIT 20`
+    );
+    return res.json({ ok: true, ads: rows.map((row) => publicAd(row)) });
+  }));
+
+  async function countAdEvent(req, res, column) {
+    const adId = parseId(req.params.id);
+    if (!adId) return fail(res, 400, 'VALIDATION', 'Invalid ad id');
+    // Column name is internal-only ('impressions' | 'clicks').
+    const { rows } = await query(
+      `UPDATE ads SET ${column} = COALESCE(${column}, 0) + 1, updated_at = now()
+       WHERE id = $1 AND active = true
+         AND (starts_at IS NULL OR starts_at <= now())
+         AND (ends_at IS NULL OR ends_at > now())
+       RETURNING id`,
+      [adId]
+    );
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Ad not found');
+    return res.json({ ok: true });
+  }
+  app.post('/api/ads/:id/impression', auth, wrap((req, res) => countAdEvent(req, res, 'impressions')));
+  app.post('/api/ads/:id/click', auth, wrap((req, res) => countAdEvent(req, res, 'clicks')));
+
   // ---------- Admin API (every endpoint: auth + requireAdmin) ----------
   function adminPagination(req) {
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 30));
@@ -4658,6 +5021,57 @@ async function createApp(options = {}) {
     const { rows } = await query('DELETE FROM music_tracks WHERE id = $1 RETURNING id', [trackId]);
     if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Track not found');
     return res.json({ ok: true, deletedTrackId: trackId });
+  }));
+
+  // ---------- Admin: ads ----------
+  app.get('/api/admin/ads', auth, requireAdmin, wrap(async (req, res) => {
+    const { rows } = await query(
+      'SELECT * FROM ads ORDER BY created_at DESC, id DESC LIMIT 200'
+    );
+    return res.json({ ok: true, ads: rows.map((row) => publicAd(row, { admin: true })) });
+  }));
+
+  app.post('/api/admin/ads', auth, requireAdmin, wrap(async (req, res) => {
+    const parsed = parseAdInput(req.body);
+    if (parsed.error) return fail(res, 400, 'VALIDATION', parsed.error);
+    const v = parsed.values;
+    const { rows } = await query(
+      `INSERT INTO ads
+         (title, body, image_url, link_url, cta_text, active,
+          starts_at, ends_at, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       RETURNING *`,
+      [v.title, v.body, v.imageUrl, v.linkUrl, v.ctaText, v.active,
+        v.startsAt, v.endsAt, req.userId]
+    );
+    return res.status(201).json({ ok: true, ad: publicAd(rows[0], { admin: true }) });
+  }));
+
+  app.patch('/api/admin/ads/:id', auth, requireAdmin, wrap(async (req, res) => {
+    const adId = parseId(req.params.id);
+    if (!adId) return fail(res, 400, 'VALIDATION', 'Invalid ad id');
+    const existing = await query('SELECT * FROM ads WHERE id = $1', [adId]);
+    if (!existing.rows[0]) return fail(res, 404, 'NOT_FOUND', 'Ad not found');
+    const parsed = parseAdInput(req.body, existing.rows[0]);
+    if (parsed.error) return fail(res, 400, 'VALIDATION', parsed.error);
+    const v = parsed.values;
+    const { rows } = await query(
+      `UPDATE ads SET title = $1, body = $2, image_url = $3,
+         link_url = $4, cta_text = $5, active = $6,
+         starts_at = $7, ends_at = $8, updated_at = now()
+       WHERE id = $9 RETURNING *`,
+      [v.title, v.body, v.imageUrl, v.linkUrl, v.ctaText, v.active,
+        v.startsAt, v.endsAt, adId]
+    );
+    return res.json({ ok: true, ad: publicAd(rows[0], { admin: true }) });
+  }));
+
+  app.delete('/api/admin/ads/:id', auth, requireAdmin, wrap(async (req, res) => {
+    const adId = parseId(req.params.id);
+    if (!adId) return fail(res, 400, 'VALIDATION', 'Invalid ad id');
+    const { rows } = await query('DELETE FROM ads WHERE id = $1 RETURNING id', [adId]);
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Ad not found');
+    return res.json({ ok: true, deletedAdId: adId });
   }));
 
   // ---------- Admin: settings ----------
