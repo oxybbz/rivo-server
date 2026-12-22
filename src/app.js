@@ -583,15 +583,35 @@ function escapeHtml(value) {
 /**
  * Default mailer: Brevo transactional email API. Needs BREVO_API_KEY
  * and EMAIL_FROM (a sender address verified in Brevo) in the
- * environment. When they are missing it warns and reports
- * { sent: false } instead of crashing — forgot-password still answers
- * its generic response either way. Tests inject options.mailer to
- * capture mail instead of sending it. The mailer receives
- * { to, subject, text, html, code }.
+ * environment. Optional: EMAIL_FROM_NAME (default "Rivo") and
+ * EMAIL_REPLY_TO (defaults to the sender address, so replies reach a
+ * real mailbox even when Brevo rewrites a freemail From address).
+ * When they are missing it warns and reports { sent: false } instead
+ * of crashing — forgot-password still answers its generic response
+ * either way. Tests inject options.mailer to capture mail instead of
+ * sending it. The mailer receives { to, toName, subject, text, html,
+ * tag, code }.
+ *
+ * Deliverability notes: every message carries matching plain-text and
+ * HTML parts, a named recipient, a real Reply-To, a Brevo tag per
+ * message type, and a unique X-Entity-Ref-Id so Gmail does not thread
+ * separate codes together. No List-Unsubscribe header: these are
+ * transactional account emails (codes/alerts the user asked for), and
+ * an unsubscribe header would make them look like bulk mail. The real
+ * fix for Spam placement is an authenticated custom sending domain
+ * (SPF/DKIM/DMARC in Brevo) — code alone cannot provide that while
+ * the sender is a freemail address Brevo rewrites to brevosend.com.
  */
-async function defaultMailer({ to, subject, text, html }) {
+function parseEmailAddress(value) {
+  const raw = String(value || '').trim();
+  const angled = raw.match(/<([^<>]+)>/);
+  const email = (angled ? angled[1] : raw).trim().toLowerCase();
+  return EMAIL_RE.test(email) ? email : null;
+}
+
+async function defaultMailer({ to, toName, subject, text, html, tag }) {
   const apiKey = process.env.BREVO_API_KEY;
-  const from = process.env.EMAIL_FROM;
+  const from = parseEmailAddress(process.env.EMAIL_FROM);
   if (!apiKey || !from) {
     console.warn(
       '[rivo] BREVO_API_KEY / EMAIL_FROM not set: password reset email NOT sent. '
@@ -599,6 +619,11 @@ async function defaultMailer({ to, subject, text, html }) {
     );
     return { sent: false, reason: 'not_configured' };
   }
+  const senderName = String(process.env.EMAIL_FROM_NAME || 'Rivo').trim().slice(0, 70) || 'Rivo';
+  const replyTo = parseEmailAddress(process.env.EMAIL_REPLY_TO) || from;
+  const recipient = { email: to };
+  if (toName) recipient.name = String(toName).slice(0, 70);
+  const safeTag = /^[a-z0-9-]{1,40}$/.test(String(tag || '')) ? String(tag) : 'account';
   const res = await fetch('https://api.brevo.com/v3/smtp/email', {
     method: 'POST',
     signal: AbortSignal.timeout(8000),
@@ -608,17 +633,21 @@ async function defaultMailer({ to, subject, text, html }) {
       Accept: 'application/json',
     },
     body: JSON.stringify({
-      sender: { name: 'Rivo', email: from },
-      to: [{ email: to }],
+      sender: { name: senderName, email: from },
+      replyTo: { name: senderName, email: replyTo },
+      to: [recipient],
       subject,
       textContent: text,
       htmlContent: html,
+      tags: ['rivo', safeTag],
+      headers: { 'X-Entity-Ref-Id': crypto.randomUUID() },
     }),
   });
   if (!res.ok) {
     throw new Error(`Brevo email send failed (HTTP ${res.status})`);
   }
-  return { sent: true };
+  const data = await res.json().catch(() => null);
+  return { sent: true, messageId: data && data.messageId ? data.messageId : null };
 }
 
 // ---------- Public website (landing / download / privacy / profiles) ----------
@@ -2001,12 +2030,20 @@ async function createApp(options = {}) {
       'If this was not you, change your password in the Rivo app right away '
         + 'and review your active sessions in Settings.',
       '',
-      `Rivo: ${SITE_URL}`,
+      'You received this email because login alerts are on for your Rivo account.',
+      '',
+      '--',
+      'Rivo',
+      SITE_URL,
+      `Privacy: ${SITE_URL}/privacy`,
     ].join('\n');
     const row = (label, value) => '<tr>'
       + `<td style="padding:8px 0;color:#a9c8b4;font-size:15px;">${escapeHtml(label)}</td>`
       + `<td style="padding:8px 0;color:#f2fff6;font-size:15px;font-weight:800;text-align:right;">${escapeHtml(value)}</td></tr>`;
-    const html = '<!DOCTYPE html><html lang="en"><body style="margin:0;padding:0;background:#04120a;">'
+    const html = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+      + '<meta name="viewport" content="width=device-width,initial-scale=1">'
+      + `<title>${escapeHtml(subject)}</title></head>`
+      + '<body style="margin:0;padding:0;background:#04120a;">'
       + '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#04120a;padding:32px 16px;">'
       + '<tr><td align="center">'
       + '<table role="presentation" width="560" cellpadding="0" cellspacing="0" '
@@ -2036,12 +2073,13 @@ async function createApp(options = {}) {
       + 'change your password in the Rivo app right away and review your active sessions in Settings.</p></div>'
       + '</td></tr>'
       + '<tr><td align="center" style="padding:28px 36px 34px;">'
-      + `<a href="${SITE_URL}" style="color:#4ade80;font-size:16px;font-weight:800;text-decoration:none;">Visit Rivo</a>`
+      + `<a href="${SITE_URL}" style="color:#4ade80;font-size:15px;font-weight:800;text-decoration:none;">${SITE_URL}</a>`
+      + `<div style="font-size:13px;margin-top:8px;"><a href="${SITE_URL}/privacy" style="color:#7fa38d;">Privacy</a></div>`
       + '<div style="font-size:13px;color:#7fa38d;margin-top:10px;">'
       + 'You can turn off login alerts in Rivo Settings.</div>'
       + '</td></tr>'
       + '</table></td></tr></table></body></html>';
-    await mailer({ to: user.email, subject, text, html });
+    await mailer({ to: user.email, subject, text, html, toName: user.name, tag: 'login-alert' });
   }
 
   /**
@@ -2089,6 +2127,7 @@ async function createApp(options = {}) {
     const text = [
       'Confirm it is you',
       '',
+      `Hi ${user.name},`,
       `Your Rivo sign-in code is: ${code}`,
       '',
       'Enter this code in the Rivo app to finish signing in.',
@@ -2097,9 +2136,17 @@ async function createApp(options = {}) {
       'Security note: never share this code with anyone. Rivo will never ask for it.',
       'If you did not try to sign in, change your password in the Rivo app right away.',
       '',
-      `Rivo: ${SITE_URL}`,
+      'You received this email because a sign-in code was requested for your Rivo account.',
+      '',
+      '--',
+      'Rivo',
+      SITE_URL,
+      `Privacy: ${SITE_URL}/privacy`,
     ].join('\n');
-    const html = '<!DOCTYPE html><html lang="en"><body style="margin:0;padding:0;background:#04120a;">'
+    const html = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+      + '<meta name="viewport" content="width=device-width,initial-scale=1">'
+      + `<title>${escapeHtml(subject)}</title></head>`
+      + '<body style="margin:0;padding:0;background:#04120a;">'
       + '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#04120a;padding:32px 16px;">'
       + '<tr><td align="center">'
       + '<table role="presentation" width="560" cellpadding="0" cellspacing="0" '
@@ -2113,7 +2160,7 @@ async function createApp(options = {}) {
       + '<tr><td style="padding:22px 36px 0;text-align:center;">'
       + '<h1 style="font-size:26px;font-weight:900;margin:0 0 10px;">Confirm it is you</h1>'
       + '<p style="font-size:17px;line-height:1.55;color:#a9c8b4;margin:0;">'
-      + 'Enter this code in the Rivo app to finish signing in.</p>'
+      + `Hi ${escapeHtml(user.name)}, enter this code in the Rivo app to finish signing in.</p>`
       + '</td></tr>'
       + '<tr><td align="center" style="padding:26px 36px 0;">'
       + '<div style="background:#04120a;border:1px solid rgba(74,222,128,0.45);border-radius:18px;padding:22px 12px;">'
@@ -2129,10 +2176,13 @@ async function createApp(options = {}) {
       + 'If you did not try to sign in, change your password in the Rivo app right away.</p></div>'
       + '</td></tr>'
       + '<tr><td align="center" style="padding:28px 36px 34px;">'
-      + `<a href="${SITE_URL}" style="color:#4ade80;font-size:16px;font-weight:800;text-decoration:none;">Visit Rivo</a>`
+      + `<a href="${SITE_URL}" style="color:#4ade80;font-size:15px;font-weight:800;text-decoration:none;">${SITE_URL}</a>`
+      + `<div style="font-size:13px;margin-top:8px;"><a href="${SITE_URL}/privacy" style="color:#7fa38d;">Privacy</a></div>`
+      + '<div style="font-size:13px;color:#7fa38d;margin-top:10px;">'
+      + 'You received this email because a sign-in code was requested for your Rivo account.</div>'
       + '</td></tr>'
       + '</table></td></tr></table></body></html>';
-    return mailer({ to: user.email, subject, text, html, code });
+    return mailer({ to: user.email, subject, text, html, code, toName: user.name, tag: 'sign-in-code' });
   }
 
   // Runs after auth on every /api/admin/* endpoint.
@@ -3094,6 +3144,7 @@ async function createApp(options = {}) {
     const text = [
       'Reset your Rivo password',
       '',
+      `Hi ${user.name},`,
       `Your Rivo password reset code is: ${code}`,
       '',
       'Enter this code in the Rivo app to set a new password.',
@@ -3102,9 +3153,17 @@ async function createApp(options = {}) {
       'Security note: never share this code with anyone. Rivo will never ask for it.',
       'If you did not request this, ignore this email — your password stays unchanged.',
       '',
-      `Rivo: ${SITE_URL}`,
+      'You received this email because a password reset was requested for your Rivo account.',
+      '',
+      '--',
+      'Rivo',
+      SITE_URL,
+      `Privacy: ${SITE_URL}/privacy`,
     ].join('\n');
-    const html = '<!DOCTYPE html><html lang="en"><body style="margin:0;padding:0;background:#04120a;">'
+    const html = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+      + '<meta name="viewport" content="width=device-width,initial-scale=1">'
+      + `<title>${escapeHtml(subject)}</title></head>`
+      + '<body style="margin:0;padding:0;background:#04120a;">'
       + '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#04120a;padding:32px 16px;">'
       + '<tr><td align="center">'
       + '<table role="presentation" width="560" cellpadding="0" cellspacing="0" '
@@ -3118,7 +3177,7 @@ async function createApp(options = {}) {
       + '<tr><td style="padding:22px 36px 0;text-align:center;">'
       + '<h1 style="font-size:26px;font-weight:900;margin:0 0 10px;">Reset your password</h1>'
       + '<p style="font-size:17px;line-height:1.55;color:#a9c8b4;margin:0;">'
-      + 'Enter this code in the Rivo app to set a new password.</p>'
+      + `Hi ${escapeHtml(user.name)}, enter this code in the Rivo app to set a new password.</p>`
       + '</td></tr>'
       + '<tr><td align="center" style="padding:26px 36px 0;">'
       + '<div style="background:#04120a;border:1px solid rgba(74,222,128,0.45);border-radius:18px;padding:22px 12px;">'
@@ -3135,13 +3194,14 @@ async function createApp(options = {}) {
       + 'your password stays unchanged.</p></div>'
       + '</td></tr>'
       + '<tr><td align="center" style="padding:28px 36px 34px;">'
-      + `<a href="${SITE_URL}" style="color:#4ade80;font-size:16px;font-weight:800;text-decoration:none;">Visit Rivo</a>`
+      + `<a href="${SITE_URL}" style="color:#4ade80;font-size:15px;font-weight:800;text-decoration:none;">${SITE_URL}</a>`
+      + `<div style="font-size:13px;margin-top:8px;"><a href="${SITE_URL}/privacy" style="color:#7fa38d;">Privacy</a></div>`
       + '<div style="font-size:13px;color:#7fa38d;margin-top:10px;">'
       + 'You received this email because a password reset was requested for your Rivo account.</div>'
       + '</td></tr>'
       + '</table></td></tr></table></body></html>';
     try {
-      const result = await mailer({ to: user.email, subject, text, html, code });
+      const result = await mailer({ to: user.email, subject, text, html, code, toName: user.name, tag: 'password-reset' });
       if (result && result.sent === false) throw new Error('email not sent');
     } catch (err) {
       // Swallowed on purpose: the response stays generic. The code
