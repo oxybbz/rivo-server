@@ -159,10 +159,21 @@ Searches username + name (case-insensitive), excludes yourself, max 30.
 ### `GET /api/users/:username` — auth
 `200 { "user": {user with counts, isFollowing, isMe, isBlocked} }` · `404` if no such user.
 
-### `GET /api/search?q=zebra&limit&offset` — auth
-Combined search: `{ "users": [...], "posts": [...], "limit", "offset" }`.
-Post results enforce privacy and blocks; user results hide blocked
-accounts (either direction).
+### `GET /api/search?q=zebra&type=top&limit&offset` — auth
+Combined search: `{ "users": [...], "posts": [...], "type", "limit", "offset" }`.
+`type` is `top` (default), `users`, `videos` (reels only) or `photos`
+(non-reel posts). Every word in `q` must match the caption (hashtags
+included) or the author username/name. Post results enforce privacy
+and blocks; user results hide blocked/banned accounts.
+
+### `GET /api/search/suggestions?seed=0` — auth
+"You may like" search suggestions from real data only:
+`{ "ok": true, "suggestions": [{ "type": "hashtag"|"term", "text", "count" }], "users": [...] }`.
+Hashtags and repeated caption words come from public posts only
+(private/followers-only, banned and blocked authors excluded);
+`users` are popular real accounts. `seed` rotates the window for
+Refresh. With little data the lists are simply shorter — nothing is
+invented.
 
 ### `POST /api/users/:id/follow` — auth
 Follow user `:id` (idempotent). `200 { "following": true }`
