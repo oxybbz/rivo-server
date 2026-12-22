@@ -61,6 +61,8 @@ const SETTINGS_DEFAULTS = {
   apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v5.2/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
+  maintenanceMode: false,
+  maintenanceMessage: 'Rivo is under maintenance. Please try again soon.',
 };
 
 function fail(res, status, code, message) {
@@ -161,6 +163,7 @@ function publicPost(row) {
       }
       : null,
     viewsCount: Number(row.views_count || 0),
+    featured: Boolean(row.featured),
     createdAt: row.created_at,
     likesCount: Number(row.likes_count || 0),
     commentsCount: Number(row.comments_count || 0),
@@ -1829,6 +1832,33 @@ async function createApp(options = {}) {
     return { user, sessionId };
   }
 
+  // Maintenance mode (admin toggle): non-admin API use gets 503.
+  // Login + app-version + admin stay reachable so the owner can
+  // always sign in and turn it back off. Settings are cached 5s.
+  let maintenanceCache = { at: 0, on: false, message: '' };
+  async function maintenanceState() {
+    if (Date.now() - maintenanceCache.at < 5000) return maintenanceCache;
+    try {
+      const st = await getSettings();
+      maintenanceCache = {
+        at: Date.now(), on: Boolean(st.maintenanceMode),
+        message: st.maintenanceMessage || 'Rivo is under maintenance. Please try again soon.',
+      };
+    } catch { maintenanceCache = { at: Date.now(), on: false, message: '' }; }
+    return maintenanceCache;
+  }
+  function maintenanceExempt(reqOrPath) {
+    // req.path is mount-stripped inside app.use('/api', ...), so
+    // always derive the full pathname from originalUrl.
+    const pathname = typeof reqOrPath === 'string'
+      ? reqOrPath
+      : String(reqOrPath.originalUrl || reqOrPath.path || '').split('?')[0];
+    return pathname.startsWith('/api/admin')
+      || pathname === '/api/auth/login'
+      || pathname === '/api/app-version'
+      || pathname === '/api/health';
+  }
+
   async function auth(req, res, next) {
     try {
       const header = req.headers.authorization || '';
@@ -1840,6 +1870,10 @@ async function createApp(options = {}) {
       req.user = result.user;
       req.isAdmin = isAdminUser(result.user);
       req.sessionId = result.sessionId || null;
+      if (!req.isAdmin && !maintenanceExempt(req)) {
+        const maint = await maintenanceState();
+        if (maint.on) return fail(res, 503, 'MAINTENANCE', maint.message);
+      }
       return next();
     } catch (err) {
       return next(err);
@@ -2331,6 +2365,10 @@ async function createApp(options = {}) {
       if (typeof stored[key] === 'string') settings[key] = stored[key];
     }
     if (stored.forceUpdate !== undefined) settings.forceUpdate = stored.forceUpdate === 'true';
+    if (stored.maintenanceMode !== undefined) settings.maintenanceMode = stored.maintenanceMode === 'true';
+    if (typeof stored.maintenanceMessage === 'string' && stored.maintenanceMessage) {
+      settings.maintenanceMessage = stored.maintenanceMessage;
+    }
     return settings;
   }
 
@@ -2648,6 +2686,15 @@ async function createApp(options = {}) {
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many requests, try again later', code: 'RATE_LIMITED' },
+  }));
+
+  // Maintenance gate for unauthenticated API calls (register etc.).
+  // Authenticated calls are checked in auth() where admin is known.
+  app.use('/api', wrap(async (req, res, next) => {
+    if (req.headers.authorization || maintenanceExempt(req)) return next();
+    const maint = await maintenanceState();
+    if (maint.on) return fail(res, 503, 'MAINTENANCE', maint.message);
+    return next();
   }));
 
   // ---------- Public website ----------
@@ -3772,7 +3819,8 @@ async function createApp(options = {}) {
         AND ${postVisibleSql('$1')}
         AND ${postNotBlockedSql('$1')}
         AND (COALESCE(u.banned, false) = false OR p.user_id = $1)
-      ORDER BY (CASE WHEN (u.verified_until > now() OR u.is_admin = true
+      ORDER BY (CASE WHEN COALESCE(p.featured, false) THEN 0 ELSE 1 END),
+        (CASE WHEN (u.verified_until > now() OR u.is_admin = true
           OR ($4 <> '' AND lower(u.username) = $4)) THEN 0 ELSE 1 END),
         p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
     const { rows } = await query(sql, [req.userId, limit, offset, envAdminUsername()]);
@@ -5134,6 +5182,46 @@ async function createApp(options = {}) {
   app.post('/api/ads/:id/click', auth, wrap((req, res) => countAdEvent(req, res, 'clicks')));
 
   // ---------- Admin API (every endpoint: auth + requireAdmin) ----------
+  // Audit log: every successful admin mutation is recorded (actor,
+  // action, target, sanitized detail). Intercepting res.json here
+  // covers all present/future admin routes; req.user is set by the
+  // route's auth middleware by the time the response is sent.
+  app.use('/api/admin', (req, res, next) => {
+    const originalJson = res.json.bind(res);
+    res.json = (body) => {
+      const loggable = req.method !== 'GET' && res.statusCode < 400
+        && req.user && isAdminUser(req.user);
+      if (!loggable) return originalJson(body);
+      const fullPath = String(req.originalUrl || req.path || '').split('?')[0];
+      const m = /^\/api\/admin\/(users|posts|groups|payments|reports|music|ads|comments)(?:\/(\d+))?(?:\/([a-z-]+))?/.exec(fullPath);
+      const action = m
+        ? `${m[1]}.${m[3] || (req.method === 'DELETE' ? 'delete' : req.method.toLowerCase())}`
+        : fullPath.replace('/api/admin/', '').replace(/\//g, '.');
+      const safeBody = {};
+      for (const [k, v] of Object.entries(req.body || {})) {
+        if (/password|token|secret|dataBase64/i.test(k)) continue;
+        safeBody[k] = typeof v === 'string' ? v.slice(0, 200) : v;
+      }
+      query(
+        `INSERT INTO admin_audit_log
+           (actor_id, actor_username, action, target_type, target_id, detail)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [req.userId, req.user.username || '', action,
+          m ? m[1].replace(/s$/, '') : null,
+          m && m[2] ? Number(m[2]) : null,
+          JSON.stringify(safeBody).slice(0, 1000)]
+      ).catch(() => {}).finally(() => originalJson(body));
+      return res;
+    };
+    return next();
+  });
+  async function logAdminExport(req, kind) {
+    await query(
+      `INSERT INTO admin_audit_log (actor_id, actor_username, action, target_type, detail)
+       VALUES ($1, $2, 'export.csv', $3, $4)`,
+      [req.userId, req.user.username || '', kind, kind]
+    ).catch(() => {});
+  }
   function adminPagination(req, defaultLimit = 30, maxLimit = 100) {
     const limit = Math.min(maxLimit, Math.max(1, parseInt(req.query.limit, 10) || defaultLimit));
     const offset = Math.min(MAX_OFFSET, Math.max(0, parseInt(req.query.offset, 10) || 0));
@@ -5200,6 +5288,8 @@ async function createApp(options = {}) {
       verified: isVerifiedUser(row),
       verifiedUntil: row.verified_until ? new Date(row.verified_until).toISOString() : null,
       banned: Boolean(row.banned),
+      lastSeenAt: row.last_seen_at ? new Date(row.last_seen_at).toISOString() : null,
+      online: Boolean(row.online_now),
     };
   }
 
@@ -5254,6 +5344,30 @@ async function createApp(options = {}) {
       countOf("SELECT COUNT(*) AS c FROM reports WHERE status = 'open'"),
       countOf('SELECT COUNT(*) AS c FROM music_tracks WHERE owner_id IS NULL'),
     ]);
+    const [comments, likes, follows, calls, storiesTotal, featuredPosts,
+      mediaVideoBytes, mediaImageBytes, musicBytes, avatarBytes,
+      payApproved, payRejected, payRevenue, reportsDismissed,
+      onlineRows, settings] = await Promise.all([
+      countOf('SELECT COUNT(*) AS c FROM comments'),
+      countOf('SELECT COUNT(*) AS c FROM likes'),
+      countOf('SELECT COUNT(*) AS c FROM follows'),
+      countOf('SELECT COUNT(*) AS c FROM calls'),
+      countOf('SELECT COUNT(*) AS c FROM stories'),
+      countOf('SELECT COUNT(*) AS c FROM posts WHERE featured = true'),
+      countOf("SELECT COALESCE(SUM(octet_length(data)),0) AS c FROM media WHERE kind = 'video'"),
+      countOf("SELECT COALESCE(SUM(octet_length(data)),0) AS c FROM media WHERE kind <> 'video'"),
+      countOf('SELECT COALESCE(SUM(octet_length(data)),0) AS c FROM music_tracks'),
+      countOf('SELECT COALESCE(SUM(length(avatar_url)),0) AS c FROM users WHERE avatar_url IS NOT NULL'),
+      countOf("SELECT COUNT(*) AS c FROM payment_requests WHERE status = 'approved'"),
+      countOf("SELECT COUNT(*) AS c FROM payment_requests WHERE status = 'rejected'"),
+      countOf("SELECT COALESCE(SUM(amount),0) AS c FROM payment_requests WHERE status = 'approved'"),
+      countOf("SELECT COUNT(*) AS c FROM reports WHERE status = 'dismissed'"),
+      query(`SELECT id FROM users WHERE banned = false
+             AND last_seen_at > now() - interval '5 minutes'`),
+      getSettings(),
+    ]);
+    const onlineIds = new Set(onlineRows.rows.map((r) => Number(r.id)));
+    for (const id of onlineSockets.keys()) onlineIds.add(Number(id));
     return res.json({
       stats: {
         users,
@@ -5274,28 +5388,62 @@ async function createApp(options = {}) {
         pendingPayments,
         openReports,
         musicTracks,
+        comments, likes, follows, calls, storiesTotal, featuredPosts,
+        onlineNow: onlineIds.size,
+        storage: {
+          totalBytes: mediaBytes, mediaVideoBytes, mediaImageBytes,
+          musicBytes, avatarBytes,
+        },
+        payments: {
+          pending: pendingPayments, approved: payApproved,
+          rejected: payRejected, approvedRevenueUsd: Math.round(payRevenue * 100) / 100,
+        },
+        reports: { open: openReports, dismissed: reportsDismissed },
+        appVersion: {
+          code: settings.latestVersionCode, name: settings.latestVersionName,
+          apkUrl: settings.apkUrl, forceUpdate: settings.forceUpdate,
+        },
+        maintenanceMode: settings.maintenanceMode,
+        maintenanceMessage: settings.maintenanceMessage,
+        serverUptimeSeconds: Math.floor(process.uptime()),
+        dbMode: db.mode,
       },
     });
   }));
 
   app.get('/api/admin/users', auth, requireAdmin, wrap(async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 100) : '';
+    const filter = typeof req.query.filter === 'string' ? req.query.filter.trim() : '';
+    if (filter && !['all', 'banned', 'admin', 'verified', 'online'].includes(filter)) {
+      return fail(res, 400, 'VALIDATION', "filter must be 'banned', 'admin', 'verified', 'online' or 'all'");
+    }
     const { limit, offset } = adminPagination(req);
-    const like = likePattern(q);
-    const where = q
-      ? 'WHERE (u.username ILIKE $1 OR u.name ILIKE $1 OR u.email ILIKE $1)'
-      : '';
-    const total = await countOf(
-      `SELECT COUNT(*) AS c FROM users u ${where}`,
-      q ? [like] : []
-    );
-    const params = q ? [like, limit, offset] : [limit, offset];
-    const limitIdx = q ? 2 : 1;
+    const conditions = [];
+    const params = [];
+    if (q) {
+      params.push(likePattern(q));
+      conditions.push(`(u.username ILIKE $${params.length} OR u.name ILIKE $${params.length} OR u.email ILIKE $${params.length})`);
+    }
+    if (filter === 'banned') conditions.push('u.banned = true');
+    if (filter === 'admin') {
+      params.push(envAdminUsername());
+      conditions.push(`(u.is_admin = true OR ($${params.length} <> '' AND lower(u.username) = $${params.length}))`);
+    }
+    if (filter === 'verified') {
+      params.push(envAdminUsername());
+      conditions.push(`(u.verified_until > now() OR u.is_admin = true OR ($${params.length} <> '' AND lower(u.username) = $${params.length}))`);
+    }
+    if (filter === 'online') conditions.push("u.last_seen_at > now() - interval '5 minutes'");
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const total = await countOf(`SELECT COUNT(*) AS c FROM users u ${where}`, params);
+    const limitIdx = params.length + 1;
+    params.push(limit, offset);
     const { rows } = await query(
       `SELECT u.*,
          COALESCE(pc.c, 0) AS posts_count,
          COALESCE(fer.c, 0) AS real_followers_count,
-         (COALESCE(fer.c, 0) + COALESCE(u.demo_followers, 0)) AS followers_count
+         (COALESCE(fer.c, 0) + COALESCE(u.demo_followers, 0)) AS followers_count,
+         (u.last_seen_at > now() - interval '5 minutes') AS online_now
        FROM users u
        LEFT JOIN (SELECT user_id, COUNT(*) AS c FROM posts GROUP BY user_id) pc ON pc.user_id = u.id
        LEFT JOIN (SELECT following_id, COUNT(*) AS c FROM follows GROUP BY following_id) fer ON fer.following_id = u.id
@@ -5459,6 +5607,17 @@ async function createApp(options = {}) {
       params.push(type);
       conditions.push(`p.media_type = $${params.length}`);
     }
+    if (req.query.featured === '1' || req.query.featured === 'true') {
+      conditions.push('p.featured = true');
+    }
+    const privacy = typeof req.query.privacy === 'string' ? req.query.privacy.trim() : '';
+    if (privacy) {
+      if (!PRIVACY_VALUES.includes(privacy)) {
+        return fail(res, 400, 'VALIDATION', `privacy must be one of: ${PRIVACY_VALUES.join(', ')}`);
+      }
+      params.push(privacy);
+      conditions.push(`COALESCE(p.privacy, 'public') = $${params.length}`);
+    }
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     const total = await countOf(
       `SELECT COUNT(*) AS c FROM posts p JOIN users u ON u.id = p.user_id ${where}`,
@@ -5501,6 +5660,7 @@ async function createApp(options = {}) {
         likesCount: Number(r.likes_count || 0),
         commentsCount: Number(r.comments_count || 0),
         viewsCount: Number(r.views_count || 0),
+        featured: Boolean(r.featured),
         createdAt: r.created_at,
         author: {
           id: Number(r.user_id),
@@ -5795,6 +5955,8 @@ async function createApp(options = {}) {
         note: r.note || null,
         status: r.status,
         createdAt: r.created_at,
+        reviewedAt: r.reviewed_at || null,
+        reviewedBy: r.reviewed_by ? Number(r.reviewed_by) : null,
         reporter: {
           id: Number(r.reporter_id), name: r.reporter_name, username: r.reporter_username,
           avatarUrl: r.reporter_avatar_url || null,
@@ -5941,6 +6103,270 @@ async function createApp(options = {}) {
     return res.json({ ok: true, deletedAdId: adId });
   }));
 
+  // ---------- Admin: analytics / online / extra actions ----------
+  app.get('/api/admin/analytics', auth, requireAdmin, wrap(async (req, res) => {
+    const days = Math.min(90, Math.max(1, parseInt(req.query.days, 10) || 14));
+    // Dhaka (UTC+6) calendar days, oldest first, zero-filled.
+    const dhakaKey = (d) => new Date(new Date(d).getTime() + 6 * 3600e3)
+      .toISOString().slice(0, 10);
+    const keys = [];
+    for (let i = days - 1; i >= 0; i -= 1) {
+      keys.push(dhakaKey(Date.now() - i * 86400e3));
+    }
+    const since = new Date(Date.now() - days * 86400e3).toISOString();
+    async function series(sql, params = [since]) {
+      const { rows } = await query(sql, params);
+      const map = Object.fromEntries(keys.map((k) => [k, 0]));
+      for (const r of rows) {
+        const k = dhakaKey(r.created_at);
+        if (k in map) map[k] += 1;
+      }
+      return keys.map((k) => map[k]);
+    }
+    const [users, posts, reels, messages, groupMessages, comments,
+      reports, payments, likes] = await Promise.all([
+      series('SELECT created_at FROM users WHERE created_at >= $1'),
+      series('SELECT created_at FROM posts WHERE created_at >= $1'),
+      series("SELECT created_at FROM posts WHERE created_at >= $1 AND media_type = 'reel'"),
+      series('SELECT created_at FROM messages WHERE created_at >= $1'),
+      series('SELECT created_at FROM group_messages WHERE created_at >= $1'),
+      series('SELECT created_at FROM comments WHERE created_at >= $1'),
+      series('SELECT created_at FROM reports WHERE created_at >= $1'),
+      series('SELECT created_at FROM payment_requests WHERE created_at >= $1'),
+      series('SELECT created_at FROM likes WHERE created_at >= $1'),
+    ]);
+    return res.json({
+      days, dates: keys,
+      series: {
+        users, posts, reels, comments, reports, payments, likes,
+        messages: messages.map((v, i) => v + groupMessages[i]),
+      },
+    });
+  }));
+
+  app.get('/api/admin/online', auth, requireAdmin, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT u.*, (u.last_seen_at > now() - interval '5 minutes') AS online_now
+       FROM users u
+       WHERE u.banned = false AND u.last_seen_at > now() - interval '5 minutes'
+       ORDER BY u.last_seen_at DESC LIMIT 200`
+    );
+    const byId = new Map(rows.map((r) => [Number(r.id), r]));
+    const missing = [...onlineSockets.keys()].map(Number).filter((id) => !byId.has(id));
+    if (missing.length) {
+      const extra = await query(
+        `SELECT u.*, true AS online_now FROM users u
+         WHERE u.id IN (${missing.map((_, i) => `$${i + 1}`).join(',')}) AND u.banned = false`,
+        missing
+      );
+      for (const r of extra.rows) byId.set(Number(r.id), r);
+    }
+    const users = [...byId.values()].map(adminUserShape);
+    return res.json({ onlineNow: users.length, users });
+  }));
+
+  // Blue tick grant/revoke: days > 0 stacks on any remaining time,
+  // days = 0 revokes the subscription (admins stay verified anyway).
+  app.post('/api/admin/users/:id/verified', auth, requireAdmin, wrap(async (req, res) => {
+    const days = req.body ? req.body.days : undefined;
+    if (!Number.isInteger(days) || days < 0 || days > 3650) {
+      return fail(res, 400, 'VALIDATION', 'days must be an integer between 0 and 3650 (0 = revoke)');
+    }
+    const target = await adminTargetUser(req, res);
+    if (!target) return undefined;
+    let verifiedUntil = null;
+    if (days > 0) {
+      const current = target.verified_until ? new Date(target.verified_until).getTime() : 0;
+      verifiedUntil = new Date(
+        Math.max(Date.now(), current) + days * 86400e3
+      ).toISOString();
+    }
+    const { rows } = await query(
+      'UPDATE users SET verified_until = $1 WHERE id = $2 RETURNING *',
+      [verifiedUntil, target.id]
+    );
+    if (days > 0) {
+      await notify(target.id, req.userId, 'subscription', null, null, null, {
+        allowSelf: true,
+        title: 'Blue tick activated',
+        body: `Your Rivo blue tick is active for ${days} days.`,
+        text: `Blue tick activated\nYour Rivo blue tick is active for ${days} days.`,
+      });
+    }
+    return res.json({ ok: true, user: adminUserShape(rows[0]), verifiedUntil });
+  }));
+
+  // Force logout everywhere: tokens + sessions revoked, sockets cut.
+  app.post('/api/admin/users/:id/force-logout', auth, requireAdmin, wrap(async (req, res) => {
+    const target = await adminTargetUser(req, res);
+    if (!target) return undefined;
+    if (Number(target.id) === req.userId) {
+      return fail(res, 400, 'CANNOT_LOGOUT_SELF', 'You cannot force-logout yourself');
+    }
+    if (adminTargetBlocked(req, res, target)) return undefined;
+    await bumpTokenVersion(target.id);
+    const revoked = await revokeSessions(target.id);
+    disconnectUser(target.id);
+    return res.json({
+      ok: true, user: { id: Number(target.id), username: target.username },
+      sessionsRevoked: revoked,
+    });
+  }));
+
+  // Featured/pinned post: shown first in followers' feeds.
+  app.post('/api/admin/posts/:id/feature', auth, requireAdmin, wrap(async (req, res) => {
+    if (typeof (req.body || {}).featured !== 'boolean') {
+      return fail(res, 400, 'VALIDATION', 'featured must be true or false');
+    }
+    const postId = parseId(req.params.id);
+    if (!postId) return fail(res, 400, 'VALIDATION', 'Invalid post id');
+    const { rows } = await query(
+      'UPDATE posts SET featured = $1 WHERE id = $2 RETURNING id, featured',
+      [req.body.featured, postId]
+    );
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    return res.json({ ok: true, postId, featured: Boolean(rows[0].featured) });
+  }));
+
+  app.get('/api/admin/comments', auth, requireAdmin, wrap(async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 100) : '';
+    const { limit, offset } = adminPagination(req);
+    const where = q
+      ? 'WHERE (c.text ILIKE $1 OR u.username ILIKE $1 OR u.name ILIKE $1)'
+      : '';
+    const total = await countOf(
+      `SELECT COUNT(*) AS c FROM comments c JOIN users u ON u.id = c.user_id ${where}`,
+      q ? [likePattern(q)] : []
+    );
+    const params = q ? [likePattern(q), limit, offset] : [limit, offset];
+    const li = q ? 2 : 1;
+    const { rows } = await query(
+      `SELECT c.*, u.name AS author_name, u.username AS author_username,
+         u.avatar_url AS author_avatar_url, p.caption AS post_caption,
+         p.media_type AS post_type
+       FROM comments c
+       JOIN users u ON u.id = c.user_id
+       JOIN posts p ON p.id = c.post_id
+       ${where}
+       ORDER BY c.created_at DESC, c.id DESC
+       LIMIT $${li} OFFSET $${li + 1}`,
+      params
+    );
+    return res.json({
+      total, limit, offset,
+      comments: rows.map((r) => ({
+        id: Number(r.id), text: r.text, createdAt: r.created_at,
+        postId: Number(r.post_id),
+        postCaption: r.post_caption || '', postType: r.post_type,
+        author: {
+          id: Number(r.user_id), name: r.author_name,
+          username: r.author_username, avatarUrl: r.author_avatar_url || null,
+        },
+      })),
+    });
+  }));
+
+  app.delete('/api/admin/comments/:id', auth, requireAdmin, wrap(async (req, res) => {
+    const commentId = parseId(req.params.id);
+    if (!commentId) return fail(res, 400, 'VALIDATION', 'Invalid comment id');
+    const { rows } = await query(
+      'DELETE FROM comments WHERE id = $1 RETURNING id', [commentId]
+    );
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Comment not found');
+    return res.json({ ok: true, deletedCommentId: commentId });
+  }));
+
+  app.get('/api/admin/audit-log', auth, requireAdmin, wrap(async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 100) : '';
+    const { limit, offset } = adminPagination(req, 50, 200);
+    const where = q
+      ? 'WHERE (action ILIKE $1 OR actor_username ILIKE $1 OR detail ILIKE $1)'
+      : '';
+    const total = await countOf(
+      `SELECT COUNT(*) AS c FROM admin_audit_log ${where}`,
+      q ? [likePattern(q)] : []
+    );
+    const params = q ? [likePattern(q), limit, offset] : [limit, offset];
+    const li = q ? 2 : 1;
+    const { rows } = await query(
+      `SELECT * FROM admin_audit_log ${where}
+       ORDER BY created_at DESC, id DESC LIMIT $${li} OFFSET $${li + 1}`,
+      params
+    );
+    return res.json({
+      total, limit, offset,
+      entries: rows.map((r) => ({
+        id: Number(r.id),
+        actorId: r.actor_id ? Number(r.actor_id) : null,
+        actorUsername: r.actor_username || '',
+        action: r.action, targetType: r.target_type || null,
+        targetId: r.target_id ? Number(r.target_id) : null,
+        detail: r.detail || null, createdAt: r.created_at,
+      })),
+    });
+  }));
+
+  // CSV export (users/posts/payments/reports/comments), max 5000 rows.
+  app.get('/api/admin/export/:kind', auth, requireAdmin, wrap(async (req, res) => {
+    const kind = String(req.params.kind || '').replace(/\.csv$/, '');
+    const specs = {
+      users: {
+        sql: `SELECT id, name, username, email, is_admin, banned,
+                verified_until, demo_followers, created_at, last_seen_at
+              FROM users ORDER BY id ASC LIMIT 5000`,
+        cols: ['id', 'name', 'username', 'email', 'is_admin', 'banned',
+          'verified_until', 'demo_followers', 'created_at', 'last_seen_at'],
+      },
+      posts: {
+        sql: `SELECT p.id, p.user_id, u.username AS author, p.media_type,
+                p.privacy, p.featured, p.caption, p.views_count, p.created_at
+              FROM posts p JOIN users u ON u.id = p.user_id
+              ORDER BY p.id ASC LIMIT 5000`,
+        cols: ['id', 'user_id', 'author', 'media_type', 'privacy',
+          'featured', 'caption', 'views_count', 'created_at'],
+      },
+      payments: {
+        sql: `SELECT pr.id, pr.user_id, u.username, pr.method, pr.trxid,
+                pr.amount, pr.plan_months, pr.status, pr.created_at, pr.reviewed_at
+              FROM payment_requests pr JOIN users u ON u.id = pr.user_id
+              ORDER BY pr.id ASC LIMIT 5000`,
+        cols: ['id', 'user_id', 'username', 'method', 'trxid', 'amount',
+          'plan_months', 'status', 'created_at', 'reviewed_at'],
+      },
+      reports: {
+        sql: `SELECT r.id, r.reporter_id, u.username AS reporter,
+                r.target_type, r.target_id, r.reason, r.note, r.status,
+                r.created_at, r.reviewed_at
+              FROM reports r JOIN users u ON u.id = r.reporter_id
+              ORDER BY r.id ASC LIMIT 5000`,
+        cols: ['id', 'reporter_id', 'reporter', 'target_type', 'target_id',
+          'reason', 'note', 'status', 'created_at', 'reviewed_at'],
+      },
+      comments: {
+        sql: `SELECT c.id, c.post_id, c.user_id, u.username AS author,
+                c.text, c.created_at
+              FROM comments c JOIN users u ON u.id = c.user_id
+              ORDER BY c.id ASC LIMIT 5000`,
+        cols: ['id', 'post_id', 'user_id', 'author', 'text', 'created_at'],
+      },
+    };
+    const spec = specs[kind];
+    if (!spec) return fail(res, 404, 'NOT_FOUND', 'Export kind must be users, posts, payments, reports or comments');
+    const { rows } = await query(spec.sql);
+    const cell = (v) => {
+      let t = v === null || v === undefined ? '' : String(v);
+      if (/^[=+\-@\t\r]/.test(t)) t = `'${t}`; // spreadsheet formula guard
+      return `"${t.replace(/"/g, '""')}"`;
+    };
+    const csv = [spec.cols.join(',')]
+      .concat(rows.map((r) => spec.cols.map((c) => cell(r[c])).join(',')))
+      .join('\r\n');
+    await logAdminExport(req, kind);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="rivo-${kind}.csv"`);
+    return res.send(`\uFEFF${csv}`);
+  }));
+
   // ---------- Admin: settings ----------
   app.get('/api/admin/settings', auth, requireAdmin, wrap(async (req, res) => {
     const settings = await getSettings();
@@ -6007,7 +6433,22 @@ async function createApp(options = {}) {
       }
       updates.forceUpdate = body.forceUpdate;
     }
+    if (body.maintenanceMode !== undefined) {
+      if (typeof body.maintenanceMode !== 'boolean') {
+        return fail(res, 400, 'VALIDATION', 'maintenanceMode must be true or false');
+      }
+      updates.maintenanceMode = body.maintenanceMode;
+    }
+    if (body.maintenanceMessage !== undefined) {
+      const value = typeof body.maintenanceMessage === 'string'
+        ? body.maintenanceMessage.trim() : null;
+      if (!value || value.length > 300) {
+        return fail(res, 400, 'VALIDATION', 'maintenanceMessage must be 1-300 characters');
+      }
+      updates.maintenanceMessage = value;
+    }
     const settings = await saveSettings(updates);
+    maintenanceCache = { at: 0, on: false, message: '' };
     return res.json({ settings, ...settings });
   }));
 
@@ -6021,9 +6462,19 @@ async function createApp(options = {}) {
       return fail(res, 400, 'VALIDATION', 'body must be 1-2000 characters');
     }
     // One notification for every non-banned user (including the
-    // admin). actor_id is the admin, as the column is NOT NULL; text
-    // holds title + body for app versions that render a single field.
+    // admin), or a single user when userId is given. actor_id is the
+    // admin, as the column is NOT NULL; text holds title + body.
     const text = `${title}\n${body}`;
+    if (req.body.userId !== undefined && req.body.userId !== null) {
+      const targetId = parseId(req.body.userId);
+      if (!targetId) return fail(res, 400, 'VALIDATION', 'userId is not valid');
+      const target = await getUserById(targetId);
+      if (!target || target.banned) return fail(res, 404, 'NOT_FOUND', 'User not found');
+      await notify(targetId, req.userId, 'announcement', null, null, null, {
+        allowSelf: true, title, body, text,
+      });
+      return res.json({ ok: true, recipientCount: 1, userId: targetId });
+    }
     const { rows } = await query(
       // Casts: pg-mem cannot infer parameter types in INSERT..SELECT
       // (real PostgreSQL infers them from the target columns).

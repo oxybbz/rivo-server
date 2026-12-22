@@ -59,6 +59,13 @@ async function createDb() {
       returns: DataType.integer,
       implementation: (value) => (value == null ? null : Buffer.from(value).length),
     });
+    // length(text) for the admin storage stats (avatar text bytes).
+    mem.public.registerFunction({
+      name: 'length',
+      args: [DataType.text],
+      returns: DataType.integer,
+      implementation: (value) => (value == null ? null : String(value).length),
+    });
     const pgAdapter = mem.adapters.createPg();
     pool = new pgAdapter.Pool();
     mode = 'pg-mem (in-memory, local only)';
@@ -469,6 +476,26 @@ const MIGRATIONS_SQL = `
     -- case-insensitive in effect.
     UPDATE payment_requests SET trxid = upper(trxid)
      WHERE trxid <> upper(trxid);
+
+    -- Admin expansion: featured (pinned/boosted in feed) posts and a
+    -- real audit log of admin mutations. Actor username is snapshotted
+    -- so history survives the admin account being deleted.
+    ALTER TABLE posts ADD COLUMN IF NOT EXISTS featured BOOLEAN NOT NULL DEFAULT false;
+    UPDATE posts SET featured = false WHERE featured IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_posts_featured_created
+      ON posts(featured, created_at DESC);
+    CREATE TABLE IF NOT EXISTS admin_audit_log (
+      id SERIAL PRIMARY KEY,
+      actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      actor_username TEXT NOT NULL DEFAULT '',
+      action TEXT NOT NULL,
+      target_type TEXT,
+      target_id INTEGER,
+      detail TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS idx_admin_audit_created
+      ON admin_audit_log(created_at DESC, id DESC);
 `;
 
 // Partial unique indexes are created separately and best-effort: if a

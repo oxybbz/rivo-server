@@ -243,6 +243,10 @@
   }
 
   /* Dashboard stats */
+  .chart { display:flex; align-items:flex-end; gap:4px; height:130px; padding-top:10px; }
+  .chart .bar { flex:1; min-width:6px; background:var(--accent); border-radius:4px 4px 0 0; opacity:.85; }
+  .chart-lbl { display:flex; gap:4px; } .chart-lbl span { flex:1; min-width:6px; font-size:10px; text-align:center; overflow:hidden; }
+  .maint-banner { background:#7f1d1d; color:#fff; padding:12px 16px; border-radius:14px; margin-bottom:14px; font-weight:800; }
   .stats-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 12px; }
   .stat {
     background: var(--glass); border: 1px solid var(--border);
@@ -525,6 +529,14 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/><path d="M7 15.5h6M7 12.5h3"/></svg>
         <span class="nav-label">Ads</span>
       </button>
+      <button type="button" data-tab="comments">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5z"/></svg>
+        <span class="nav-label">Comments</span>
+      </button>
+      <button type="button" data-tab="audit">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2h9l5 5v15H6z"/><path d="M9 12h7M9 16h7"/></svg>
+        <span class="nav-label">Audit log</span>
+      </button>
       <button type="button" data-tab="settings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg>
         <span class="nav-label">Settings</span>
@@ -573,7 +585,16 @@
     <!-- App -->
   <main id="appView" class="hidden">
     <section id="tab-dashboard">
+      <div id="maintBanner" class="maint-banner hidden">Maintenance mode is ON — normal users cannot use the app. Turn it off in Settings.</div>
       <div class="stats-grid" id="statsGrid"></div>
+      <div class="card" style="margin-top:16px">
+        <div class="toolbar"><b style="flex:1">Activity (last 14 days, Asia/Dhaka)</b>
+        <select id="chartMetric"><option value="users">New users</option><option value="posts">Posts</option><option value="reels">Reels</option><option value="messages">Messages</option><option value="comments">Comments</option><option value="reports">Reports</option><option value="payments">Payments</option><option value="likes">Likes</option></select></div>
+        <div class="chart" id="activityChart"></div><div class="chart-lbl muted" id="activityLabels"></div>
+        <div class="muted" id="activityTotal" style="margin-top:8px"></div>
+      </div>
+      <div class="card" style="margin-top:16px"><b>Online now</b><div id="onlineList" class="muted" style="margin-top:8px">Loading…</div></div>
+      <div class="card" style="margin-top:16px"><b>Storage &amp; system</b><div id="storageInfo" class="muted" style="margin-top:8px"></div></div>
       <div class="pager">
         <button id="refreshStats" type="button">Refresh</button>
         <span class="muted" id="statsUpdated"></span>
@@ -584,7 +605,9 @@
       <div class="card">
         <div class="toolbar">
           <input class="grow" id="userSearch" type="search" placeholder="Search name, username or email">
+          <select id="userFilter"><option value="all">All users</option><option value="online">Online</option><option value="verified">Verified</option><option value="admin">Admins</option><option value="banned">Banned</option></select>
           <button id="userSearchBtn" class="primary" type="button">Search</button>
+          <button id="usersExport" type="button">Export CSV</button>
         </div>
         <div class="table-wrap">
           <table>
@@ -610,7 +633,9 @@
             <option value="image">Images</option>
             <option value="reel">Reels</option>
           </select>
+          <select id="postFeatured"><option value="">All posts</option><option value="1">Featured only</option></select>
           <button id="postSearchBtn" class="primary" type="button">Search</button>
+          <button id="postsExport" type="button">Export CSV</button>
         </div>
         <div class="table-wrap">
           <table>
@@ -658,6 +683,8 @@
             <option value="rejected">Rejected</option>
           </select>
           <button id="paymentsRefresh" type="button">Refresh</button>
+          <button id="paymentsExport" type="button">Export CSV</button>
+          <span class="muted" id="paymentsSummary"></span>
         </div>
         <div class="table-wrap">
           <table>
@@ -679,6 +706,7 @@
             <option value="dismissed">Dismissed</option>
           </select>
           <button id="reportsRefresh" type="button">Refresh</button>
+          <button id="reportsExport" type="button">Export CSV</button>
         </div>
         <div class="table-wrap">
           <table>
@@ -752,6 +780,23 @@
       </div>
     </section>
 
+    <section id="tab-comments" class="hidden"><div class="card">
+      <div class="toolbar"><input class="grow" id="commentSearch" type="search" placeholder="Search comment or author">
+      <button id="commentSearchBtn" class="primary" type="button">Search</button>
+      <button id="commentsExport" type="button">Export CSV</button></div>
+      <div class="table-wrap"><table><thead><tr><th>Comment</th><th>Author</th><th>Post</th><th>Date</th><th>Actions</th></tr></thead>
+      <tbody id="commentsBody"></tbody></table></div>
+      <div id="commentsEmpty" class="empty hidden">No comments found.</div>
+      <div class="pager"><button id="commentsPrev" type="button">Previous</button><button id="commentsNext" type="button">Next</button><span class="muted" id="commentsPageInfo"></span></div>
+    </div></section>
+    <section id="tab-audit" class="hidden"><div class="card">
+      <div class="toolbar"><input class="grow" id="auditSearch" type="search" placeholder="Search action, admin or detail">
+      <button id="auditSearchBtn" class="primary" type="button">Search</button></div>
+      <div class="table-wrap"><table><thead><tr><th>When</th><th>Admin</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead>
+      <tbody id="auditBody"></tbody></table></div>
+      <div id="auditEmpty" class="empty hidden">No admin actions recorded yet.</div>
+      <div class="pager"><button id="auditPrev" type="button">Previous</button><button id="auditNext" type="button">Next</button><span class="muted" id="auditPageInfo"></span></div>
+    </div></section>
     <section id="tab-settings" class="hidden">
       <div class="card" id="themesCard">
         <h2 style="font-size:20px;font-weight:800;margin-bottom:6px">Themes</h2>
@@ -812,6 +857,9 @@
           <div><label for="setVersionName">Latest version name</label><input id="setVersionName" type="text" maxlength="30" placeholder="2.5"></div>
           <div><label for="setApkUrl">APK download URL</label><input id="setApkUrl" type="url" placeholder="https://... (empty = coming soon)"></div>
           <div class="wide"><label for="setReleaseNotes">Release notes</label><textarea id="setReleaseNotes" maxlength="2000" style="min-height:80px"></textarea></div>
+          <div><label for="setMaintenance">Maintenance mode</label>
+            <select id="setMaintenance"><option value="false">Off</option><option value="true">On — block normal users</option></select></div>
+          <div class="wide"><label for="setMaintenanceMsg">Maintenance message</label><input id="setMaintenanceMsg" type="text" maxlength="300"></div>
           <div><label for="setForceUpdate">Force update</label>
             <select id="setForceUpdate"><option value="false">No</option><option value="true">Yes</option></select>
           </div>
@@ -831,6 +879,8 @@
           <label for="annTitle">Title</label>
           <input id="annTitle" type="text" maxlength="120" placeholder="Announcement title">
         </div>
+        <div><label for="annUserId">Send to one user ID (optional, empty = everyone)</label>
+          <input id="annUserId" type="number" min="1" placeholder="e.g. 12"></div>
         <div>
           <label for="annBody">Message</label>
           <textarea id="annBody" maxlength="2000" placeholder="Write the announcement message"></textarea>
@@ -868,7 +918,9 @@ var state = {
   payments: { offset: 0, loaded: 0, total: null, hasMore: false },
   reports: { offset: 0, loaded: 0, total: null, hasMore: false },
   music: { offset: 0, loaded: 0, total: null, hasMore: false },
-  ads: { offset: 0, loaded: 0, total: null, hasMore: false }
+  ads: { offset: 0, loaded: 0, total: null, hasMore: false },
+  comments: { q: '', offset: 0, total: 0 },
+  audit: { q: '', offset: 0, total: 0 }
 };
 /* Monotonic per-list request counters: a slow earlier response must
    never overwrite a newer list/filter/page. */
@@ -944,6 +996,22 @@ function api(method, path, body) {
       return data;
     });
   });
+}
+
+function exportCsv(kind) {
+  fetch('/api/admin/export/' + kind + '.csv', {
+    headers: { 'Authorization': 'Bearer ' + token }
+  }).then(function (res) {
+    if (!res.ok) throw new Error('Export failed (' + res.status + ')');
+    return res.blob();
+  }).then(function (blob) {
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'rivo-' + kind + '.csv';
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 4000);
+    toast('CSV exported');
+  }).catch(function (err) { toast(err.message, true); });
 }
 
 /* Modal helpers */
@@ -1128,7 +1196,9 @@ var PAGE_TITLES = {
   music: ['Music', 'Licensed tracks available in the app library.'],
   ads: ['Ads', 'Create and manage ads shown in the app, labelled "Ad".'],
   settings: ['Settings', 'Panel theme, blue-tick price, payment numbers and app version.'],
-  announce: ['Announcement', 'Send a notification to every user who is not banned.']
+  comments: ['Comments', 'Search and remove comments.'],
+  audit: ['Audit log', 'Every admin action, recorded.'],
+  announce: ['Announcement', 'Send a notification to every user, or one user.']
 };
 function updatePageHead(tab) {
   var info = PAGE_TITLES[tab] || PAGE_TITLES.dashboard;
@@ -1144,7 +1214,7 @@ $('tabs').addEventListener('click', function (e) {
   Array.prototype.forEach.call($('tabs').children, function (b) {
     b.classList.toggle('active', b === btn);
   });
-  ['dashboard', 'users', 'posts', 'groups', 'payments', 'reports', 'music', 'ads', 'settings', 'announce'].forEach(function (name) {
+  ['dashboard', 'users', 'posts', 'groups', 'payments', 'reports', 'music', 'ads', 'comments', 'audit', 'settings', 'announce'].forEach(function (name) {
     $('tab-' + name).classList.toggle('hidden', name !== tab);
   });
   updatePageHead(tab);
@@ -1156,6 +1226,8 @@ $('tabs').addEventListener('click', function (e) {
   if (tab === 'reports') loadReports();
   if (tab === 'music') loadMusic();
   if (tab === 'ads') loadAds();
+  if (tab === 'comments') loadComments();
+  if (tab === 'audit') loadAudit();
   if (tab === 'settings') loadSettings();
 });
 
@@ -1205,7 +1277,14 @@ function renderStats(s) {
     ['Verified users', fmtNum(s.verifiedUsers), false, 'verified'],
     ['Pending payments', fmtNum(s.pendingPayments), false, 'payments'],
     ['Open reports', fmtNum(s.openReports), false, 'reports'],
-    ['Library tracks', fmtNum(s.musicTracks), false, 'music']
+    ['Library tracks', fmtNum(s.musicTracks), false, 'music'],
+    ['Online now', fmtNum(s.onlineNow || 0), true, 'users'],
+    ['Comments', fmtNum(s.comments || 0), false, 'messages'],
+    ['Likes', fmtNum(s.likes || 0), false, 'verified'],
+    ['Follows', fmtNum(s.follows || 0), false, 'users'],
+    ['Calls', fmtNum(s.calls || 0), false, 'messages'],
+    ['Featured posts', fmtNum(s.featuredPosts || 0), false, 'posts'],
+    ['Approved revenue', '$' + Number((s.payments || {}).approvedRevenueUsd || 0).toFixed(2), false, 'payments']
   ];
   $('statsGrid').innerHTML = cards.map(function (c) {
     return '<div class="stat' + (c[2] ? ' accent' : '') + '">' + statIcon(c[3])
@@ -1215,16 +1294,63 @@ function renderStats(s) {
   setNavBadge('badgeUsers', s.users, false);
   setNavBadge('badgePayments', s.pendingPayments, true);
   setNavBadge('badgeReports', s.openReports, true);
+  $('maintBanner').classList.toggle('hidden', !s.maintenanceMode);
+  var st = s.storage || {};
+  $('storageInfo').innerHTML =
+    'Videos: ' + esc(fmtBytes(st.mediaVideoBytes || 0))
+    + ' · Images/other media: ' + esc(fmtBytes(st.mediaImageBytes || 0))
+    + ' · Music: ' + esc(fmtBytes(st.musicBytes || 0))
+    + ' · Avatars (text): ' + esc(fmtBytes(st.avatarBytes || 0))
+    + '<br>App version: ' + esc((s.appVersion || {}).name || '')
+    + ' (code ' + esc((s.appVersion || {}).code || '') + ')'
+    + ((s.appVersion || {}).forceUpdate ? ' · force update ON' : '')
+    + ' · Server uptime: ' + fmtNum(Math.floor((s.serverUptimeSeconds || 0) / 60)) + ' min'
+    + ' · DB: ' + esc(s.dbMode || '');
+  var pay = s.payments || {};
+  $('paymentsSummary').textContent = 'Pending ' + fmtNum(pay.pending || 0)
+    + ' · Approved ' + fmtNum(pay.approved || 0)
+    + ' · Rejected ' + fmtNum(pay.rejected || 0)
+    + ' · Revenue $' + Number(pay.approvedRevenueUsd || 0).toFixed(2);
 }
 function loadStats(silent) {
   var seq = nextSeq('stats');
   return api('GET', '/api/admin/stats').then(function (data) {
     if (!seqCurrent('stats', seq)) return;
     renderStats(data.stats);
+    loadAnalytics();
   }).catch(function (err) {
     if (!silent && err.status !== 401) toast(err.message, true);
   });
 }
+var analyticsData = null;
+function renderChart() {
+  if (!analyticsData) return;
+  var metric = $('chartMetric').value;
+  var vals = analyticsData.series[metric] || [];
+  var max = Math.max.apply(null, vals.concat([1]));
+  $('activityChart').innerHTML = vals.map(function (v, i) {
+    return '<div class="bar" title="' + esc(analyticsData.dates[i]) + ': ' + v
+      + '" style="height:' + Math.max(3, Math.round(v / max * 120)) + 'px"></div>';
+  }).join('');
+  $('activityLabels').innerHTML = analyticsData.dates.map(function (d) {
+    return '<span>' + esc(d.slice(8)) + '</span>';
+  }).join('');
+  $('activityTotal').textContent = 'Total in 14 days: '
+    + fmtNum(vals.reduce(function (a, b) { return a + b; }, 0));
+}
+function loadAnalytics() {
+  api('GET', '/api/admin/analytics?days=14').then(function (data) {
+    analyticsData = data; renderChart();
+  }).catch(function () {});
+  api('GET', '/api/admin/online').then(function (data) {
+    $('onlineList').innerHTML = data.users.length
+      ? data.users.map(function (u) {
+          return esc(u.name) + ' (@' + esc(u.username) + ')';
+        }).join(' · ')
+      : 'Nobody online right now.';
+  }).catch(function () {});
+}
+$('chartMetric').addEventListener('change', renderChart);
 function refreshBadges() { loadStats(true); }
 $('refreshStats').addEventListener('click', function () { loadStats(false); });
 
@@ -1273,6 +1399,7 @@ function loadUsers() {
   var st = state.users;
   var seq = nextSeq('users');
   var path = '/api/admin/users?limit=' + PAGE + '&offset=' + st.offset
+    + '&filter=' + encodeURIComponent($('userFilter').value)
     + (st.q ? '&q=' + encodeURIComponent(st.q) : '');
   api('GET', path).then(function (data) {
     if (!seqCurrent('users', seq)) return;
@@ -1285,6 +1412,9 @@ function loadUsers() {
       if (u.isAdmin) badges += '<span class="badge">Admin' + (u.isEnvAdmin ? ' (env)' : '') + '</span>';
       if (u.banned) badges += '<span class="badge red">Banned</span>';
       if (isMe) badges += '<span class="badge gray">You</span>';
+      if (u.online) badges += '<span class="badge">Online</span>';
+      if (u.verified) badges += '<span class="badge blue">Blue tick'
+        + (u.verifiedUntil ? ' to ' + esc(fmtDate(u.verifiedUntil)) : '') + '</span>';
       var protectedAdmin = Boolean(u.isAdmin) && !isMe;
       var protectTitle = ' disabled title="Other admin accounts are protected"';
       var banBtn = u.banned
@@ -1311,6 +1441,9 @@ function loadUsers() {
         + '<button class="small" data-act="demo-add" data-add="1000" data-id="' + u.id + '">+1000</button></div></td>'
         + '<td class="muted">' + esc(fmtDate(u.createdAt)) + '</td>'
         + '<td><div class="actions">' + banBtn + adminBtn
+        + '<button class="small" data-act="tick" data-id="' + u.id + '" data-name="' + esc(u.username) + '">Blue tick</button>'
+        + '<button class="small" data-act="force-logout" data-id="' + u.id + '" data-name="' + esc(u.username) + '"'
+        + (isMe ? ' disabled title="You cannot force-logout yourself"' : protectedAdmin ? protectTitle : '') + '>Force logout</button>'
         + '<button class="small" data-act="reset" data-id="' + u.id + '" data-name="' + esc(u.username) + '"'
         + (protectedAdmin ? protectTitle : '') + '>Reset password</button>'
         + '<button class="small danger" data-act="delete" data-id="' + u.id + '" data-name="' + esc(u.username) + '"'
@@ -1323,6 +1456,8 @@ function loadUsers() {
 $('userSearchBtn').addEventListener('click', function () {
   state.users.q = $('userSearch').value.trim(); state.users.offset = 0; loadUsers();
 });
+$('userFilter').addEventListener('change', function () { state.users.offset = 0; loadUsers(); });
+$('usersExport').addEventListener('click', function () { exportCsv('users'); });
 $('userSearch').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('userSearchBtn').click(); });
 $('usersPrev').addEventListener('click', function () {
   state.users.offset = Math.max(0, state.users.offset - PAGE); loadUsers();
@@ -1417,6 +1552,23 @@ $('usersBody').addEventListener('click', function (e) {
           });
         });
     }).catch(function (err) { setRowButtonsDisabled(btn, false); toast(err.message, true); });
+  } else if (act === 'tick') {
+    var daysRaw = window.prompt('Blue tick days for @' + name + ' (adds on top; 0 = revoke):', '30');
+    if (daysRaw === null) return;
+    var days = parseInt(daysRaw, 10);
+    if (!Number.isInteger(days) || days < 0 || days > 3650) { toast('Days must be 0-3650', true); return; }
+    setRowButtonsDisabled(btn, true);
+    api('POST', '/api/admin/users/' + id + '/verified', { days: days })
+      .then(function () { toast(days ? 'Blue tick given for ' + days + ' days' : 'Blue tick revoked'); loadUsers(); refreshBadges(); })
+      .catch(function (err) { setRowButtonsDisabled(btn, false); toast(err.message, true); });
+  } else if (act === 'force-logout') {
+    confirmModal('Force logout @' + name + '?', 'All their devices will be logged out now. Their password stays the same.', 'Force logout')
+      .then(function (yes) {
+        if (!yes) return;
+        setRowButtonsDisabled(btn, true);
+        return api('POST', '/api/admin/users/' + id + '/force-logout', {})
+          .then(function () { toast('User logged out everywhere'); loadUsers(); });
+      }).catch(function (err) { setRowButtonsDisabled(btn, false); toast(err.message, true); });
   } else if (act === 'delete') {
     confirmModal(
       'Delete @' + name + ' permanently?',
@@ -1441,6 +1593,7 @@ function loadPosts() {
   var st = state.posts;
   var seq = nextSeq('posts');
   var path = '/api/admin/posts?limit=' + PAGE + '&offset=' + st.offset + '&type=' + st.type
+    + ($('postFeatured').value ? '&featured=1' : '')
     + (st.q ? '&q=' + encodeURIComponent(st.q) : '');
   api('GET', path).then(function (data) {
     if (!seqCurrent('posts', seq)) return;
@@ -1454,12 +1607,16 @@ function loadPosts() {
         + '<td><div class="person">' + avatarHtml(p.author.avatarUrl, p.author.name)
         + '<div><div class="nm">' + esc(p.author.name) + '</div>'
         + '<div class="un">@' + esc(p.author.username) + '</div></div></div></td>'
-        + '<td><span class="badge' + (p.type === 'reel' ? '' : ' gray') + '">' + esc(p.type) + '</span></td>'
+        + '<td><span class="badge' + (p.type === 'reel' ? '' : ' gray') + '">' + esc(p.type) + '</span>'
+        + (p.featured ? '<span class="badge blue">Featured</span>' : '')
+        + '<div class="muted">' + esc(p.privacy || 'public') + '</div></td>'
         + '<td>' + fmtNum(p.likesCount) + '</td>'
         + '<td>' + fmtNum(p.commentsCount) + '</td>'
         + '<td>' + fmtNum(p.viewsCount) + '</td>'
         + '<td class="muted">' + esc(fmtDate(p.createdAt)) + '</td>'
-        + '<td><button class="small danger" data-del-post="' + p.id + '">Delete</button></td>'
+        + '<td><div class="actions"><button class="small" data-feature-post="' + p.id + '" data-featured="' + (p.featured ? '1' : '0') + '">'
+        + (p.featured ? 'Unfeature' : 'Feature') + '</button>'
+        + '<button class="small danger" data-del-post="' + p.id + '">Delete</button></div></td>'
         + '</tr>';
     }).join('');
     pager('posts', st.total, st.offset);
@@ -1482,7 +1639,19 @@ $('postsPrev').addEventListener('click', function () {
 $('postsNext').addEventListener('click', function () {
   state.posts.offset += PAGE; loadPosts();
 });
+$('postFeatured').addEventListener('change', function () { state.posts.offset = 0; loadPosts(); });
+$('postsExport').addEventListener('click', function () { exportCsv('posts'); });
 $('postsBody').addEventListener('click', function (e) {
+  var featBtn = e.target.closest('button[data-feature-post]');
+  if (featBtn && !featBtn.disabled) {
+    var makeFeatured = featBtn.getAttribute('data-featured') !== '1';
+    setRowButtonsDisabled(featBtn, true);
+    api('POST', '/api/admin/posts/' + featBtn.getAttribute('data-feature-post') + '/feature',
+      { featured: makeFeatured })
+      .then(function () { toast(makeFeatured ? 'Post featured (shown first in feeds)' : 'Post unfeatured'); loadPosts(); })
+      .catch(function (err) { setRowButtonsDisabled(featBtn, false); toast(err.message, true); });
+    return;
+  }
   var btn = e.target.closest('button[data-del-post]');
   if (!btn || btn.disabled) return;
   var id = btn.getAttribute('data-del-post');
@@ -1561,10 +1730,13 @@ $('annSend').addEventListener('click', function () {
   ).then(function (yes) {
     if (!yes) return;
     $('annSend').disabled = true;
-    return api('POST', '/api/admin/announcement', { title: title, body: body })
+    var annUserId = $('annUserId').value.trim();
+    var payload = { title: title, body: body };
+    if (annUserId) payload.userId = parseInt(annUserId, 10);
+    return api('POST', '/api/admin/announcement', payload)
       .then(function (data) {
         $('annResult').textContent = 'Sent to ' + fmtNum(data.recipientCount) + ' users.';
-        $('annTitle').value = ''; $('annBody').value = '';
+        $('annTitle').value = ''; $('annBody').value = ''; $('annUserId').value = '';
         toast('Announcement sent to ' + fmtNum(data.recipientCount) + ' users');
       })
       .then(function () { $('annSend').disabled = false; });
@@ -1615,6 +1787,7 @@ function loadPayments(append) {
     if (err.status !== 401) toast(err.message, true);
   });
 }
+$('paymentsExport').addEventListener('click', function () { exportCsv('payments'); });
 $('paymentsRefresh').addEventListener('click', function () { loadPayments(false); });
 $('paymentStatus').addEventListener('change', function () { loadPayments(false); });
 $('paymentsMore').addEventListener('click', function () { loadPayments(true); });
@@ -1710,6 +1883,7 @@ function loadReports(append) {
     if (err.status !== 401) toast(err.message, true);
   });
 }
+$('reportsExport').addEventListener('click', function () { exportCsv('reports'); });
 $('reportsRefresh').addEventListener('click', function () { loadReports(false); });
 $('reportStatus').addEventListener('change', function () { loadReports(false); });
 $('reportsMore').addEventListener('click', function () { loadReports(true); });
@@ -1747,6 +1921,76 @@ $('reportsBody').addEventListener('click', function (e) {
       }).catch(function (err) { setRowButtonsDisabled(banBtn, false); toast(err.message, true); });
   }
 });
+
+/* Comments */
+function loadComments() {
+  var st = state.comments;
+  var seq = nextSeq('comments');
+  var path = '/api/admin/comments?limit=' + PAGE + '&offset=' + st.offset
+    + (st.q ? '&q=' + encodeURIComponent(st.q) : '');
+  api('GET', path).then(function (data) {
+    if (!seqCurrent('comments', seq)) return;
+    st.total = data.total;
+    if (pagerStepBack(st, data.comments.length, st.total)) { loadComments(); return; }
+    $('commentsEmpty').classList.toggle('hidden', data.comments.length > 0);
+    $('commentsBody').innerHTML = data.comments.map(function (c) {
+      return '<tr><td><div class="caption">' + esc(c.text) + '</div></td>'
+        + '<td><div class="person">' + avatarHtml(c.author.avatarUrl, c.author.name)
+        + '<div><div class="nm">' + esc(c.author.name) + '</div><div class="un">@'
+        + esc(c.author.username) + '</div></div></div></td>'
+        + '<td>Post #' + c.postId + ' <span class="muted">(' + esc(c.postType) + ')</span>'
+        + '<div class="caption muted">' + esc(c.postCaption || '') + '</div></td>'
+        + '<td class="muted">' + esc(fmtDate(c.createdAt)) + '</td>'
+        + '<td><button class="small danger" data-del-comment="' + c.id + '">Delete</button></td></tr>';
+    }).join('');
+    pager('comments', st.total, st.offset);
+  }).catch(function (err) { if (err.status !== 401) toast(err.message, true); });
+}
+$('commentSearchBtn').addEventListener('click', function () {
+  state.comments.q = $('commentSearch').value.trim(); state.comments.offset = 0; loadComments();
+});
+$('commentSearch').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('commentSearchBtn').click(); });
+$('commentsExport').addEventListener('click', function () { exportCsv('comments'); });
+$('commentsPrev').addEventListener('click', function () { state.comments.offset = Math.max(0, state.comments.offset - PAGE); loadComments(); });
+$('commentsNext').addEventListener('click', function () { state.comments.offset += PAGE; loadComments(); });
+$('commentsBody').addEventListener('click', function (e) {
+  var btn = e.target.closest('button[data-del-comment]');
+  if (!btn || btn.disabled) return;
+  confirmModal('Delete this comment?', 'The comment will be deleted permanently.', 'Delete comment')
+    .then(function (yes) {
+      if (!yes) return;
+      setRowButtonsDisabled(btn, true);
+      return api('DELETE', '/api/admin/comments/' + btn.getAttribute('data-del-comment'))
+        .then(function () { toast('Comment deleted'); loadComments(); refreshBadges(); });
+    }).catch(function (err) { setRowButtonsDisabled(btn, false); toast(err.message, true); });
+});
+
+/* Audit log */
+function loadAudit() {
+  var st = state.audit;
+  var seq = nextSeq('audit');
+  var path = '/api/admin/audit-log?limit=' + PAGE + '&offset=' + st.offset
+    + (st.q ? '&q=' + encodeURIComponent(st.q) : '');
+  api('GET', path).then(function (data) {
+    if (!seqCurrent('audit', seq)) return;
+    st.total = data.total;
+    if (pagerStepBack(st, data.entries.length, st.total)) { loadAudit(); return; }
+    $('auditEmpty').classList.toggle('hidden', data.entries.length > 0);
+    $('auditBody').innerHTML = data.entries.map(function (en) {
+      return '<tr><td class="muted">' + esc(new Date(en.createdAt).toLocaleString()) + '</td>'
+        + '<td>@' + esc(en.actorUsername) + '</td><td>' + esc(en.action) + '</td>'
+        + '<td>' + esc(en.targetType || '') + (en.targetId ? ' #' + en.targetId : '') + '</td>'
+        + '<td class="caption muted">' + esc(en.detail || '') + '</td></tr>';
+    }).join('');
+    pager('audit', st.total, st.offset);
+  }).catch(function (err) { if (err.status !== 401) toast(err.message, true); });
+}
+$('auditSearchBtn').addEventListener('click', function () {
+  state.audit.q = $('auditSearch').value.trim(); state.audit.offset = 0; loadAudit();
+});
+$('auditSearch').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('auditSearchBtn').click(); });
+$('auditPrev').addEventListener('click', function () { state.audit.offset = Math.max(0, state.audit.offset - PAGE); loadAudit(); });
+$('auditNext').addEventListener('click', function () { state.audit.offset += PAGE; loadAudit(); });
 
 /* Music library */
 function loadMusic(append) {
@@ -2050,7 +2294,9 @@ var SETTING_FIELDS = [
   ['setVersionName', 'latestVersionName', 'text'],
   ['setApkUrl', 'apkUrl', 'text'],
   ['setReleaseNotes', 'releaseNotes', 'text'],
-  ['setForceUpdate', 'forceUpdate', 'bool']
+  ['setForceUpdate', 'forceUpdate', 'bool'],
+  ['setMaintenance', 'maintenanceMode', 'bool'],
+  ['setMaintenanceMsg', 'maintenanceMessage', 'text']
 ];
 var settingsSnapshot = null; /* last loaded/saved server values */
 function settingServerValue(s, field) {
