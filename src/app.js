@@ -56,9 +56,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 24,
-  latestVersionName: '4.1',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v4.1/rivo.apk',
+  latestVersionCode: 25,
+  latestVersionName: '4.2',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v4.2/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
 };
@@ -1546,6 +1546,10 @@ function profilePage(user, counts, posts) {
     ? `<div class="pcover"><img class="cover-img" src="${escapeHtml(user.cover_url)}" alt=""></div>`
     : '<div class="pcover pcover-checker" aria-hidden="true">'
       + '<img class="cover-ghost-mark" src="/logo.png?v=4" alt=""></div>';
+  const appProfileLink = 'intent://rivo-server-r5sl.onrender.com/u/'
+    + encodeURIComponent(user.username)
+    + '#Intent;scheme=https;package=com.rivo.app;'
+    + 'S.browser_fallback_url=https%3A%2F%2Frivo-server-r5sl.onrender.com%2Fdownload;end';
   const stat = (value, label) => `<span class="pstat" title="${value} ${label}">`
     + `<b>${formatCount(value)}</b>${label}</span>`;
   const body = webNav()
@@ -1557,7 +1561,7 @@ function profilePage(user, counts, posts) {
     + `<div class="pname2">${escapeHtml(user.name)}${verified ? WEB_ICONS.tick : ''}</div>`
     + `<div class="puser2">@${escapeHtml(user.username)}</div>`
     + '</div>'
-    + `<a class="follow-btn" href="/download">Follow in Rivo app</a>`
+    + `<a class="follow-btn" href="${appProfileLink}">Follow in Rivo app</a>`
     + '</div>'
     + (user.bio ? `<p class="pbio2">${linkifyBio(user.bio)}</p>` : '')
     + '<div class="pstats">'
@@ -1571,7 +1575,7 @@ function profilePage(user, counts, posts) {
     + '<p class="pnote">Following happens inside the Rivo app — open this profile there to follow, '
     + 'message and see more.</p>'
     + '<div class="cta-row">'
-    + `<a class="btn" href="/download">Open in Rivo app</a>`
+    + `<a class="btn" href="${appProfileLink}">Open in Rivo app</a>`
     + '<a class="btn ghost" href="/download">Download Rivo</a>'
     + '</div></div></div></div></div>'
     + webFooter();
@@ -2597,6 +2601,14 @@ async function createApp(options = {}) {
     return res.type('html').send(downloadPage(settings));
   }));
   app.get('/privacy', publicPageLimiter, (req, res) => res.type('html').send(privacyPage()));
+  app.get('/.well-known/assetlinks.json', (req, res) => res.type('application/json').send(JSON.stringify([{
+    relation: ['delegate_permission/common.handle_all_urls'],
+    target: {
+      namespace: 'android_app',
+      package_name: 'com.rivo.app',
+      sha256_cert_fingerprints: ['05:21:9D:58:44:0A:6D:54:17:1B:38:7A:3D:02:9B:9A:CE:C5:6B:50:9A:47:CC:BE:04:C8:CE:E7:B4:3C:42:57'],
+    },
+  }])));
   // Website script (same-origin, no tracking), loaded in <head>
   // without defer on every website page: it applies the saved
   // light/dark choice pre-paint (dark default), wires the nav theme
