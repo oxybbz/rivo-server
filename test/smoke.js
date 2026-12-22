@@ -1631,10 +1631,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 24, name 4.1, apkUrl GitHub release v4.1)',
-      r.status === 200 && r.data.latestVersionCode === 24
-      && r.data.latestVersionName === '4.1'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v4.1/rivo.apk'
+    check('app-version defaults (code 25, name 4.2, apkUrl GitHub release v4.2)',
+      r.status === 200 && r.data.latestVersionCode === 25
+      && r.data.latestVersionName === '4.2'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v4.2/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price $0.99 USD, not verified, no pending',
@@ -2049,7 +2049,8 @@ async function main() {
       && pageHtml.includes('class="pcover pcover-checker"')
       && pageHtml.includes('class="cover-ghost-mark" src="/logo.png?v=4"')
       && pageHtml.includes('class="pavatar-fallback"')
-      && pageHtml.includes('class="follow-btn" href="/download">Follow in Rivo app</a>')
+      && pageHtml.includes('class="follow-btn" href="intent://rivo-server-r5sl.onrender.com/u/evev25#Intent;scheme=https;package=com.rivo.app;S.browser_fallback_url=https%3A%2F%2Frivo-server-r5sl.onrender.com%2Fdownload;end">Follow in Rivo app</a>')
+      && pageHtml.includes('href="intent://rivo-server-r5sl.onrender.com/u/evev25#Intent;')
       && pageHtml.includes('class="pstats"')
       && pageHtml.includes('<b>1</b>Posts')
       && pageHtml.includes('Following') && pageHtml.includes('Followers')
@@ -2074,6 +2075,13 @@ async function main() {
     check('verified public profile shows blue tick',
       raw.status === 200 && pageHtml.includes('aria-label="Verified"')
       && pageHtml.includes('@nina'));
+    raw = await fetch(`${base}/.well-known/assetlinks.json`);
+    const assetlinks = await raw.json();
+    check('assetlinks verifies Rivo app for profile deep links',
+      raw.status === 200 && assetlinks[0].target.package_name === 'com.rivo.app'
+      && assetlinks[0].target.sha256_cert_fingerprints[0]
+        === '05:21:9D:58:44:0A:6D:54:17:1B:38:7A:3D:02:9B:9A:CE:C5:6B:50:9A:47:CC:BE:04:C8:CE:E7:B4:3C:42:57'
+      && assetlinks[0].relation.includes('delegate_permission/common.handle_all_urls'));
     raw = await fetch(`${base}/u/nosuchuser99`);
     pageHtml = await raw.text();
     check('nonexistent profile honest 404 page',
