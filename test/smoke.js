@@ -1631,10 +1631,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 19, name 3.6, apkUrl GitHub release v3.6)',
-      r.status === 200 && r.data.latestVersionCode === 19
-      && r.data.latestVersionName === '3.6'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v3.6/rivo.apk'
+    check('app-version defaults (code 20, name 3.7, apkUrl GitHub release v3.7)',
+      r.status === 200 && r.data.latestVersionCode === 20
+      && r.data.latestVersionName === '3.7'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v3.7/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price $0.99 USD, not verified, no pending',
