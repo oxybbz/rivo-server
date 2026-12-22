@@ -56,9 +56,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 16,
-  latestVersionName: '3.3',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v3.3/rivo.apk',
+  latestVersionCode: 17,
+  latestVersionName: '3.4',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v3.4/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
 };
@@ -1143,7 +1143,7 @@ function webPage({ title, description, canonicalPath, ogImage, body, bodyClass }
     + `<title>${escapeHtml(title)}</title>\n`
     + `<meta name="description" content="${escapeHtml(description)}">\n`
     + `<link rel="canonical" href="${escapeHtml(canonical)}">\n`
-    + '<link rel="icon" type="image/png" href="/favicon.png">\n'
+    + '<link rel="icon" type="image/png" href="/favicon.png?v=4">\n'
     + '<link rel="preload" href="/fonts/Inter-ExtraBold.woff2" as="font" type="font/woff2" crossorigin>\n'
     + '<link rel="preload" href="/fonts/Inter-Bold.woff2" as="font" type="font/woff2" crossorigin>\n'
     + '<meta name="theme-color" content="#04120a">\n'
@@ -1151,7 +1151,7 @@ function webPage({ title, description, canonicalPath, ogImage, body, bodyClass }
     + `<meta property="og:description" content="${escapeHtml(description)}">\n`
     + '<meta property="og:type" content="website">\n'
     + `<meta property="og:url" content="${escapeHtml(canonical)}">\n`
-    + `<meta property="og:image" content="${escapeHtml(ogImage || `${SITE_URL}/logo.png?v=3`)}">\n`
+    + `<meta property="og:image" content="${escapeHtml(ogImage || `${SITE_URL}/logo.png?v=4`)}">\n`
     + '<meta name="twitter:card" content="summary_large_image">\n'
     + '<script src="/site.js?v=2"></script>\n'
     + `<style>${WEB_CSS}</style>\n</head>\n<body${bodyClass ? ` class="${escapeHtml(bodyClass)}"` : ''}>\n${body}\n`
@@ -1160,7 +1160,7 @@ function webPage({ title, description, canonicalPath, ogImage, body, bodyClass }
 
 function webNav() {
   return '<div class="wrap"><nav>'
-    + '<a class="brand" href="/"><img src="/logo.png?v=3" alt="Rivo ghost logo">Rivo</a>'
+    + '<a class="brand" href="/"><img src="/logo.png?v=4" alt="Rivo ghost logo">Rivo</a>'
     + '<div class="links"><a href="/#features">Features</a>'
     + '<a href="/#verified">Blue tick</a><a href="/#faq">FAQ</a>'
     + '<a href="/privacy">Privacy</a>'
@@ -1176,7 +1176,7 @@ function webNav() {
 function webFooter() {
   const year = new Date().getFullYear();
   return '<div class="wrap"><footer><div class="foot-grid">'
-    + '<div class="foot-brand"><img src="/logo.png?v=3" alt="Rivo ghost logo">'
+    + '<div class="foot-brand"><img src="/logo.png?v=4" alt="Rivo ghost logo">'
     + '<div class="fname">Rivo</div>'
     + '<p>Posts, reels, stories, chat and calls with your people — all in one app.</p></div>'
     + '<div class="foot-col"><h4>About</h4>'
@@ -1238,7 +1238,7 @@ function landingPage(settings) {
     + floatCard('fc-chat', 'chat', 'Group chat', 'Everyone together')
     + floatCard('fc-call', 'call', 'Video calls', 'Face to face')
     + '<div class="lp-badge"><span class="dot"></span>Free for Android</div>'
-    + '<img class="logo" src="/logo.png?v=3" alt="Rivo ghost logo">'
+    + '<img class="logo" src="/logo.png?v=4" alt="Rivo ghost logo">'
     + '<h1>Your people.<br>Your posts.<br><span class="green-word">Your Rivo.</span></h1>'
     + '<p class="lead">Rivo is a social app for sharing photos, reels and stories, '
     + 'chatting with friends, and calling them by voice or video — all in one place.</p>'
@@ -1254,7 +1254,7 @@ function landingPage(settings) {
     + fan.map(([cls, icon, title, text]) => `<div class="fan-card ${cls}">`
       + `<div class="fc-icon">${WEB_ICONS[icon]}</div><h3>${escapeHtml(title)}</h3>`
       + `<p>${escapeHtml(text)}</p>`
-      + '<img class="ghost-mark" src="/logo.png?v=3" alt="" aria-hidden="true"></div>').join('')
+      + '<img class="ghost-mark" src="/logo.png?v=4" alt="" aria-hidden="true"></div>').join('')
     + '</div></div>'
     + '<section class="lp-section" id="features" data-reveal>'
     + '<span class="lp-kicker">Features</span><h2>Everything in one app</h2>'
@@ -1341,7 +1341,7 @@ function landingPage(settings) {
     + 'account and content will be deleted. See the <a href="/privacy">privacy policy</a> for what data Rivo stores.</p></details>'
     + '</section>'
     + '<section class="lp-section" data-reveal><div class="band band-green cta-band">'
-    + '<img class="logo" src="/logo.png?v=3" alt="Rivo ghost logo">'
+    + '<img class="logo" src="/logo.png?v=4" alt="Rivo ghost logo">'
     + '<h2>Your people are waiting.</h2>'
     + '<p class="sub" style="margin-left:auto;margin-right:auto">Download Rivo for Android '
     + 'and make the feed yours.</p>'
@@ -1365,7 +1365,7 @@ function downloadPage(settings) {
   const ready = Boolean(settings.apkUrl);
   const body = webNav()
     + '<div class="wrap"><div class="prose" style="margin:0 auto"><div class="prose-card download-card">'
-    + '<img class="dl-logo" src="/logo.png?v=3" alt="Rivo ghost logo">'
+    + '<img class="dl-logo" src="/logo.png?v=4" alt="Rivo ghost logo">'
     + '<h1>Download Rivo</h1>'
     + (ready
       ? `<p class="updated">Latest Android version: ${escapeHtml(settings.latestVersionName)} (build ${escapeHtml(String(settings.latestVersionCode))})</p>`
@@ -1485,7 +1485,7 @@ function profilePage(user, counts, posts) {
       && user.cover_url.length <= 400000))
     ? `<div class="pcover"><img class="cover-img" src="${escapeHtml(user.cover_url)}" alt=""></div>`
     : '<div class="pcover pcover-checker" aria-hidden="true">'
-      + '<img class="cover-ghost-mark" src="/logo.png?v=3" alt=""></div>';
+      + '<img class="cover-ghost-mark" src="/logo.png?v=4" alt=""></div>';
   const stat = (value, label) => `<span class="pstat" title="${value} ${label}">`
     + `<b>${formatCount(value)}</b>${label}</span>`;
   const body = webNav()
@@ -1531,7 +1531,7 @@ function profilePage(user, counts, posts) {
 function profileNotFoundPage() {
   const body = webNav()
     + '<div class="wrap"><div class="pwrap"><div class="pcard pcard-plain">'
-    + '<img class="plogo" src="/logo.png?v=3" alt="Rivo ghost logo">'
+    + '<img class="plogo" src="/logo.png?v=4" alt="Rivo ghost logo">'
     + '<div class="pname2">Profile not available</div>'
     + '<p class="pbio2">This profile does not exist, is private, or is no longer available.</p>'
     + '<div class="cta-row"><a class="btn" href="/">Go to Rivo</a>'
@@ -1770,7 +1770,7 @@ async function createApp(options = {}) {
       + 'style="max-width:560px;width:100%;background:#0a2415;border:1px solid rgba(255,255,255,0.14);border-radius:24px;'
       + 'font-family:system-ui,-apple-system,\'Segoe UI\',Roboto,Arial,sans-serif;color:#f2fff6;">'
       + '<tr><td align="center" style="padding:36px 36px 0;">'
-      + `<img src="${SITE_URL}/logo.png?v=3" alt="Rivo ghost logo" width="96" height="96" `
+      + `<img src="${SITE_URL}/logo.png?v=4" alt="Rivo ghost logo" width="96" height="96" `
       + 'style="width:96px;height:96px;border-radius:24px;display:block;">'
       + '<div style="font-size:30px;font-weight:900;letter-spacing:-0.5px;margin-top:14px;">Rivo</div>'
       + '</td></tr>'
@@ -1864,7 +1864,7 @@ async function createApp(options = {}) {
       + 'style="max-width:560px;width:100%;background:#0a2415;border:1px solid rgba(255,255,255,0.14);border-radius:24px;'
       + 'font-family:system-ui,-apple-system,\'Segoe UI\',Roboto,Arial,sans-serif;color:#f2fff6;">'
       + '<tr><td align="center" style="padding:36px 36px 0;">'
-      + `<img src="${SITE_URL}/logo.png?v=3" alt="Rivo ghost logo" width="96" height="96" `
+      + `<img src="${SITE_URL}/logo.png?v=4" alt="Rivo ghost logo" width="96" height="96" `
       + 'style="width:96px;height:96px;border-radius:24px;display:block;">'
       + '<div style="font-size:30px;font-weight:900;letter-spacing:-0.5px;margin-top:14px;">Rivo</div>'
       + '</td></tr>'
@@ -2730,7 +2730,7 @@ async function createApp(options = {}) {
       + 'style="max-width:560px;width:100%;background:#0a2415;border:1px solid rgba(255,255,255,0.14);border-radius:24px;'
       + 'font-family:system-ui,-apple-system,\'Segoe UI\',Roboto,Arial,sans-serif;color:#f2fff6;">'
       + '<tr><td align="center" style="padding:36px 36px 0;">'
-      + `<img src="${SITE_URL}/logo.png?v=3" alt="Rivo ghost logo" width="96" height="96" `
+      + `<img src="${SITE_URL}/logo.png?v=4" alt="Rivo ghost logo" width="96" height="96" `
       + 'style="width:96px;height:96px;border-radius:24px;display:block;">'
       + '<div style="font-size:30px;font-weight:900;letter-spacing:-0.5px;margin-top:14px;">Rivo</div>'
       + '</td></tr>'
