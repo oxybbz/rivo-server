@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark" data-anim="on">
+<html lang="en" data-theme="dark" data-anim="on" data-density="comfortable" data-sidebar="glass" data-bg="glow">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -15,16 +15,33 @@
     green: ['#22c55e', '#052e12'], coral: ['#ff7a66', '#40160d'],
     blue: ['#3b82f6', '#0a1e3d'], purple: ['#a855f7', '#2a0a45'],
     pink: ['#ec4899', '#3d0a24'], cyan: ['#06b6d4', '#06303a'],
-    orange: ['#f97316', '#3d1c05']
+    orange: ['#f97316', '#3d1c05'], red: ['#ef4444', '#ffffff'],
+    yellow: ['#eab308', '#3a2a02'], lime: ['#84cc16', '#1d2f02'],
+    teal: ['#14b8a6', '#042f2a'], indigo: ['#6366f1', '#ffffff'],
+    violet: ['#8b5cf6', '#ffffff'], magenta: ['#d946ef', '#ffffff'],
+    brown: ['#b45309', '#ffffff'], slate: ['#64748b', '#ffffff'],
+    black: ['#111827', '#ffffff'], white: ['#f8fafc', '#111827']
   };
-  var prefs = { mode: 'dark', accent: 'green', radius: 20, anim: true };
+  function inkFor(hex) {
+    var n = parseInt(hex.slice(1), 16);
+    var r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+    return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? '#111827' : '#ffffff';
+  }
+  var prefs = { mode: 'dark', accent: 'green', customColor: '#22c55e',
+    radius: 20, anim: true, fontScale: 100, density: 'comfortable',
+    sidebar: 'glass', background: 'glow' };
   try {
     var saved = JSON.parse(localStorage.getItem('rivoAdminTheme') || 'null');
     if (saved && typeof saved === 'object') {
       if (saved.mode === 'auto' || saved.mode === 'light' || saved.mode === 'dark') prefs.mode = saved.mode;
-      if (accents[saved.accent]) prefs.accent = saved.accent;
-      if (typeof saved.radius === 'number') prefs.radius = Math.min(28, Math.max(8, saved.radius));
+      if (accents[saved.accent] || saved.accent === 'custom') prefs.accent = saved.accent;
+      if (/^#[0-9a-fA-F]{6}$/.test(saved.customColor || '')) prefs.customColor = saved.customColor;
+      if (typeof saved.radius === 'number') prefs.radius = Math.min(32, Math.max(0, saved.radius));
       if (typeof saved.anim === 'boolean') prefs.anim = saved.anim;
+      if (typeof saved.fontScale === 'number') prefs.fontScale = Math.min(120, Math.max(85, saved.fontScale));
+      if (saved.density === 'comfortable' || saved.density === 'compact') prefs.density = saved.density;
+      if (['glass','solid','minimal','icons'].indexOf(saved.sidebar) >= 0) prefs.sidebar = saved.sidebar;
+      if (['glow','plain','vivid'].indexOf(saved.background) >= 0) prefs.background = saved.background;
     }
   } catch (e) { /* storage unavailable: defaults apply */ }
   var dark = prefs.mode === 'dark'
@@ -33,9 +50,18 @@
   var root = document.documentElement;
   root.setAttribute('data-theme', dark ? 'dark' : 'light');
   root.setAttribute('data-anim', prefs.anim ? 'on' : 'off');
-  root.style.setProperty('--accent', accents[prefs.accent][0]);
-  root.style.setProperty('--accent-ink', accents[prefs.accent][1]);
+  root.setAttribute('data-density', prefs.density);
+  root.setAttribute('data-sidebar', prefs.sidebar);
+  root.setAttribute('data-bg', prefs.background);
+  if (prefs.accent === 'custom') {
+    root.style.setProperty('--accent', prefs.customColor);
+    root.style.setProperty('--accent-ink', inkFor(prefs.customColor));
+  } else {
+    root.style.setProperty('--accent', accents[prefs.accent][0]);
+    root.style.setProperty('--accent-ink', accents[prefs.accent][1]);
+  }
   root.style.setProperty('--radius', prefs.radius + 'px');
+  root.style.setProperty('--font-scale', String(prefs.fontScale / 100));
 })();
 </script>
 <style>
@@ -90,7 +116,7 @@
   }
   body {
     font-family: 'Inter', 'Noto Sans Bengali', system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-    font-size: 16px;
+    font-size: calc(16px * var(--font-scale, 1));
     font-weight: 700;
     max-width: 100%;
     overflow-x: hidden;
@@ -110,6 +136,41 @@
   }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { transition: none !important; animation: none !important; }
+  }
+  html[data-bg="plain"] body { background: var(--bg); }
+  html[data-bg="vivid"] body {
+    background:
+      radial-gradient(900px 620px at 88% -10%, color-mix(in srgb, var(--accent) 52%, transparent), transparent 60%),
+      radial-gradient(820px 620px at -10% 112%, color-mix(in srgb, var(--accent) 38%, transparent), transparent 60%),
+      var(--bg);
+    background-attachment: fixed;
+  }
+  html[data-density="compact"] body { padding: 10px; }
+  html[data-density="compact"] .card { padding: 14px; }
+  html[data-density="compact"] .sidebar { gap: 10px; padding: 14px 10px 12px; }
+  html[data-density="compact"] nav.tabs button { padding: 7px 10px; }
+  html[data-density="compact"] th, html[data-density="compact"] td { padding: 6px 10px; }
+  html[data-density="compact"] .stat { padding: 11px; }
+  html[data-density="compact"] button { padding: 6px 11px; }
+  html[data-density="compact"] input, html[data-density="compact"] select,
+  html[data-density="compact"] textarea { padding: 8px 10px; }
+  html[data-density="compact"] .page-head { padding-bottom: 10px; }
+  html[data-sidebar="solid"] .sidebar { background: var(--surface-solid); backdrop-filter: none; }
+  html[data-sidebar="minimal"] .sidebar {
+    background: transparent; border-color: transparent;
+    box-shadow: none; backdrop-filter: none;
+  }
+  @media (min-width: 861px) {
+    html[data-sidebar="icons"] .shell { grid-template-columns: 86px minmax(0, 1fr); }
+    html[data-sidebar="icons"] .sidebar { padding: 16px 10px; align-items: center; }
+    html[data-sidebar="icons"] .brand { justify-content: center; padding: 0; }
+    html[data-sidebar="icons"] .brand > div, html[data-sidebar="icons"] .nav-label,
+    html[data-sidebar="icons"] .nav-count, html[data-sidebar="icons"] .who { display: none; }
+    html[data-sidebar="icons"] nav.tabs { width: 100%; }
+    html[data-sidebar="icons"] nav.tabs button { justify-content: center; padding: 12px 6px; }
+    html[data-sidebar="icons"] .sidebar-foot { width: 100%; }
+    html[data-sidebar="icons"] #logoutBtn { font-size: 0; }
+    html[data-sidebar="icons"] #logoutBtn svg { width: 19px; height: 19px; }
   }
   .hidden { display: none !important; }
   html { max-width: 100%; overflow-x: hidden; }
@@ -364,6 +425,14 @@
     transform: scale(1.1);
     box-shadow: 0 0 0 3px var(--bg), 0 0 0 5.5px var(--dot), 0 0 22px var(--dot);
   }
+  .preset-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .custom-color-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 14px; }
+  .custom-color-row input[type="color"] {
+    width: 58px; height: 42px; padding: 3px; cursor: pointer;
+    border-radius: var(--radius-sm);
+  }
+  .custom-color-row .hex { font-size: 13px; font-weight: 800; color: var(--muted); text-transform: uppercase; }
+  .segmented { flex-wrap: wrap; border-radius: 22px; }
   .range-row { display: flex; align-items: center; gap: 14px; max-width: 460px; }
   .range-row input[type="range"] {
     flex: 1; padding: 0; border: 0; background: transparent; box-shadow: none;
@@ -820,15 +889,78 @@
             <button type="button" class="accent-dot" data-accent="pink" style="--dot:#ec4899"><span class="dot"></span>Pink</button>
             <button type="button" class="accent-dot" data-accent="cyan" style="--dot:#06b6d4"><span class="dot"></span>Cyan</button>
             <button type="button" class="accent-dot" data-accent="orange" style="--dot:#f97316"><span class="dot"></span>Orange</button>
+            <button type="button" class="accent-dot" data-accent="red" style="--dot:#ef4444"><span class="dot"></span>Red</button>
+            <button type="button" class="accent-dot" data-accent="yellow" style="--dot:#eab308"><span class="dot"></span>Yellow</button>
+            <button type="button" class="accent-dot" data-accent="lime" style="--dot:#84cc16"><span class="dot"></span>Lime</button>
+            <button type="button" class="accent-dot" data-accent="teal" style="--dot:#14b8a6"><span class="dot"></span>Teal</button>
+            <button type="button" class="accent-dot" data-accent="indigo" style="--dot:#6366f1"><span class="dot"></span>Indigo</button>
+            <button type="button" class="accent-dot" data-accent="violet" style="--dot:#8b5cf6"><span class="dot"></span>Violet</button>
+            <button type="button" class="accent-dot" data-accent="magenta" style="--dot:#d946ef"><span class="dot"></span>Magenta</button>
+            <button type="button" class="accent-dot" data-accent="brown" style="--dot:#b45309"><span class="dot"></span>Brown</button>
+            <button type="button" class="accent-dot" data-accent="slate" style="--dot:#64748b"><span class="dot"></span>Slate</button>
+            <button type="button" class="accent-dot" data-accent="black" style="--dot:#111827"><span class="dot"></span>Black</button>
+            <button type="button" class="accent-dot" data-accent="white" style="--dot:#f8fafc"><span class="dot"></span>White</button>
           </div>
         </div>
         <div class="theme-row">
           <div class="theme-label">Corner radius</div>
           <div class="range-row">
-            <input id="radiusRange" type="range" min="8" max="28" step="1" aria-label="Corner radius in pixels">
+            <input id="radiusRange" type="range" min="0" max="32" step="1" aria-label="Corner radius in pixels">
             <span class="range-value" id="radiusValue">20 px</span>
           </div>
-          <div class="range-ends"><span>8</span><span>18</span><span>28</span></div>
+          <div class="range-ends"><span>0</span><span>16</span><span>32</span></div>
+        </div>
+        <div class="theme-row">
+          <div class="theme-label">Custom color</div>
+          <div class="custom-color-row">
+            <input id="customColor" type="color" value="#22c55e" aria-label="Custom accent color">
+            <span class="hex" id="customColorHex">#22c55e</span>
+            <span class="theme-note" style="margin-top:0">Pick any color; it applies live.</span>
+          </div>
+        </div>
+        <div class="theme-row">
+          <div class="theme-label">Presets</div>
+          <div class="preset-row" id="themePresets" role="group" aria-label="Theme presets">
+            <button type="button" data-preset="default">Default</button>
+            <button type="button" data-preset="midnight">Midnight</button>
+            <button type="button" data-preset="ocean">Ocean</button>
+            <button type="button" data-preset="sunset">Sunset</button>
+            <button type="button" data-preset="candy">Candy</button>
+            <button type="button" data-preset="mono">Mono</button>
+          </div>
+        </div>
+        <div class="theme-row">
+          <div class="theme-label">Font size</div>
+          <div class="range-row">
+            <input id="fontRange" type="range" min="85" max="120" step="1" aria-label="Font size percent">
+            <span class="range-value" id="fontValue">100%</span>
+          </div>
+          <div class="range-ends"><span>85%</span><span>100%</span><span>120%</span></div>
+        </div>
+        <div class="theme-row">
+          <div class="theme-label">Density</div>
+          <div class="segmented" id="densitySeg" role="group" aria-label="Density">
+            <button type="button" data-density="comfortable">Comfortable</button>
+            <button type="button" data-density="compact">Compact</button>
+          </div>
+        </div>
+        <div class="theme-row">
+          <div class="theme-label">Sidebar style</div>
+          <div class="segmented" id="sidebarSeg" role="group" aria-label="Sidebar style">
+            <button type="button" data-sidebar="glass">Glass</button>
+            <button type="button" data-sidebar="solid">Solid</button>
+            <button type="button" data-sidebar="minimal">Minimal</button>
+            <button type="button" data-sidebar="icons">Icons only</button>
+          </div>
+          <div class="theme-note">Icons only applies on wide screens.</div>
+        </div>
+        <div class="theme-row">
+          <div class="theme-label">Background</div>
+          <div class="segmented" id="bgSeg" role="group" aria-label="Background">
+            <button type="button" data-bg="glow">Glow</button>
+            <button type="button" data-bg="plain">Plain</button>
+            <button type="button" data-bg="vivid">Vivid</button>
+          </div>
         </div>
         <div class="theme-row">
           <label class="toggle-row" for="animToggle">
@@ -841,6 +973,10 @@
               <span class="track"></span>
             </span>
           </label>
+        </div>
+        <div class="theme-row">
+          <button id="themeReset" type="button">Reset theme</button>
+          <span class="theme-note" style="margin-left:8px">Back to the default look.</span>
         </div>
       </div>
       <div class="card" style="margin-top:16px">
@@ -2421,68 +2557,150 @@ var THEME_ACCENTS = {
   green: ['#22c55e', '#052e12'], coral: ['#ff7a66', '#40160d'],
   blue: ['#3b82f6', '#0a1e3d'], purple: ['#a855f7', '#2a0a45'],
   pink: ['#ec4899', '#3d0a24'], cyan: ['#06b6d4', '#06303a'],
-  orange: ['#f97316', '#3d1c05']
+  orange: ['#f97316', '#3d1c05'], red: ['#ef4444', '#ffffff'],
+  yellow: ['#eab308', '#3a2a02'], lime: ['#84cc16', '#1d2f02'],
+  teal: ['#14b8a6', '#042f2a'], indigo: ['#6366f1', '#ffffff'],
+  violet: ['#8b5cf6', '#ffffff'], magenta: ['#d946ef', '#ffffff'],
+  brown: ['#b45309', '#ffffff'], slate: ['#64748b', '#ffffff'],
+  black: ['#111827', '#ffffff'], white: ['#f8fafc', '#111827']
 };
-var themePrefs = { mode: 'dark', accent: 'green', radius: 20, anim: true };
+var THEME_DEFAULTS = { mode: 'dark', accent: 'green', customColor: '#22c55e',
+  radius: 20, anim: true, fontScale: 100, density: 'comfortable',
+  sidebar: 'glass', background: 'glow' };
+var THEME_PRESETS = {
+  default: {},
+  midnight: { mode: 'dark', accent: 'indigo', radius: 14, background: 'vivid' },
+  ocean: { mode: 'dark', accent: 'cyan', radius: 22, background: 'glow' },
+  sunset: { mode: 'dark', accent: 'orange', radius: 24, background: 'vivid' },
+  candy: { mode: 'light', accent: 'pink', radius: 28, background: 'glow' },
+  mono: { mode: 'dark', accent: 'white', radius: 8, background: 'plain' }
+};
+var themePrefs = Object.assign({}, THEME_DEFAULTS);
 try {
   var savedTheme = JSON.parse(localStorage.getItem(THEME_KEY) || 'null');
   if (savedTheme && typeof savedTheme === 'object') {
     if (savedTheme.mode === 'auto' || savedTheme.mode === 'light' || savedTheme.mode === 'dark') {
       themePrefs.mode = savedTheme.mode;
     }
-    if (THEME_ACCENTS[savedTheme.accent]) themePrefs.accent = savedTheme.accent;
+    if (THEME_ACCENTS[savedTheme.accent] || savedTheme.accent === 'custom') {
+      themePrefs.accent = savedTheme.accent;
+    }
+    if (/^#[0-9a-fA-F]{6}$/.test(savedTheme.customColor || '')) {
+      themePrefs.customColor = savedTheme.customColor;
+    }
     if (typeof savedTheme.radius === 'number') {
-      themePrefs.radius = Math.min(28, Math.max(8, savedTheme.radius));
+      themePrefs.radius = Math.min(32, Math.max(0, savedTheme.radius));
     }
     if (typeof savedTheme.anim === 'boolean') themePrefs.anim = savedTheme.anim;
+    if (typeof savedTheme.fontScale === 'number') {
+      themePrefs.fontScale = Math.min(120, Math.max(85, savedTheme.fontScale));
+    }
+    if (savedTheme.density === 'comfortable' || savedTheme.density === 'compact') {
+      themePrefs.density = savedTheme.density;
+    }
+    if (['glass','solid','minimal','icons'].indexOf(savedTheme.sidebar) >= 0) {
+      themePrefs.sidebar = savedTheme.sidebar;
+    }
+    if (['glow','plain','vivid'].indexOf(savedTheme.background) >= 0) {
+      themePrefs.background = savedTheme.background;
+    }
   }
 } catch (e) { /* storage unavailable: defaults apply */ }
+function themeInkFor(hex) {
+  var n = parseInt(hex.slice(1), 16);
+  var r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? '#111827' : '#ffffff';
+}
 var darkSchemeQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+function syncSeg(id, attr, value) {
+  Array.prototype.forEach.call($(id).children, function (b) {
+    var on = b.getAttribute(attr) === value;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
 function applyTheme(save) {
   var dark = themePrefs.mode === 'dark'
     || (themePrefs.mode === 'auto' && darkSchemeQuery && darkSchemeQuery.matches);
   var root = document.documentElement;
   root.setAttribute('data-theme', dark ? 'dark' : 'light');
   root.setAttribute('data-anim', themePrefs.anim ? 'on' : 'off');
-  root.style.setProperty('--accent', THEME_ACCENTS[themePrefs.accent][0]);
-  root.style.setProperty('--accent-ink', THEME_ACCENTS[themePrefs.accent][1]);
+  root.setAttribute('data-density', themePrefs.density);
+  root.setAttribute('data-sidebar', themePrefs.sidebar);
+  root.setAttribute('data-bg', themePrefs.background);
+  if (themePrefs.accent === 'custom') {
+    root.style.setProperty('--accent', themePrefs.customColor);
+    root.style.setProperty('--accent-ink', themeInkFor(themePrefs.customColor));
+  } else {
+    root.style.setProperty('--accent', THEME_ACCENTS[themePrefs.accent][0]);
+    root.style.setProperty('--accent-ink', THEME_ACCENTS[themePrefs.accent][1]);
+  }
   root.style.setProperty('--radius', themePrefs.radius + 'px');
-  Array.prototype.forEach.call($('themeModeSeg').children, function (b) {
-    var on = b.getAttribute('data-theme-mode') === themePrefs.mode;
-    b.classList.toggle('active', on);
-    b.setAttribute('aria-pressed', on ? 'true' : 'false');
-  });
-  Array.prototype.forEach.call($('accentDots').children, function (b) {
-    var on = b.getAttribute('data-accent') === themePrefs.accent;
-    b.classList.toggle('active', on);
-    b.setAttribute('aria-pressed', on ? 'true' : 'false');
-  });
+  root.style.setProperty('--font-scale', String(themePrefs.fontScale / 100));
+  syncSeg('themeModeSeg', 'data-theme-mode', themePrefs.mode);
+  syncSeg('accentDots', 'data-accent', themePrefs.accent);
+  syncSeg('densitySeg', 'data-density', themePrefs.density);
+  syncSeg('sidebarSeg', 'data-sidebar', themePrefs.sidebar);
+  syncSeg('bgSeg', 'data-bg', themePrefs.background);
+  $('customColor').value = themePrefs.customColor;
+  $('customColorHex').textContent = themePrefs.customColor;
   $('radiusRange').value = themePrefs.radius;
   $('radiusValue').textContent = themePrefs.radius + ' px';
+  $('fontRange').value = themePrefs.fontScale;
+  $('fontValue').textContent = themePrefs.fontScale + '%';
   $('animToggle').checked = themePrefs.anim;
   if (save) {
     try { localStorage.setItem(THEME_KEY, JSON.stringify(themePrefs)); } catch (e) { /* ignore */ }
   }
 }
-$('themeModeSeg').addEventListener('click', function (e) {
-  var btn = e.target.closest('button[data-theme-mode]');
-  if (!btn) return;
-  themePrefs.mode = btn.getAttribute('data-theme-mode');
-  applyTheme(true);
-});
+function segHandler(id, attr, key) {
+  $(id).addEventListener('click', function (e) {
+    var btn = e.target.closest('button[' + attr + ']');
+    if (!btn) return;
+    themePrefs[key] = btn.getAttribute(attr);
+    applyTheme(true);
+  });
+}
+segHandler('themeModeSeg', 'data-theme-mode', 'mode');
+segHandler('densitySeg', 'data-density', 'density');
+segHandler('sidebarSeg', 'data-sidebar', 'sidebar');
+segHandler('bgSeg', 'data-bg', 'background');
 $('accentDots').addEventListener('click', function (e) {
   var btn = e.target.closest('button[data-accent]');
   if (!btn || !THEME_ACCENTS[btn.getAttribute('data-accent')]) return;
   themePrefs.accent = btn.getAttribute('data-accent');
   applyTheme(true);
 });
+$('customColor').addEventListener('input', function () {
+  var v = $('customColor').value;
+  if (!/^#[0-9a-fA-F]{6}$/.test(v)) return;
+  themePrefs.customColor = v;
+  themePrefs.accent = 'custom';
+  applyTheme(true);
+});
+$('themePresets').addEventListener('click', function (e) {
+  var btn = e.target.closest('button[data-preset]');
+  if (!btn || !THEME_PRESETS[btn.getAttribute('data-preset')]) return;
+  themePrefs = Object.assign({}, THEME_DEFAULTS,
+    THEME_PRESETS[btn.getAttribute('data-preset')]);
+  applyTheme(true);
+});
 $('radiusRange').addEventListener('input', function () {
-  themePrefs.radius = Math.min(28, Math.max(8, Number($('radiusRange').value) || 20));
+  themePrefs.radius = Math.min(32, Math.max(0, Number($('radiusRange').value) || 0));
+  applyTheme(true);
+});
+$('fontRange').addEventListener('input', function () {
+  themePrefs.fontScale = Math.min(120, Math.max(85, Number($('fontRange').value) || 100));
   applyTheme(true);
 });
 $('animToggle').addEventListener('change', function () {
   themePrefs.anim = Boolean($('animToggle').checked);
   applyTheme(true);
+});
+$('themeReset').addEventListener('click', function () {
+  themePrefs = Object.assign({}, THEME_DEFAULTS);
+  applyTheme(true);
+  toast('Theme reset');
 });
 if (darkSchemeQuery) {
   var onSchemeChange = function () { if (themePrefs.mode === 'auto') applyTheme(false); };
