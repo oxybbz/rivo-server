@@ -42,7 +42,8 @@ const MUSIC_MIME_TYPES = {
   'audio/x-wav': 'audio/wav',
   wav: 'audio/wav',
 };
-const PRIVACY_VALUES = ['public', 'followers', 'private'];
+const PRIVACY_VALUES = ['public', 'followers', 'private', 'close'];
+const REACTION_VALUES = ['like', 'love', 'haha', 'wow', 'sad', 'angry'];
 const REPORT_REASONS = [
   'spam', 'harassment', 'hate_speech', 'violence', 'nudity_sexual',
   'scam_fraud', 'impersonation', 'copyright', 'self_harm', 'other',
@@ -58,9 +59,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 35,
-  latestVersionName: '5.2',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v5.2/rivo.apk',
+  latestVersionCode: 36,
+  latestVersionName: '5.3',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v5.3/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
   maintenanceMode: false,
@@ -129,6 +130,7 @@ function publicUser(row, { includeEmail = false } = {}) {
     avatarUrl: row.avatar_url || null,
     coverUrl: row.cover_url || null,
     verified: isVerifiedUser(row),
+    isPrivate: Boolean(row.is_private),
     createdAt: row.created_at,
   };
   if (includeEmail) {
@@ -136,6 +138,10 @@ function publicUser(row, { includeEmail = false } = {}) {
     // Only on the user's own object (register/login/me), never on
     // other people's profiles.
     user.isAdmin = isAdminUser(row);
+    // Own object only: lets the admin panel tell the owner account
+    // (who may demote/ban other admins) from a flag admin.
+    user.isEnvAdmin = isEnvAdmin(row);
+    user.hideLikeCounts = Boolean(row.hide_like_counts);
     user.verifiedUntil = row.verified_until
       ? new Date(row.verified_until).toISOString()
       : null;
@@ -167,7 +173,17 @@ function publicPost(row) {
     viewsCount: Number(row.views_count || 0),
     featured: Boolean(row.featured),
     createdAt: row.created_at,
-    likesCount: Number(row.likes_count || 0),
+    likesCount: (row.author_hide_like_counts && row.viewer_id !== undefined
+      && Number(row.viewer_id) !== Number(row.author_id)) ? null : Number(row.likes_count || 0),
+    hideLikeCounts: Boolean(row.author_hide_like_counts),
+    myReaction: row.my_reaction || null,
+    publishAt: row.publish_at || null,
+    repostOf: row.repost_of_id ? {
+      id: Number(row.repost_of_id),
+      caption: row.repost_caption || '',
+      authorUsername: row.repost_author_username || null,
+    } : null,
+    poll: row.poll && Array.isArray(row.poll.options) ? row.poll : null,
     commentsCount: Number(row.comments_count || 0),
     likedByMe: Boolean(row.liked_by_me),
     savedByMe: Boolean(row.saved_by_me),
@@ -222,11 +238,22 @@ function parseMentions(text) {
 }
 
 function publicMessage(row) {
+  const deleted = Boolean(row.deleted_at);
   return {
     id: Number(row.id),
     senderId: Number(row.sender_id),
     recipientId: Number(row.recipient_id),
-    text: row.text,
+    text: deleted ? '' : row.text,
+    audioUrl: deleted ? null : (row.audio_url || null),
+    audioDuration: row.audio_duration ? Number(row.audio_duration) : null,
+    attachmentUrl: deleted ? null : (row.attachment_url || null),
+    attachmentName: deleted ? null : (row.attachment_name || null),
+    attachmentType: deleted ? null : (row.attachment_type || null),
+    replyToId: row.reply_to_id ? Number(row.reply_to_id) : null,
+    replyToText: row.reply_to_text ? String(row.reply_to_text).slice(0, 200) : null,
+    reactions: Array.isArray(row.reactions) ? row.reactions : [],
+    editedAt: row.edited_at || null,
+    deleted,
     isRead: Boolean(row.is_read),
     createdAt: row.created_at,
   };
@@ -2365,6 +2392,10 @@ async function createApp(options = {}) {
       if (await isBlockedEither(actorId, targetId)) continue;
       // Only notify people who may actually view the content.
       if (privacy === 'private' && targetId !== Number(owner)) continue;
+      if (privacy === 'close' && targetId !== Number(owner)) {
+        const cf = await query('SELECT friend_id FROM close_friends WHERE user_id = $1 AND friend_id = $2', [owner, targetId]);
+        if (cf.rows.length === 0) continue;
+      }
       if (privacy === 'followers' && targetId !== Number(owner)) {
         const follows = await query(
           'SELECT follower_id FROM follows WHERE follower_id = $1 AND following_id = $2',
@@ -2477,11 +2508,11 @@ async function createApp(options = {}) {
     return true;
   }
 
-  async function sendMessage(senderId, recipientId, text) {
+  async function sendMessage(senderId, recipientId, text, extra = {}) {
     const { rows } = await query(
-      `INSERT INTO messages (sender_id, recipient_id, text)
-       VALUES ($1, $2, $3) RETURNING *`,
-      [senderId, recipientId, text]
+      `INSERT INTO messages (sender_id, recipient_id, text, reply_to_id, audio_url, audio_duration, attachment_url, attachment_name, attachment_type)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+      [senderId, recipientId, text, extra.replyToId || null, extra.audioUrl || null, extra.audioDuration || null, extra.attachmentUrl || null, extra.attachmentName || null, extra.attachmentType || null]
     );
     const message = publicMessage(rows[0]);
     const sender = await getUserById(senderId);
@@ -2625,6 +2656,7 @@ async function createApp(options = {}) {
   // callId -> { callId, callerId, calleeId, kind, state, startedAt, ... }
   const activeCalls = new Map();
   const activeCallByUser = new Map(); // userId -> callId (for busy checks)
+  const liveStreams = new Map(); // hostId -> {hostId, host, title, startedAt, viewers:Set}
   const onlineSockets = new Map(); // userId -> Set of socket ids
   const lastSeenAt = new Map(); // userId -> ms epoch (presence grace)
   const PRESENCE_GRACE_MS = Number(options.presenceGraceMs || 5 * 60 * 1000);
@@ -2912,7 +2944,7 @@ async function createApp(options = {}) {
     }
     const counts = await query(
       `SELECT
-         (SELECT COUNT(*) FROM posts WHERE user_id = $1 AND COALESCE(privacy, 'public') = 'public') AS posts,
+         (SELECT COUNT(*) FROM posts WHERE user_id = $1 AND COALESCE(privacy, 'public') = 'public' AND (publish_at IS NULL OR publish_at <= now())) AS posts,
          (SELECT COUNT(*) FROM follows WHERE following_id = $1)
            + COALESCE((SELECT demo_followers FROM users WHERE id = $1), 0) AS followers,
          (SELECT COUNT(*) FROM follows WHERE follower_id = $1) AS following`,
@@ -2920,7 +2952,7 @@ async function createApp(options = {}) {
     );
     const posts = await query(
       `SELECT id, caption, image_url, media_type FROM posts
-       WHERE user_id = $1 AND COALESCE(privacy, 'public') = 'public'
+       WHERE user_id = $1 AND COALESCE(privacy, 'public') = 'public' AND (publish_at IS NULL OR publish_at <= now())
        ORDER BY created_at DESC, id DESC LIMIT 12`,
       [user.id]
     );
@@ -3426,12 +3458,15 @@ async function createApp(options = {}) {
       (mf.follower_id IS NOT NULL) AS is_following
     FROM users u
     LEFT JOIN (
-      SELECT user_id, COUNT(*) AS c FROM posts
-      WHERE COALESCE(privacy, 'public') = 'public'
-         OR user_id = $ME
-         OR (COALESCE(privacy, 'public') = 'followers'
-             AND user_id IN (SELECT following_id FROM follows WHERE follower_id = $ME))
-      GROUP BY user_id
+      SELECT p2.user_id, COUNT(DISTINCT p2.id) AS c FROM posts p2
+      LEFT JOIN close_friends cf ON cf.user_id = p2.user_id AND cf.friend_id = $ME
+      WHERE (p2.publish_at IS NULL OR p2.publish_at <= now() OR p2.user_id = $ME)
+        AND (COALESCE(p2.privacy, 'public') = 'public'
+         OR p2.user_id = $ME
+         OR (COALESCE(p2.privacy, 'public') = 'close' AND cf.friend_id IS NOT NULL)
+         OR (COALESCE(p2.privacy, 'public') = 'followers'
+             AND p2.user_id IN (SELECT following_id FROM follows WHERE follower_id = $ME)))
+      GROUP BY p2.user_id
     ) pc ON pc.user_id = u.id
     LEFT JOIN (SELECT following_id, COUNT(*) AS c FROM follows GROUP BY following_id) fer ON fer.following_id = u.id
     LEFT JOIN (SELECT follower_id, COUNT(*) AS c FROM follows GROUP BY follower_id) fing ON fing.follower_id = u.id
@@ -3460,9 +3495,12 @@ async function createApp(options = {}) {
     if (coverUrl !== null && coverUrl !== '' && !isValidImageValue(coverUrl)) {
       return fail(res, 400, 'VALIDATION', 'coverUrl must be an https URL or a small base64 data image');
     }
+    const isPrivate = req.body.isPrivate === undefined ? Boolean(me.is_private) : Boolean(req.body.isPrivate);
+    const hideLikeCounts = req.body.hideLikeCounts === undefined
+      ? Boolean(me.hide_like_counts) : Boolean(req.body.hideLikeCounts);
     const { rows } = await query(
-      'UPDATE users SET name = $1, bio = $2, avatar_url = $3, cover_url = $4 WHERE id = $5 RETURNING *',
-      [name, bio, avatarUrl || null, coverUrl || null, req.userId]
+      'UPDATE users SET name = $1, bio = $2, avatar_url = $3, cover_url = $4, hide_like_counts = $5, is_private = $6 WHERE id = $7 RETURNING *',
+      [name, bio, avatarUrl || null, coverUrl || null, hideLikeCounts, isPrivate, req.userId]
     );
     // @mentions in a bio are stored as-is and linked by clients / the
     // public profile page; they do not send notifications.
@@ -3612,20 +3650,30 @@ async function createApp(options = {}) {
     if (await isBlockedEither(req.userId, targetId)) {
       return fail(res, 403, 'BLOCKED', 'You cannot follow this user');
     }
+    const already = await query('SELECT follower_id FROM follows WHERE follower_id = $1 AND following_id = $2', [req.userId, targetId]);
+    if (already.rows[0]) return res.json({ following: true, requested: false });
+    if (target.is_private) {
+      const ins = await query(
+        `INSERT INTO follow_requests (requester_id, target_id) VALUES ($1, $2)
+         ON CONFLICT DO NOTHING RETURNING requester_id`, [req.userId, targetId]);
+      if (ins.rows.length > 0) await notify(targetId, req.userId, 'follow_request');
+      return res.json({ following: false, requested: true });
+    }
     const { rows } = await query(
       `INSERT INTO follows (follower_id, following_id) VALUES ($1, $2)
        ON CONFLICT DO NOTHING RETURNING follower_id`,
       [req.userId, targetId]
     );
     if (rows.length > 0) await notify(targetId, req.userId, 'follow');
-    return res.json({ following: true });
+    return res.json({ following: true, requested: false });
   }));
 
   app.delete('/api/users/:id/follow', auth, wrap(async (req, res) => {
     const targetId = parseId(req.params.id);
     if (!targetId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
     await query('DELETE FROM follows WHERE follower_id = $1 AND following_id = $2', [req.userId, targetId]);
-    return res.json({ following: false });
+    await query('DELETE FROM follow_requests WHERE requester_id = $1 AND target_id = $2', [req.userId, targetId]);
+    return res.json({ following: false, requested: false });
   }));
 
   // ---------- Blocks ----------
@@ -3708,12 +3756,15 @@ async function createApp(options = {}) {
          COALESCE(mut.c, 0) AS mutual_count
        FROM users u
        LEFT JOIN (
-         SELECT user_id, COUNT(*) AS c FROM posts
-         WHERE COALESCE(privacy, 'public') = 'public'
-            OR user_id = $1
-            OR (COALESCE(privacy, 'public') = 'followers'
-                AND user_id IN (SELECT following_id FROM follows WHERE follower_id = $1))
-         GROUP BY user_id
+         SELECT p2.user_id, COUNT(DISTINCT p2.id) AS c FROM posts p2
+         LEFT JOIN close_friends cf ON cf.user_id = p2.user_id AND cf.friend_id = $1
+         WHERE (p2.publish_at IS NULL OR p2.publish_at <= now() OR p2.user_id = $1)
+           AND (COALESCE(p2.privacy, 'public') = 'public'
+            OR p2.user_id = $1
+            OR (COALESCE(p2.privacy, 'public') = 'close' AND cf.friend_id IS NOT NULL)
+            OR (COALESCE(p2.privacy, 'public') = 'followers'
+                AND p2.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1)))
+         GROUP BY p2.user_id
        ) pc ON pc.user_id = u.id
        LEFT JOIN (SELECT following_id, COUNT(*) AS c FROM follows GROUP BY following_id) fer ON fer.following_id = u.id
        LEFT JOIN (SELECT follower_id, COUNT(*) AS c FROM follows GROUP BY follower_id) fing ON fing.follower_id = u.id
@@ -3788,10 +3839,15 @@ async function createApp(options = {}) {
       COALESCE(lc.c, 0) AS likes_count,
       COALESCE(cc.c, 0) AS comments_count,
       (ml.user_id IS NOT NULL) AS liked_by_me,
-      (sm.user_id IS NOT NULL) AS saved_by_me
+      (sm.user_id IS NOT NULL) AS saved_by_me,
+      ml.reaction AS my_reaction,
+      COALESCE(u.hide_like_counts, false) AS author_hide_like_counts,
+      $ME AS viewer_id, rp.caption AS repost_caption, ru.username AS repost_author_username
     FROM posts p
     JOIN users u ON u.id = p.user_id
     LEFT JOIN music_tracks mt ON mt.id = p.music_id
+    LEFT JOIN posts rp ON rp.id = p.repost_of_id
+    LEFT JOIN users ru ON ru.id = rp.user_id
     LEFT JOIN (SELECT post_id, COUNT(*) AS c FROM likes GROUP BY post_id) lc ON lc.post_id = p.id
     LEFT JOIN (SELECT post_id, COUNT(*) AS c FROM comments GROUP BY post_id) cc ON cc.post_id = p.id
     LEFT JOIN likes ml ON ml.post_id = p.id AND ml.user_id = $ME
@@ -3803,10 +3859,16 @@ async function createApp(options = {}) {
   // author only. Admins get no special read access here (moderation
   // goes through /api/admin/*).
   const postVisibleSql = (viewer) => `(
-    COALESCE(p.privacy, 'public') = 'public'
+    (p.publish_at IS NULL OR p.publish_at <= now() OR p.user_id = ${viewer})
+    AND (p.user_id = ${viewer}
+      OR p.user_id NOT IN (SELECT id FROM users WHERE COALESCE(is_private, false) = true)
+      OR p.user_id IN (SELECT following_id FROM follows WHERE follower_id = ${viewer}))
+    AND (COALESCE(p.privacy, 'public') = 'public'
     OR p.user_id = ${viewer}
     OR (COALESCE(p.privacy, 'public') = 'followers'
         AND p.user_id IN (SELECT following_id FROM follows WHERE follower_id = ${viewer}))
+    OR (COALESCE(p.privacy, 'public') = 'close'
+        AND p.user_id IN (SELECT user_id FROM close_friends WHERE friend_id = ${viewer})))
   )`;
   // Hide posts across a block in either direction (feed/reels/search).
   const postNotBlockedSql = (viewer) => `(
@@ -3822,6 +3884,35 @@ async function createApp(options = {}) {
         AND (COALESCE(u.banned, false) = false OR p.user_id = $2)`;
     const { rows } = await query(sql, [postId, viewerId]);
     return rows[0] || null;
+  }
+
+  async function withPolls(rows, viewerId) {
+    if (!rows.length) return rows;
+    const ids = rows.map((r) => Number(r.id));
+    const ph = ids.map((_, i) => `$${i + 1}`).join(',');
+    const opts = await query(
+      `SELECT o.id, o.post_id, o.text, o.position, COUNT(v.user_id) AS votes
+       FROM poll_options o LEFT JOIN poll_votes v ON v.option_id = o.id
+       WHERE o.post_id IN (${ph}) GROUP BY o.id, o.post_id, o.text, o.position
+       ORDER BY o.post_id, o.position`, ids);
+    const ph2 = ids.map((_, i) => `$${i + 2}`).join(',');
+    const mine = await query(
+      `SELECT post_id, option_id FROM poll_votes WHERE user_id = $1 AND post_id IN (${ph2})`,
+      [viewerId, ...ids]);
+    const myMap = new Map(mine.rows.map((r) => [Number(r.post_id), Number(r.option_id)]));
+    const byPost = new Map();
+    for (const o of opts.rows) {
+      const pid = Number(o.post_id);
+      if (!byPost.has(pid)) byPost.set(pid, []);
+      byPost.get(pid).push({ id: Number(o.id), text: o.text, votes: Number(o.votes) });
+    }
+    for (const r of rows) {
+      const options = byPost.get(Number(r.id));
+      r.poll = options && options.length
+        ? { options, totalVotes: options.reduce((a, o) => a + o.votes, 0), myVote: myMap.get(Number(r.id)) || null }
+        : null;
+    }
+    return rows;
   }
 
   app.post('/api/posts', auth, wrap(async (req, res) => {
@@ -3859,14 +3950,32 @@ async function createApp(options = {}) {
     if (parsedPrivacy.error) return fail(res, 400, 'VALIDATION', parsedPrivacy.error);
     const music = await resolveMusicId(req.body.musicId, req.userId);
     if (music.message) return fail(res, music.status, music.code, music.message);
+    let publishAt = null;
+    if (req.body.publishAt) {
+      const d = new Date(req.body.publishAt);
+      if (Number.isNaN(d.getTime()) || d.getTime() < Date.now() - 60000
+        || d.getTime() > Date.now() + 30 * 24 * 3600 * 1000) {
+        return fail(res, 400, 'VALIDATION', 'publishAt must be within the next 30 days');
+      }
+      publishAt = d.toISOString();
+    }
     const { rows } = await query(
-      `INSERT INTO posts (user_id, caption, image_url, media_type, video_url, media_id, privacy, music_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-      [req.userId, caption, imageUrl, mediaType, videoUrl, mediaId, parsedPrivacy.privacy, music.musicId]
+      `INSERT INTO posts (user_id, caption, image_url, media_type, video_url, media_id, privacy, music_id, publish_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+      [req.userId, caption, imageUrl, mediaType, videoUrl, mediaId, parsedPrivacy.privacy, music.musicId, publishAt]
     );
-    await notifyMentions(caption, req.userId, rows[0].id, { privacy: parsedPrivacy.privacy });
+    if (!publishAt) await notifyMentions(caption, req.userId, rows[0].id, { privacy: parsedPrivacy.privacy });
     const sql = `${postSelect.replaceAll('$ME', '$2')} WHERE p.id = $1`;
+    const pollOptions = Array.isArray(req.body.pollOptions)
+      ? req.body.pollOptions.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 4) : [];
+    if (pollOptions.length >= 2) {
+      for (let i = 0; i < pollOptions.length; i += 1) {
+        await query('INSERT INTO poll_options (post_id, text, position) VALUES ($1, $2, $3)',
+          [rows[0].id, pollOptions[i].slice(0, 80), i]);
+      }
+    }
     const found = await query(sql, [rows[0].id, req.userId]);
+    await withPolls(found.rows, req.userId);
     return res.status(201).json({ post: publicPost(found.rows[0]) });
   }));
 
@@ -3884,7 +3993,7 @@ async function createApp(options = {}) {
           OR ($4 <> '' AND lower(u.username) = $4)) THEN 0 ELSE 1 END),
         p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
     const { rows } = await query(sql, [req.userId, limit, offset, envAdminUsername()]);
-    return res.json({ posts: rows.map(publicPost), limit, offset });
+    return res.json({ posts: (await withPolls(rows, req.userId)).map(publicPost), limit, offset });
   }));
 
   app.get('/api/me/liked-posts', auth, wrap(async (req, res) => {
@@ -3896,7 +4005,7 @@ async function createApp(options = {}) {
         AND (COALESCE(u.banned, false) = false OR p.user_id = $1)
       ORDER BY lk.created_at DESC, p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
     const { rows } = await query(sql, [req.userId, limit, offset]);
-    return res.json({ posts: rows.map(publicPost), limit, offset });
+    return res.json({ posts: (await withPolls(rows, req.userId)).map(publicPost), limit, offset });
   }));
 
   async function savedPosts(req, res) {
@@ -3908,21 +4017,23 @@ async function createApp(options = {}) {
         AND (COALESCE(u.banned, false) = false OR p.user_id = $1)
       ORDER BY sv.created_at DESC, p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
     const { rows } = await query(sql, [req.userId, limit, offset]);
-    return res.json({ posts: rows.map(publicPost), limit, offset });
+    return res.json({ posts: (await withPolls(rows, req.userId)).map(publicPost), limit, offset });
   }
   app.get('/api/me/saved-posts', auth, wrap(savedPosts));
   app.get('/api/me/saved', auth, wrap(savedPosts));
 
   app.get('/api/reels', auth, wrap(async (req, res) => {
     const { limit, offset } = pagination(req);
+    const tabSql = req.query.tab === 'following'
+      ? 'AND (p.user_id = $1 OR p.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1))' : '';
     const sql = `${postSelect.replaceAll('$ME', '$1')}
-      WHERE p.media_type = 'reel'
+      WHERE p.media_type = 'reel' ${tabSql}
         AND ${postVisibleSql('$1')}
         AND ${postNotBlockedSql('$1')}
         AND (COALESCE(u.banned, false) = false OR p.user_id = $1)
       ORDER BY p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
     const { rows } = await query(sql, [req.userId, limit, offset]);
-    return res.json({ posts: rows.map(publicPost), limit, offset });
+    return res.json({ posts: (await withPolls(rows, req.userId)).map(publicPost), limit, offset });
   }));
 
   // Search users + posts by caption/hashtag/author (privacy + blocks
@@ -3970,7 +4081,7 @@ async function createApp(options = {}) {
     }
     return res.json({
       users: users.rows.map((r) => publicUser(r)),
-      posts: posts.rows.map(publicPost),
+      posts: (await withPolls(posts.rows, req.userId)).map(publicPost),
       type,
       limit,
       offset,
@@ -3987,7 +4098,7 @@ async function createApp(options = {}) {
     const { rows } = await query(
       `SELECT p.caption FROM posts p
        JOIN users u ON u.id = p.user_id
-       WHERE COALESCE(p.privacy, 'public') = 'public'
+       WHERE COALESCE(p.privacy, 'public') = 'public' AND (p.publish_at IS NULL OR p.publish_at <= now())
          AND COALESCE(u.banned, false) = false
          AND p.caption IS NOT NULL AND p.caption <> ''
          AND p.user_id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $1)
@@ -4050,7 +4161,7 @@ async function createApp(options = {}) {
         AND (COALESCE(u.banned, false) = false OR p.user_id = $2)
       ORDER BY p.created_at DESC, p.id DESC LIMIT $3 OFFSET $4`;
     const { rows } = await query(sql, [userId, req.userId, limit, offset]);
-    return res.json({ posts: rows.map(publicPost), limit, offset });
+    return res.json({ posts: (await withPolls(rows, req.userId)).map(publicPost), limit, offset });
   }));
 
   app.get('/api/posts/:id', auth, wrap(async (req, res) => {
@@ -4058,6 +4169,7 @@ async function createApp(options = {}) {
     if (!postId) return fail(res, 400, 'VALIDATION', 'Invalid post id');
     const row = await getVisiblePost(postId, req.userId);
     if (!row) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    await withPolls([row], req.userId);
     return res.json({ post: publicPost(row) });
   }));
 
@@ -4128,7 +4240,7 @@ async function createApp(options = {}) {
 
   async function getPostOwner(postId) {
     const { rows } = await query(
-      `SELECT p.id, p.user_id, p.privacy, u.banned AS author_banned
+      `SELECT p.id, p.user_id, p.privacy, p.publish_at, u.banned AS author_banned, u.is_private AS author_private
        FROM posts p JOIN users u ON u.id = p.user_id WHERE p.id = $1`,
       [postId]
     );
@@ -4141,8 +4253,17 @@ async function createApp(options = {}) {
     if (Number(post.user_id) === Number(viewerId)) return true;
     if (post.author_banned) return false;
     if (await isBlockedEither(viewerId, post.user_id)) return false;
+    if (post.publish_at && new Date(post.publish_at).getTime() > Date.now()) return false;
+    if (post.author_private) {
+      const f = await query('SELECT follower_id FROM follows WHERE follower_id = $1 AND following_id = $2', [viewerId, post.user_id]);
+      if (f.rows.length === 0) return false;
+    }
     const privacy = post.privacy || 'public';
     if (privacy === 'public') return true;
+    if (privacy === 'close') {
+      const cf = await query('SELECT friend_id FROM close_friends WHERE user_id = $1 AND friend_id = $2', [post.user_id, viewerId]);
+      return cf.rows.length > 0;
+    }
     if (privacy !== 'followers') return false;
     const { rows } = await query(
       'SELECT follower_id FROM follows WHERE follower_id = $1 AND following_id = $2',
@@ -4209,13 +4330,17 @@ async function createApp(options = {}) {
     params.push(limit, offset);
     const { rows } = await query(
       `SELECT c.*, u.name AS author_name, u.username AS author_username, u.avatar_url AS author_avatar_url,
-         u.is_admin AS author_is_admin, u.verified_until AS author_verified_until
+         u.is_admin AS author_is_admin, u.verified_until AS author_verified_until,
+         COALESCE(clc.c, 0) AS likes_count,
+         (clm.user_id IS NOT NULL) AS liked_by_me
        FROM comments c JOIN users u ON u.id = c.user_id
+       LEFT JOIN (SELECT comment_id, COUNT(*) AS c FROM comment_likes GROUP BY comment_id) clc ON clc.comment_id = c.id
+       LEFT JOIN comment_likes clm ON clm.comment_id = c.id AND clm.user_id = $2
        WHERE c.post_id = $1${cursorSql}
          AND (COALESCE(u.banned, false) = false OR c.user_id = $2)
          AND c.user_id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $2)
          AND c.user_id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $2)
-       ORDER BY c.created_at ASC, c.id ASC
+       ORDER BY COALESCE(c.pinned, false) DESC, c.created_at ASC, c.id ASC
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params
     );
@@ -4225,6 +4350,10 @@ async function createApp(options = {}) {
       comments: rows.map((r) => ({
         id: Number(r.id),
         postId: Number(r.post_id),
+        parentId: r.parent_id ? Number(r.parent_id) : null,
+        pinned: Boolean(r.pinned),
+        likesCount: Number(r.likes_count || 0),
+        likedByMe: Boolean(r.liked_by_me),
         text: r.text,
         createdAt: r.created_at,
         author: {
@@ -4248,9 +4377,15 @@ async function createApp(options = {}) {
     if (!post || !(await canViewPostMeta(post, req.userId))) {
       return fail(res, 404, 'NOT_FOUND', 'Post not found');
     }
+    let parentId = null;
+    if (req.body.parentId) {
+      parentId = parseId(req.body.parentId);
+      const par = parentId ? await query('SELECT id FROM comments WHERE id = $1 AND post_id = $2', [parentId, postId]) : { rows: [] };
+      if (!par.rows[0]) return fail(res, 400, 'VALIDATION', 'parentId is not a comment on this post');
+    }
     const { rows } = await query(
-      'INSERT INTO comments (post_id, user_id, text) VALUES ($1, $2, $3) RETURNING *',
-      [postId, req.userId, text]
+      'INSERT INTO comments (post_id, user_id, text, parent_id) VALUES ($1, $2, $3, $4) RETURNING *',
+      [postId, req.userId, text, parentId]
     );
     await notify(post.user_id, req.userId, 'comment', postId);
     await notifyMentions(text, req.userId, postId, { privacy: post.privacy || 'public', ownerId: post.user_id });
@@ -4259,11 +4394,168 @@ async function createApp(options = {}) {
       comment: {
         id: Number(rows[0].id),
         postId,
+        parentId,
+        pinned: false,
+        likesCount: 0,
+        likedByMe: false,
         text: rows[0].text,
         createdAt: rows[0].created_at,
         author: publicUser(me),
       },
     });
+  }));
+
+
+  // ---------- v5.3: reactions, comment actions, collections, drafts, close friends ----------
+  app.post('/api/posts/:id/react', auth, wrap(async (req, res) => {
+    const postId = parseId(req.params.id);
+    const reaction = req.body.reaction;
+    if (!postId || !REACTION_VALUES.includes(reaction)) return fail(res, 400, 'VALIDATION', 'reaction is not valid');
+    const post = await getPostOwner(postId);
+    if (!post || !(await canViewPostMeta(post, req.userId))) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    const existing = await query('SELECT reaction FROM likes WHERE user_id = $1 AND post_id = $2', [req.userId, postId]);
+    if (existing.rows[0] && existing.rows[0].reaction === reaction) {
+      await query('DELETE FROM likes WHERE user_id = $1 AND post_id = $2', [req.userId, postId]);
+      const c = await query('SELECT COUNT(*) AS c FROM likes WHERE post_id = $1', [postId]);
+      return res.json({ liked: false, myReaction: null, likesCount: Number(c.rows[0].c) });
+    }
+    await query(`INSERT INTO likes (user_id, post_id, reaction) VALUES ($1, $2, $3)
+      ON CONFLICT (user_id, post_id) DO UPDATE SET reaction = EXCLUDED.reaction`, [req.userId, postId, reaction]);
+    if (!existing.rows[0]) await notify(post.user_id, req.userId, 'like', postId);
+    const c = await query('SELECT COUNT(*) AS c FROM likes WHERE post_id = $1', [postId]);
+    return res.json({ liked: true, myReaction: reaction, likesCount: Number(c.rows[0].c) });
+  }));
+
+  async function getCommentMeta(commentId) {
+    const { rows } = await query(
+      `SELECT c.*, p.user_id AS post_owner_id, p.privacy AS post_privacy, p.publish_at AS post_publish_at
+       FROM comments c JOIN posts p ON p.id = c.post_id WHERE c.id = $1`, [commentId]);
+    return rows[0] || null;
+  }
+  app.post('/api/comments/:id/like', auth, wrap(async (req, res) => {
+    const id = parseId(req.params.id); if (!id) return fail(res, 400, 'VALIDATION', 'Invalid comment id');
+    const cm = await getCommentMeta(id);
+    if (!cm || !(await canViewPostMeta({ user_id: cm.post_owner_id, privacy: cm.post_privacy, publish_at: cm.post_publish_at }, req.userId))) {
+      return fail(res, 404, 'NOT_FOUND', 'Comment not found');
+    }
+    const ex = await query('SELECT user_id FROM comment_likes WHERE user_id = $1 AND comment_id = $2', [req.userId, id]);
+    if (ex.rows[0]) await query('DELETE FROM comment_likes WHERE user_id = $1 AND comment_id = $2', [req.userId, id]);
+    else await query('INSERT INTO comment_likes (user_id, comment_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [req.userId, id]);
+    const c = await query('SELECT COUNT(*) AS c FROM comment_likes WHERE comment_id = $1', [id]);
+    return res.json({ liked: !ex.rows[0], likesCount: Number(c.rows[0].c) });
+  }));
+  app.post('/api/comments/:id/pin', auth, wrap(async (req, res) => {
+    const id = parseId(req.params.id); if (!id) return fail(res, 400, 'VALIDATION', 'Invalid comment id');
+    const cm = await getCommentMeta(id);
+    if (!cm) return fail(res, 404, 'NOT_FOUND', 'Comment not found');
+    if (Number(cm.post_owner_id) !== req.userId) return fail(res, 403, 'FORBIDDEN', 'Only the post owner can pin comments');
+    const pinned = !cm.pinned;
+    if (pinned) await query('UPDATE comments SET pinned = false WHERE post_id = $1', [cm.post_id]);
+    await query('UPDATE comments SET pinned = $1 WHERE id = $2', [pinned, id]);
+    return res.json({ pinned });
+  }));
+  app.delete('/api/comments/:id', auth, wrap(async (req, res) => {
+    const id = parseId(req.params.id); if (!id) return fail(res, 400, 'VALIDATION', 'Invalid comment id');
+    const cm = await getCommentMeta(id);
+    if (!cm) return fail(res, 404, 'NOT_FOUND', 'Comment not found');
+    if (Number(cm.user_id) !== req.userId && Number(cm.post_owner_id) !== req.userId && !req.isAdmin) {
+      return fail(res, 403, 'FORBIDDEN', 'You cannot delete this comment');
+    }
+    await query('DELETE FROM comments WHERE id = $1', [id]);
+    return res.json({ ok: true });
+  }));
+
+  app.get('/api/me/close-friends', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT u.* FROM close_friends cf JOIN users u ON u.id = cf.friend_id
+       WHERE cf.user_id = $1 ORDER BY u.username ASC`, [req.userId]);
+    return res.json({ users: rows.map((r) => publicUser(r)) });
+  }));
+  app.post('/api/me/close-friends/:id', auth, wrap(async (req, res) => {
+    const friendId = parseId(req.params.id);
+    if (!friendId || friendId === req.userId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    const u = await getUserById(friendId);
+    if (!u || u.banned) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    if (await isBlockedEither(req.userId, friendId)) return fail(res, 403, 'BLOCKED', 'You cannot add this user');
+    await query('INSERT INTO close_friends (user_id, friend_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [req.userId, friendId]);
+    return res.json({ closeFriend: true });
+  }));
+  app.delete('/api/me/close-friends/:id', auth, wrap(async (req, res) => {
+    const friendId = parseId(req.params.id);
+    if (!friendId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    await query('DELETE FROM close_friends WHERE user_id = $1 AND friend_id = $2', [req.userId, friendId]);
+    return res.json({ closeFriend: false });
+  }));
+
+  app.get('/api/me/collections', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT sc.*, (SELECT COUNT(*) FROM collection_posts cp WHERE cp.collection_id = sc.id) AS posts_count
+       FROM saved_collections sc WHERE sc.user_id = $1 ORDER BY sc.created_at DESC`, [req.userId]);
+    return res.json({ collections: rows.map((r) => ({ id: Number(r.id), name: r.name, postsCount: Number(r.posts_count || 0), createdAt: r.created_at })) });
+  }));
+  app.post('/api/me/collections', auth, wrap(async (req, res) => {
+    const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
+    if (name.length < 1 || name.length > 60) return fail(res, 400, 'VALIDATION', 'name must be 1-60 characters');
+    const { rows } = await query('INSERT INTO saved_collections (user_id, name) VALUES ($1, $2) RETURNING *', [req.userId, name]);
+    return res.status(201).json({ collection: { id: Number(rows[0].id), name: rows[0].name, postsCount: 0 } });
+  }));
+  app.delete('/api/me/collections/:id', auth, wrap(async (req, res) => {
+    const id = parseId(req.params.id); if (!id) return fail(res, 400, 'VALIDATION', 'Invalid collection id');
+    await query('DELETE FROM saved_collections WHERE id = $1 AND user_id = $2', [id, req.userId]);
+    return res.json({ ok: true });
+  }));
+  app.post('/api/me/collections/:id/posts/:postId', auth, wrap(async (req, res) => {
+    const id = parseId(req.params.id); const postId = parseId(req.params.postId);
+    if (!id || !postId) return fail(res, 400, 'VALIDATION', 'Invalid id');
+    const col = await query('SELECT id FROM saved_collections WHERE id = $1 AND user_id = $2', [id, req.userId]);
+    if (!col.rows[0]) return fail(res, 404, 'NOT_FOUND', 'Collection not found');
+    const post = await getVisiblePost(postId, req.userId);
+    if (!post) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    await query('INSERT INTO collection_posts (collection_id, post_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [id, postId]);
+    await query('INSERT INTO saved_posts (user_id, post_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [req.userId, postId]);
+    return res.json({ ok: true, saved: true });
+  }));
+  app.delete('/api/me/collections/:id/posts/:postId', auth, wrap(async (req, res) => {
+    const id = parseId(req.params.id); const postId = parseId(req.params.postId);
+    if (!id || !postId) return fail(res, 400, 'VALIDATION', 'Invalid id');
+    await query(`DELETE FROM collection_posts WHERE collection_id = $1 AND post_id = $2
+      AND collection_id IN (SELECT id FROM saved_collections WHERE user_id = $3)`, [id, postId, req.userId]);
+    return res.json({ ok: true });
+  }));
+  app.get('/api/me/collections/:id/posts', auth, wrap(async (req, res) => {
+    const id = parseId(req.params.id); if (!id) return fail(res, 400, 'VALIDATION', 'Invalid collection id');
+    const col = await query('SELECT id FROM saved_collections WHERE id = $1 AND user_id = $2', [id, req.userId]);
+    if (!col.rows[0]) return fail(res, 404, 'NOT_FOUND', 'Collection not found');
+    const { limit, offset } = pagination(req);
+    const sql = `${postSelect.replaceAll('$ME', '$2')}
+      JOIN collection_posts cp ON cp.post_id = p.id AND cp.collection_id = $1
+      WHERE ${postVisibleSql('$2')} AND ${postNotBlockedSql('$2')}
+      ORDER BY cp.created_at DESC LIMIT $3 OFFSET $4`;
+    const { rows } = await query(sql, [id, req.userId, limit, offset]);
+    return res.json({ posts: (await withPolls(rows, req.userId)).map(publicPost), limit, offset });
+  }));
+
+  app.get('/api/me/drafts', auth, wrap(async (req, res) => {
+    const { rows } = await query('SELECT * FROM post_drafts WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 50', [req.userId]);
+    return res.json({ drafts: rows.map((r) => ({ id: Number(r.id), caption: r.caption, imageUrl: r.image_url || null, privacy: r.privacy, createdAt: r.created_at, updatedAt: r.updated_at })) });
+  }));
+  app.post('/api/me/drafts', auth, wrap(async (req, res) => {
+    const caption = typeof req.body.caption === 'string' ? req.body.caption.trim() : '';
+    if (caption.length > 2200) return fail(res, 400, 'VALIDATION', 'caption too long');
+    const imageUrl = req.body.imageUrl || null;
+    if (imageUrl && !isValidImageValue(imageUrl)) return fail(res, 400, 'VALIDATION', 'imageUrl is not valid');
+    if (!caption && !imageUrl) return fail(res, 400, 'VALIDATION', 'Draft is empty');
+    const parsed = parsePrivacy(req.body.privacy);
+    if (parsed.error) return fail(res, 400, 'VALIDATION', parsed.error);
+    const { rows } = await query(
+      'INSERT INTO post_drafts (user_id, caption, image_url, privacy) VALUES ($1, $2, $3, $4) RETURNING *',
+      [req.userId, caption, imageUrl, parsed.privacy]);
+    return res.status(201).json({ draft: { id: Number(rows[0].id), caption: rows[0].caption, imageUrl: rows[0].image_url || null, privacy: rows[0].privacy } });
+  }));
+  app.delete('/api/me/drafts/:id', auth, wrap(async (req, res) => {
+    const id = parseId(req.params.id); if (!id) return fail(res, 400, 'VALIDATION', 'Invalid draft id');
+    await query('DELETE FROM post_drafts WHERE id = $1 AND user_id = $2', [id, req.userId]);
+    return res.json({ ok: true });
   }));
 
   /**
@@ -4544,21 +4836,174 @@ async function createApp(options = {}) {
     return serveStoredBytes(req, res, 'music_tracks', trackId, 'Track not found');
   }));
 
+
+  // ---------- Repost / poll vote / follow requests ----------
+  app.post('/api/posts/:id/repost', auth, wrap(async (req, res) => {
+    const id = parseId(req.params.id);
+    if (!id) return fail(res, 400, 'VALIDATION', 'Invalid post id');
+    const original = await getVisiblePost(id, req.userId);
+    if (!original) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    const caption = typeof req.body.caption === 'string' ? req.body.caption.trim().slice(0, 2200) : '';
+    const { rows } = await query(
+      `INSERT INTO posts (user_id, caption, image_url, media_type, privacy, repost_of_id)
+       VALUES ($1, $2, $3, $4, 'public', $5) RETURNING id`,
+      [req.userId, caption || original.caption || '', original.image_url || null,
+       original.media_type === 'reel' ? 'image' : (original.media_type || 'image'), id]);
+    if (Number(original.user_id) !== req.userId) await notify(original.user_id, req.userId, 'repost', id);
+    const found = await getVisiblePost(rows[0].id, req.userId);
+    return res.status(201).json({ post: publicPost(found) });
+  }));
+
+  app.post('/api/posts/:id/poll-vote', auth, wrap(async (req, res) => {
+    const id = parseId(req.params.id);
+    const optionId = parseId(req.body.optionId);
+    if (!id || !optionId) return fail(res, 400, 'VALIDATION', 'Invalid poll vote');
+    const post = await getVisiblePost(id, req.userId);
+    if (!post) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    const opt = await query('SELECT id FROM poll_options WHERE id = $1 AND post_id = $2', [optionId, id]);
+    if (!opt.rows[0]) return fail(res, 404, 'NOT_FOUND', 'Poll option not found');
+    await query(
+      `INSERT INTO poll_votes (post_id, user_id, option_id) VALUES ($1, $2, $3)
+       ON CONFLICT (post_id, user_id) DO UPDATE SET option_id = EXCLUDED.option_id`,
+      [id, req.userId, optionId]);
+    await withPolls([post], req.userId);
+    return res.json({ poll: post.poll });
+  }));
+
+  app.get('/api/me/follow-requests', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT u.*, fr.created_at AS requested_at FROM follow_requests fr
+       JOIN users u ON u.id = fr.requester_id
+       WHERE fr.target_id = $1 ORDER BY fr.created_at DESC LIMIT 100`, [req.userId]);
+    return res.json({ requests: rows.map((r) => ({ ...publicUser(r), requestedAt: r.requested_at })) });
+  }));
+
+  app.post('/api/me/follow-requests/:id/approve', auth, wrap(async (req, res) => {
+    const requesterId = parseId(req.params.id);
+    if (!requesterId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    const del = await query(
+      'DELETE FROM follow_requests WHERE requester_id = $1 AND target_id = $2 RETURNING requester_id',
+      [requesterId, req.userId]);
+    if (!del.rows[0]) return fail(res, 404, 'NOT_FOUND', 'Request not found');
+    await query('INSERT INTO follows (follower_id, following_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+      [requesterId, req.userId]);
+    await notify(requesterId, req.userId, 'follow_approved');
+    return res.json({ approved: true });
+  }));
+
+  app.delete('/api/me/follow-requests/:id', auth, wrap(async (req, res) => {
+    const requesterId = parseId(req.params.id);
+    if (!requesterId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    await query('DELETE FROM follow_requests WHERE requester_id = $1 AND target_id = $2', [requesterId, req.userId]);
+    return res.json({ removed: true });
+  }));
+
+  // ---------- Creator analytics / memories / data export / delete account ----------
+  app.get('/api/me/analytics', auth, wrap(async (req, res) => {
+    const count = async (sql) => Number((await query(sql, [req.userId])).rows[0].c || 0);
+    const totals = {
+      posts: await count('SELECT COUNT(*) AS c FROM posts WHERE user_id = $1'),
+      followers: await count('SELECT COUNT(*) AS c FROM follows WHERE following_id = $1'),
+      following: await count('SELECT COUNT(*) AS c FROM follows WHERE follower_id = $1'),
+      likes: await count('SELECT COUNT(*) AS c FROM likes l JOIN posts p ON p.id = l.post_id WHERE p.user_id = $1'),
+      comments: await count('SELECT COUNT(*) AS c FROM comments c JOIN posts p ON p.id = c.post_id WHERE p.user_id = $1'),
+      views: Number((await query('SELECT COALESCE(SUM(views_count),0) AS c FROM posts WHERE user_id = $1', [req.userId])).rows[0].c || 0),
+    };
+    const topRows = (await query(
+      `SELECT id, caption, COALESCE(views_count,0) AS views FROM posts
+       WHERE user_id = $1 ORDER BY views DESC LIMIT 5`, [req.userId])).rows;
+    const topPosts = [];
+    for (const r of topRows) {
+      const lk = await query('SELECT COUNT(*) AS c FROM likes WHERE post_id = $1', [r.id]);
+      const cm = await query('SELECT COUNT(*) AS c FROM comments WHERE post_id = $1', [r.id]);
+      topPosts.push({ id: Number(r.id), caption: r.caption || '', views: Number(r.views || 0),
+        likes: Number(lk.rows[0].c), comments: Number(cm.rows[0].c) });
+    }
+    const dayRows = (await query(
+      `SELECT created_at FROM posts
+       WHERE user_id = $1 AND created_at >= now() - INTERVAL '14 days'`, [req.userId])).rows;
+    const dayMap = new Map();
+    for (const r of dayRows) {
+      const day = new Date(r.created_at).toISOString().slice(0, 10);
+      dayMap.set(day, (dayMap.get(day) || 0) + 1);
+    }
+    const days = { rows: [...dayMap.entries()].sort().map(([day, posts]) => ({ day, posts })) };
+    return res.json({
+      totals,
+      topPosts,
+      last14Days: days.rows.map((r) => ({ day: r.day, posts: Number(r.posts) })),
+    });
+  }));
+
+  app.get('/api/me/memories', auth, wrap(async (req, res) => {
+    const sql = `${postSelect.replaceAll('$ME', '$1')}
+      WHERE p.user_id = $1 AND p.created_at < now() - INTERVAL '1 day'
+      ORDER BY (CASE WHEN EXTRACT(MONTH FROM p.created_at) = EXTRACT(MONTH FROM now())
+                      AND EXTRACT(DAY FROM p.created_at) = EXTRACT(DAY FROM now()) THEN 0 ELSE 1 END),
+               p.created_at DESC LIMIT 30`;
+    const { rows } = await query(sql, [req.userId]);
+    return res.json({ posts: (await withPolls(rows, req.userId)).map(publicPost) });
+  }));
+
+  app.get('/api/me/export', auth, wrap(async (req, res) => {
+    const me = await getUserById(req.userId);
+    const posts = await query('SELECT id, caption, media_type, privacy, views_count, created_at FROM posts WHERE user_id = $1 ORDER BY created_at DESC LIMIT 500', [req.userId]);
+    const comments = await query('SELECT id, post_id, text, created_at FROM comments WHERE user_id = $1 ORDER BY created_at DESC LIMIT 500', [req.userId]);
+    const following = await query('SELECT following_id FROM follows WHERE follower_id = $1', [req.userId]);
+    const followers = await query('SELECT follower_id FROM follows WHERE following_id = $1', [req.userId]);
+    return res.json({
+      exportedAt: new Date().toISOString(),
+      profile: publicUser(me, req.userId),
+      posts: posts.rows, comments: comments.rows,
+      followingIds: following.rows.map((r) => Number(r.following_id)),
+      followerIds: followers.rows.map((r) => Number(r.follower_id)),
+    });
+  }));
+
+  app.delete('/api/me', auth, wrap(async (req, res) => {
+    const me = await getUserById(req.userId);
+    if (!me) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    if (me.password_hash) {
+      const password = typeof req.body.password === 'string' ? req.body.password : '';
+      const ok = password && await bcrypt.compare(password, me.password_hash);
+      if (!ok) return fail(res, 403, 'FORBIDDEN', 'Password is incorrect');
+    }
+    await query('DELETE FROM users WHERE id = $1', [req.userId]);
+    return res.json({ deleted: true });
+  }));
+
+  app.get('/api/live', auth, wrap(async (req, res) => {
+    const list = [...liveStreams.values()]
+      .filter((l) => !(l.blockedIds && l.blockedIds.has(req.userId)))
+      .map((l) => ({ hostId: l.hostId, host: l.host, title: l.title,
+        startedAt: l.startedAt, viewers: l.viewers.size }));
+    return res.json({ live: list });
+  }));
+
   // ---------- Stories (24h) ----------
   const storySelect = `
     SELECT s.*, u.name AS author_name, u.username AS author_username,
       u.avatar_url AS author_avatar_url,
       u.is_admin AS author_is_admin, u.verified_until AS author_verified_until,
       mt.title AS music_title, mt.artist AS music_artist,
-      mt.access_token AS music_access_token
+      mt.access_token AS music_access_token,
+      COALESCE(slc.c, 0) AS likes_count,
+      (slm.user_id IS NOT NULL) AS liked_by_me
     FROM stories s
     JOIN users u ON u.id = s.user_id
-    LEFT JOIN music_tracks mt ON mt.id = s.music_id`;
+    LEFT JOIN music_tracks mt ON mt.id = s.music_id
+    LEFT JOIN (SELECT story_id, COUNT(*) AS c FROM story_likes GROUP BY story_id) slc ON slc.story_id = s.id
+    LEFT JOIN story_likes slm ON slm.story_id = s.id AND slm.user_id = $ME`;
   const storyVisibleSql = (viewer) => `(
-    COALESCE(s.privacy, 'public') = 'public'
+    (s.user_id = ${viewer}
+      OR s.user_id NOT IN (SELECT id FROM users WHERE COALESCE(is_private, false) = true)
+      OR s.user_id IN (SELECT following_id FROM follows WHERE follower_id = ${viewer}))
+    AND (COALESCE(s.privacy, 'public') = 'public'
     OR s.user_id = ${viewer}
     OR (COALESCE(s.privacy, 'public') = 'followers'
         AND s.user_id IN (SELECT following_id FROM follows WHERE follower_id = ${viewer}))
+    OR (COALESCE(s.privacy, 'public') = 'close'
+        AND s.user_id IN (SELECT user_id FROM close_friends WHERE friend_id = ${viewer})))
   )`;
   function publicStory(r) {
     return {
@@ -4572,6 +5017,8 @@ async function createApp(options = {}) {
           streamUrl: `/api/music/${Number(r.music_id)}/stream?t=${r.music_access_token}`,
         }
         : null,
+      likesCount: Number(r.likes_count || 0),
+      likedByMe: Boolean(r.liked_by_me),
       createdAt: r.created_at,
       expiresAt: r.expires_at,
       author: {
@@ -4601,13 +5048,13 @@ async function createApp(options = {}) {
       [req.userId, imageUrl, caption, expiresAt, parsedPrivacy.privacy, music.musicId]
     );
     await notifyMentions(caption, req.userId, null, { privacy: parsedPrivacy.privacy });
-    const found = await query(`${storySelect} WHERE s.id = $1`, [rows[0].id]);
+    const found = await query(`${storySelect.replaceAll('$ME', '$2')} WHERE s.id = $1`, [rows[0].id, req.userId]);
     return res.status(201).json({ story: publicStory(found.rows[0]) });
   }));
 
   app.get('/api/stories', auth, wrap(async (req, res) => {
     const { rows } = await query(
-      `${storySelect}
+      `${storySelect.replaceAll('$ME', '$1')}
        WHERE s.expires_at > now()
          AND (s.user_id = $1 OR s.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1))
          AND ${storyVisibleSql('$1')}
@@ -4626,7 +5073,7 @@ async function createApp(options = {}) {
     const userId = parseId(req.params.id);
     if (!userId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
     const { rows } = await query(
-      `${storySelect}
+      `${storySelect.replaceAll('$ME', '$2')}
        WHERE s.expires_at > now() AND s.user_id = $1
          AND ${storyVisibleSql('$2')}
          AND (COALESCE(u.banned, false) = false OR s.user_id = $2)
@@ -4636,6 +5083,42 @@ async function createApp(options = {}) {
       [userId, req.userId]
     );
     return res.json({ stories: rows.map(publicStory) });
+  }));
+
+
+  async function getVisibleStory(storyId, viewerId) {
+    const { rows } = await query(
+      `${storySelect.replaceAll('$ME', '$2')} WHERE s.id = $1 AND s.expires_at > now()
+        AND ${storyVisibleSql('$2')}
+        AND (COALESCE(u.banned, false) = false OR s.user_id = $2)
+        AND s.user_id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $2)
+        AND s.user_id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $2)`,
+      [storyId, viewerId]);
+    return rows[0] || null;
+  }
+  app.post('/api/stories/:id/like', auth, wrap(async (req, res) => {
+    const id = parseId(req.params.id); if (!id) return fail(res, 400, 'VALIDATION', 'Invalid story id');
+    const story = await getVisibleStory(id, req.userId);
+    if (!story) return fail(res, 404, 'NOT_FOUND', 'Story not found');
+    const ex = await query('SELECT user_id FROM story_likes WHERE user_id = $1 AND story_id = $2', [req.userId, id]);
+    if (ex.rows[0]) await query('DELETE FROM story_likes WHERE user_id = $1 AND story_id = $2', [req.userId, id]);
+    else {
+      await query('INSERT INTO story_likes (user_id, story_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [req.userId, id]);
+      await notify(story.user_id, req.userId, 'story_like', null);
+    }
+    const c = await query('SELECT COUNT(*) AS c FROM story_likes WHERE story_id = $1', [id]);
+    return res.json({ liked: !ex.rows[0], likesCount: Number(c.rows[0].c) });
+  }));
+  app.post('/api/stories/:id/reply', auth, wrap(async (req, res) => {
+    const id = parseId(req.params.id); if (!id) return fail(res, 400, 'VALIDATION', 'Invalid story id');
+    const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+    if (text.length < 1 || text.length > 1000) return fail(res, 400, 'VALIDATION', 'text must be 1-1000 characters');
+    const story = await getVisibleStory(id, req.userId);
+    if (!story) return fail(res, 404, 'NOT_FOUND', 'Story not found');
+    if (Number(story.user_id) === req.userId) return fail(res, 400, 'VALIDATION', 'You cannot reply to your own story');
+    if (await isBlockedEither(req.userId, story.user_id)) return fail(res, 403, 'BLOCKED', 'You cannot message this user');
+    const message = await sendMessage(req.userId, Number(story.user_id), `Replied to your story: ${text}`);
+    return res.status(201).json({ message });
   }));
 
   // ---------- Chat ----------
@@ -4706,7 +5189,30 @@ async function createApp(options = {}) {
         [req.userId, partnerId, maxId]
       );
     }
-    const messages = rows.reverse().map(publicMessage);
+    const ordered = rows.reverse();
+    if (ordered.length) {
+      const ids = ordered.map((r) => Number(r.id));
+      const ph = ids.map((_, i) => `$${i + 1}`).join(', ');
+      const rx = await query(`SELECT message_id, user_id, reaction FROM message_reactions WHERE message_id IN (${ph})`, ids);
+      const byMsg = new Map();
+      for (const r of rx.rows) {
+        const k = Number(r.message_id);
+        if (!byMsg.has(k)) byMsg.set(k, []);
+        byMsg.get(k).push({ userId: Number(r.user_id), reaction: r.reaction });
+      }
+      const replyIds = [...new Set(ordered.map((r) => r.reply_to_id).filter(Boolean).map(Number))];
+      const replyText = new Map();
+      if (replyIds.length) {
+        const ph2 = replyIds.map((_, i) => `$${i + 1}`).join(', ');
+        const rp = await query(`SELECT id, text, deleted_at FROM messages WHERE id IN (${ph2})`, replyIds);
+        for (const r of rp.rows) replyText.set(Number(r.id), r.deleted_at ? '' : r.text);
+      }
+      for (const r of ordered) {
+        r.reactions = byMsg.get(Number(r.id)) || [];
+        if (r.reply_to_id) r.reply_to_text = replyText.get(Number(r.reply_to_id)) || '';
+      }
+    }
+    const messages = ordered.map(publicMessage);
     return res.json({ partner: publicUser(partner), messages, limit, offset });
   }));
 
@@ -4745,14 +5251,92 @@ async function createApp(options = {}) {
     const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
     if (!recipientId) return fail(res, 400, 'VALIDATION', 'recipientId is required');
     if (recipientId === req.userId) return fail(res, 400, 'VALIDATION', 'You cannot message yourself');
-    if (text.length < 1 || text.length > 2000) return fail(res, 400, 'VALIDATION', 'text must be 1-2000 characters');
+    const audioUrl = typeof req.body.audioUrl === 'string' ? req.body.audioUrl : null;
+    if (audioUrl && !/^data:audio\/(webm|ogg|mp4|mpeg|wav|x-m4a|aac);base64,[A-Za-z0-9+/=]+$/.test(audioUrl)) {
+      return fail(res, 400, 'VALIDATION', 'audioUrl is not valid');
+    }
+    if (audioUrl && audioUrl.length > 900000) return fail(res, 413, 'TOO_LARGE', 'Voice message is too long');
+    const attachmentUrl = typeof req.body.attachmentUrl === 'string' ? req.body.attachmentUrl : null;
+    if (attachmentUrl && !/^data:[A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/.test(attachmentUrl)) {
+      return fail(res, 400, 'VALIDATION', 'attachmentUrl is not valid');
+    }
+    if (attachmentUrl && attachmentUrl.length > 900000) return fail(res, 413, 'TOO_LARGE', 'File is too large (max about 650 KB)');
+    if ((!text && !audioUrl && !attachmentUrl) || text.length > 2000) return fail(res, 400, 'VALIDATION', 'text must be 1-2000 characters');
     const recipient = await getUserById(recipientId);
     if (!recipient || recipient.banned) return fail(res, 404, 'NOT_FOUND', 'Recipient not found');
     if (await isBlockedEither(req.userId, recipientId)) {
       return fail(res, 403, 'BLOCKED', 'You cannot message this user');
     }
-    const message = await sendMessage(req.userId, recipientId, text);
+    let replyToId = null;
+    if (req.body.replyToId) {
+      replyToId = parseId(req.body.replyToId);
+      const rp = replyToId ? await query(
+        `SELECT id FROM messages WHERE id = $1
+          AND ((sender_id = $2 AND recipient_id = $3) OR (sender_id = $3 AND recipient_id = $2))`,
+        [replyToId, req.userId, recipientId]) : { rows: [] };
+      if (!rp.rows[0]) return fail(res, 400, 'VALIDATION', 'replyToId is not in this conversation');
+    }
+    const duration = Math.min(300, Math.max(0, parseInt(req.body.audioDuration, 10) || 0)) || null;
+    const message = await sendMessage(req.userId, recipientId, text,
+      { replyToId, audioUrl, audioDuration: audioUrl ? duration : null,
+        attachmentUrl,
+        attachmentName: attachmentUrl ? String(req.body.attachmentName || 'file').slice(0, 120) : null,
+        attachmentType: attachmentUrl ? String(req.body.attachmentType || '').slice(0, 80) : null });
     return res.status(201).json({ message });
+  }));
+
+
+  // Message actions: react / edit own / delete own (for everyone).
+  async function getOwnMessage(req, res) {
+    const id = parseId(req.params.id);
+    if (!id) { fail(res, 400, 'VALIDATION', 'Invalid message id'); return null; }
+    const { rows } = await query('SELECT * FROM messages WHERE id = $1', [id]);
+    const row = rows[0];
+    if (!row || (Number(row.sender_id) !== req.userId && Number(row.recipient_id) !== req.userId)) {
+      fail(res, 404, 'NOT_FOUND', 'Message not found'); return null;
+    }
+    return row;
+  }
+  app.post('/api/messages/item/:id/react', auth, wrap(async (req, res) => {
+    const row = await getOwnMessage(req, res); if (!row) return undefined;
+    const reaction = req.body.reaction;
+    if (!REACTION_VALUES.includes(reaction)) return fail(res, 400, 'VALIDATION', 'reaction is not valid');
+    const ex = await query('SELECT reaction FROM message_reactions WHERE message_id = $1 AND user_id = $2', [row.id, req.userId]);
+    if (ex.rows[0] && ex.rows[0].reaction === reaction) {
+      await query('DELETE FROM message_reactions WHERE message_id = $1 AND user_id = $2', [row.id, req.userId]);
+    } else {
+      await query(`INSERT INTO message_reactions (message_id, user_id, reaction) VALUES ($1, $2, $3)
+        ON CONFLICT (message_id, user_id) DO UPDATE SET reaction = EXCLUDED.reaction`, [row.id, req.userId, reaction]);
+    }
+    const rx = await query('SELECT user_id, reaction FROM message_reactions WHERE message_id = $1', [row.id]);
+    const reactions = rx.rows.map((r) => ({ userId: Number(r.user_id), reaction: r.reaction }));
+    const otherId = Number(row.sender_id) === req.userId ? Number(row.recipient_id) : Number(row.sender_id);
+    io.to(`user:${otherId}`).emit('message:react', { messageId: Number(row.id), reactions });
+    io.to(`user:${req.userId}`).emit('message:react', { messageId: Number(row.id), reactions });
+    return res.json({ reactions });
+  }));
+  app.patch('/api/messages/item/:id', auth, wrap(async (req, res) => {
+    const row = await getOwnMessage(req, res); if (!row) return undefined;
+    if (Number(row.sender_id) !== req.userId) return fail(res, 403, 'FORBIDDEN', 'You can only edit your own messages');
+    if (row.deleted_at) return fail(res, 400, 'VALIDATION', 'Message was deleted');
+    const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+    if (text.length < 1 || text.length > 2000) return fail(res, 400, 'VALIDATION', 'text must be 1-2000 characters');
+    const { rows } = await query(
+      'UPDATE messages SET text = $1, edited_at = now() WHERE id = $2 RETURNING *', [text, row.id]);
+    const message = publicMessage(rows[0]);
+    io.to(`user:${Number(row.recipient_id)}`).emit('message:edit', message);
+    io.to(`user:${req.userId}`).emit('message:edit', message);
+    return res.json({ message });
+  }));
+  app.delete('/api/messages/item/:id', auth, wrap(async (req, res) => {
+    const row = await getOwnMessage(req, res); if (!row) return undefined;
+    if (Number(row.sender_id) !== req.userId) return fail(res, 403, 'FORBIDDEN', 'You can only delete your own messages');
+    const { rows } = await query(
+      "UPDATE messages SET text = '', audio_url = NULL, attachment_url = NULL, deleted_at = now() WHERE id = $1 RETURNING *", [row.id]);
+    const message = publicMessage(rows[0]);
+    io.to(`user:${Number(row.recipient_id)}`).emit('message:edit', message);
+    io.to(`user:${req.userId}`).emit('message:edit', message);
+    return res.json({ message });
   }));
 
   // ---------- Group chat ----------
@@ -6059,12 +6643,14 @@ async function createApp(options = {}) {
             type: 'user', id: Number(targetUser.id), name: targetUser.name,
             username: targetUser.username, avatarUrl: targetUser.avatar_url || null,
             verified: isVerifiedUser(targetUser), banned: Boolean(targetUser.banned),
+            isAdmin: isAdminUser(targetUser), isEnvAdmin: isEnvAdmin(targetUser),
           };
         }
       } else {
         const post = await query(
           `SELECT p.id, p.caption, p.media_type, p.privacy, p.image_url, p.user_id,
-             u.username AS author_username, u.name AS author_name
+             u.username AS author_username, u.name AS author_name,
+             u.is_admin AS author_is_admin
            FROM posts p JOIN users u ON u.id = p.user_id WHERE p.id = $1`,
           [r.target_id]
         );
@@ -6076,6 +6662,11 @@ async function createApp(options = {}) {
             author: {
               id: Number(post.rows[0].user_id), name: post.rows[0].author_name,
               username: post.rows[0].author_username,
+              isAdmin: isAdminUser({
+                username: post.rows[0].author_username,
+                is_admin: post.rows[0].author_is_admin,
+              }),
+              isEnvAdmin: isEnvAdmin({ username: post.rows[0].author_username }),
             },
           };
         }
@@ -6986,6 +7577,64 @@ async function createApp(options = {}) {
       if (typeof ack === 'function') ack({ ok: true, callId: call.callId });
     });
 
+
+    // ---------- Live streaming (WebRTC 1-to-many, host -> viewers) ----------
+    socket.on('live:start', async (payload, ack) => {
+      try {
+        if (liveStreams.has(userId)) throw new Error('You are already live');
+        const title = String((payload && payload.title) || '').slice(0, 100);
+        liveStreams.set(userId, {
+          hostId: userId, host: socket.data.brief || { id: userId }, title,
+          startedAt: new Date().toISOString(), viewers: new Set(),
+        });
+        socket.broadcast.emit('live:started', { hostId: userId, host: socket.data.brief, title });
+        if (typeof ack === 'function') ack({ ok: true, hostId: userId });
+      } catch (err) { if (typeof ack === 'function') ack({ ok: false, error: err.message }); }
+    });
+    socket.on('live:join', async (payload, ack) => {
+      try {
+        const hostId = parseId(payload && payload.hostId);
+        const live = hostId ? liveStreams.get(hostId) : null;
+        if (!live) throw new Error('Live not found or ended');
+        if (hostId === userId) throw new Error('You are the host');
+        if (await isBlockedEither(userId, hostId)) throw new Error('You cannot join this live');
+        live.viewers.add(userId);
+        io.to(`user:${hostId}`).emit('live:viewer-joined', { viewerId: userId, viewer: socket.data.brief, viewers: live.viewers.size });
+        if (typeof ack === 'function') ack({ ok: true, hostId, viewers: live.viewers.size });
+      } catch (err) { if (typeof ack === 'function') ack({ ok: false, error: err.message }); }
+    });
+    socket.on('live:leave', (payload) => {
+      const hostId = parseId(payload && payload.hostId);
+      const live = hostId ? liveStreams.get(hostId) : null;
+      if (live && live.viewers.delete(userId)) {
+        io.to(`user:${hostId}`).emit('live:viewer-left', { viewerId: userId, viewers: live.viewers.size });
+      }
+    });
+    // SDP/ICE relay between host and one viewer.
+    socket.on('live:signal', (payload, ack) => {
+      try {
+        if (!socketAllow('live_signal', 240, 40)) throw new Error('Too many signals');
+        const toUserId = parseId(payload && payload.toUserId);
+        if (!toUserId || !payload || payload.data === undefined) throw new Error('Invalid signal');
+        const asHost = liveStreams.get(userId);
+        const asViewerLive = liveStreams.get(toUserId);
+        const ok = (asHost && asHost.viewers.has(toUserId))
+          || (asViewerLive && asViewerLive.viewers.has(userId));
+        if (!ok) throw new Error('Not in this live');
+        io.to(`user:${toUserId}`).emit('live:signal', { fromUserId: userId, data: payload.data });
+        if (typeof ack === 'function') ack({ ok: true });
+      } catch (err) { if (typeof ack === 'function') ack({ ok: false, error: err.message }); }
+    });
+    socket.on('live:end', (payload, ack) => {
+      const live = liveStreams.get(userId);
+      if (live) {
+        liveStreams.delete(userId);
+        for (const v of live.viewers) io.to(`user:${v}`).emit('live:ended', { hostId: userId });
+        socket.broadcast.emit('live:ended', { hostId: userId });
+      }
+      if (typeof ack === 'function') ack({ ok: true });
+    });
+
     socket.on('disconnect', async () => {
       if (socket.data.sessionId) {
         const sessionSockets = socketsBySession.get(socket.data.sessionId);
@@ -7001,6 +7650,12 @@ async function createApp(options = {}) {
         onlineSockets.delete(userId);
         touchPresence(userId, true); // grace: stays 'online' 5 min after exit
       }
+      const ownLive = liveStreams.get(userId);
+      if (ownLive) {
+        liveStreams.delete(userId);
+        for (const v of ownLive.viewers) io.to(`user:${v}`).emit('live:ended', { hostId: userId });
+      }
+      for (const live of liveStreams.values()) live.viewers.delete(userId);
       const callId = activeCallByUser.get(userId);
       const call = callId ? activeCalls.get(callId) : null;
       if (!call) return;

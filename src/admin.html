@@ -1551,7 +1551,11 @@ function loadUsers() {
       if (u.online) badges += '<span class="badge">Online</span>';
       if (u.verified) badges += '<span class="badge blue">Blue tick'
         + (u.verifiedUntil ? ' to ' + esc(fmtDate(u.verifiedUntil)) : '') + '</span>';
-      var protectedAdmin = Boolean(u.isAdmin) && !isMe;
+      /* Server rule (adminTargetBlocked): the owner (env admin) may
+         ban/demote/delete/reset other admins; a flag admin may not.
+         The owner account itself is always protected. */
+      var protectedAdmin = !isMe && (Boolean(u.isEnvAdmin)
+        || (Boolean(u.isAdmin) && !(me && me.isEnvAdmin)));
       var protectTitle = ' disabled title="Other admin accounts are protected"';
       var banBtn = u.banned
         ? '<button class="small" data-act="unban" data-id="' + u.id + '">Unban</button>'
@@ -1581,7 +1585,8 @@ function loadUsers() {
         + '<button class="small" data-act="force-logout" data-id="' + u.id + '" data-name="' + esc(u.username) + '"'
         + (isMe ? ' disabled title="You cannot force-logout yourself"' : protectedAdmin ? protectTitle : '') + '>Force logout</button>'
         + '<button class="small" data-act="reset" data-id="' + u.id + '" data-name="' + esc(u.username) + '"'
-        + (protectedAdmin ? protectTitle : '') + '>Reset password</button>'
+        + (u.isEnvAdmin ? ' disabled title="Owner password cannot be reset here"'
+          : protectedAdmin ? protectTitle : '') + '>Reset password</button>'
         + '<button class="small danger" data-act="delete" data-id="' + u.id + '" data-name="' + esc(u.username) + '"'
         + (isMe ? ' disabled title="You cannot delete yourself"' : protectedAdmin ? protectTitle : '') + '>Delete</button>'
         + '</div></td></tr>';
@@ -1990,14 +1995,18 @@ function loadReports(append) {
         actions = '<div class="actions">'
           + '<button type="button" class="small" data-report-dismiss="' + r.id + '">Dismiss</button>';
         if (r.target && r.target.type === 'post') {
-          var authorProtected = Boolean(r.target.author && r.target.author.isAdmin)
-            && !(me && r.target.author.id === me.id);
+          var authorProtected = Boolean(r.target.author)
+            && (Boolean(r.target.author.isEnvAdmin)
+              || (Boolean(r.target.author.isAdmin) && !(me && me.isEnvAdmin))
+              || Boolean(me && r.target.author.id === me.id));
           actions += '<button type="button" class="small danger" data-report-delpost="' + r.target.id + '" data-report-id="' + r.id + '">Delete post</button>'
             + '<button type="button" class="small danger" data-report-ban="' + r.target.author.id + '" data-report-id="' + r.id + '"'
             + (authorProtected ? ' disabled title="Other admin accounts are protected"' : '') + '>Ban author</button>';
         }
         if (r.target && r.target.type === 'user' && !r.target.banned) {
-          var targetProtected = Boolean(r.target.isAdmin) && !(me && r.target.id === me.id);
+          var targetProtected = Boolean(r.target.isEnvAdmin)
+            || (Boolean(r.target.isAdmin) && !(me && me.isEnvAdmin))
+            || Boolean(me && r.target.id === me.id);
           actions += '<button type="button" class="small danger" data-report-ban="' + r.target.id + '" data-report-id="' + r.id + '"'
             + (targetProtected ? ' disabled title="Other admin accounts are protected"' : '') + '>Ban user</button>';
         }
