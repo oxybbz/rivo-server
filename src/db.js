@@ -496,6 +496,14 @@ const MIGRATIONS_SQL = `
     );
     CREATE INDEX IF NOT EXISTS idx_admin_audit_created
       ON admin_audit_log(created_at DESC, id DESC);
+
+    -- S3 object storage for new media/music uploads. storage_key is
+    -- the object key in the configured bucket; NULL means the bytes
+    -- live in the data BYTEA column (all pre-S3 rows, and the
+    -- fallback when S3 is unset or an upload to it fails). S3 rows
+    -- keep data as an empty bytea. Old rows are never rewritten.
+    ALTER TABLE media ADD COLUMN IF NOT EXISTS storage_key TEXT;
+    ALTER TABLE music_tracks ADD COLUMN IF NOT EXISTS storage_key TEXT;
 `;
 
 // Partial unique indexes are created separately and best-effort: if a

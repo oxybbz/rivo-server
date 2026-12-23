@@ -12,6 +12,8 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { Server } = require('socket.io');
 const { createDb } = require('./db');
+const { createS3Client } = require('./s3');
+const { Readable } = require('stream');
 
 const USERNAME_RE = /^[a-z0-9_.]{3,30}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -1666,6 +1668,10 @@ async function createApp(options = {}) {
   const verifyGoogleToken = options.verifyGoogleToken || defaultVerifyGoogleToken;
   const googleConfigured = Boolean(options.verifyGoogleToken || process.env.GOOGLE_CLIENT_ID);
   const mailer = options.mailer || defaultMailer;
+  // S3 object storage for new media/music uploads (env-configured,
+  // see src/s3.js). Null when unset: uploads then stay in Postgres
+  // BYTEA exactly as before. Tests may inject a mock client.
+  const s3 = options.s3Client !== undefined ? options.s3Client : createS3Client();
 
   // Admin panel: one self-contained HTML file (no external assets),
   // read once at startup. If it is missing the panel route reports
@@ -1679,6 +1685,60 @@ async function createApp(options = {}) {
 
   const db = await createDb();
   const { query } = db;
+
+  /**
+   * Try to store upload bytes in S3. Returns the object key, or null
+   * when S3 is unset or the PUT fails — callers then fall back to
+   * the Postgres BYTEA column, so an S3 outage never loses an
+   * upload. Never logs keys/secrets, only the failure message.
+   */
+  async function tryPutS3(prefix, buffer, mimeType) {
+    if (!s3) return null;
+    const ext = {
+      'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov',
+      'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp',
+      'image/gif': 'gif', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a',
+      'audio/aac': 'aac', 'audio/ogg': 'ogg', 'audio/wav': 'wav',
+    }[mimeType] || 'bin';
+    const key = `${prefix}/${new Date().toISOString().slice(0, 10)}/`
+      + `${crypto.randomBytes(16).toString('hex')}.${ext}`;
+    try {
+      await s3.putObject(key, buffer, mimeType);
+      return key;
+    } catch (err) {
+      console.warn('[rivo] S3 upload failed, storing in database instead:', err.message);
+      return null;
+    }
+  }
+
+  /** Best-effort S3 cleanup; a leftover object never blocks a delete. */
+  async function deleteS3Keys(keys) {
+    if (!s3) return;
+    for (const key of keys || []) {
+      if (!key) continue;
+      try {
+        await s3.deleteObject(key);
+      } catch (err) {
+        console.warn('[rivo] S3 delete failed (object left behind):', err.message);
+      }
+    }
+  }
+
+  /**
+   * Delete media/music rows matching an internal-only WHERE clause
+   * and clean up their S3 objects (rows without storage_key are old
+   * BYTEA rows; nothing to clean). Returns rows deleted.
+   * Table/whereSql are internal constants, never user input.
+   */
+  async function deleteStoredRows(table, whereSql, params) {
+    const { rows } = await query(
+      `SELECT id, storage_key FROM ${table} WHERE ${whereSql}`, params
+    );
+    if (rows.length === 0) return 0;
+    await query(`DELETE FROM ${table} WHERE ${whereSql}`, params);
+    await deleteS3Keys(rows.map((r) => r.storage_key));
+    return rows.length;
+  }
 
   const app = express();
   app.disable('x-powered-by');
@@ -2020,7 +2080,7 @@ async function createApp(options = {}) {
       for (const row of oldMedia.rows) {
         const id = Number(row.id);
         if (!attachedIds.has(id) && !adMediaIds.has(id)) {
-          await query('DELETE FROM media WHERE id = $1', [id]);
+          await deleteStoredRows('media', 'id = $1', [id]);
         }
       }
     }
@@ -2412,7 +2472,7 @@ async function createApp(options = {}) {
     await query('DELETE FROM posts WHERE id = $1', [postId]);
     if (mediaId) {
       const refs = await query('SELECT COUNT(*) AS c FROM posts WHERE media_id = $1', [mediaId]);
-      if (Number(refs.rows[0].c) === 0) await query('DELETE FROM media WHERE id = $1', [mediaId]);
+      if (Number(refs.rows[0].c) === 0) await deleteStoredRows('media', 'id = $1', [mediaId]);
     }
     return true;
   }
@@ -4229,8 +4289,12 @@ async function createApp(options = {}) {
   }
 
   // ---------- Media upload / playback (reel videos, ad images) ----------
-  // Videos are stored as BYTEA in Postgres (12 MB decoded cap, 25 MB
-  // for blue-tick subscribers). The playback URL carries an
+  // New uploads go to S3 object storage when configured (storage_key
+  // set, data empty); otherwise — and whenever an S3 PUT fails —
+  // bytes are stored as BYTEA in Postgres, as all pre-S3 media was.
+  // Playback is proxied by this server either way, so the URL shape
+  // never changes. Caps: 12 MB decoded video, 25 MB for blue-tick
+  // subscribers. The playback URL carries an
   // unguessable access token because a video element cannot send an
   // Authorization header. kind 'image' (2 MB cap) is admin-only and
   // exists for ad images uploaded from the admin panel; the returned
@@ -4269,22 +4333,26 @@ async function createApp(options = {}) {
       return fail(res, 413, 'QUOTA_EXCEEDED', 'Upload storage quota exceeded (200 MB)');
     }
     const accessToken = crypto.randomBytes(24).toString('hex');
-    // Insert empty, then append the bytes in chunks (see
-    // appendByteaChunks). decode(..., 'base64') stores true binary
-    // bytes on real PostgreSQL; db.js registers it for pg-mem too.
-    const chunked = buffer.length > BYTEA_SINGLE_MAX;
-    const { rows } = await query(
-      `INSERT INTO media (owner_id, kind, mime_type, size_bytes, access_token, data)
-       VALUES ($1, $2, $3, $4, $5, decode($6, 'base64'))
-       RETURNING id, size_bytes, mime_type, access_token`,
-      [req.userId, kind, mimeType, buffer.length, accessToken,
-        chunked ? '' : buffer.toString('base64')]
-    );
-    const row = rows[0];
+    const storageKey = await tryPutS3(kind === 'image' ? 'images' : 'videos', buffer, mimeType);
+    // DB fallback: insert empty, then append the bytes in chunks
+    // (see appendByteaChunks). decode(..., 'base64') stores true
+    // binary bytes on real PostgreSQL; db.js registers it for
+    // pg-mem too. S3 rows keep data empty and carry storage_key.
+    const chunked = !storageKey && buffer.length > BYTEA_SINGLE_MAX;
+    let row;
     try {
+      const { rows } = await query(
+        `INSERT INTO media (owner_id, kind, mime_type, size_bytes, access_token, storage_key, data)
+         VALUES ($1, $2, $3, $4, $5, $6, decode($7, 'base64'))
+         RETURNING id, size_bytes, mime_type, access_token`,
+        [req.userId, kind, mimeType, buffer.length, accessToken, storageKey,
+          storageKey || chunked ? '' : buffer.toString('base64')]
+      );
+      row = rows[0];
       if (chunked) await appendByteaChunks('media', row.id, buffer);
     } catch (err) {
-      await query('DELETE FROM media WHERE id = $1', [row.id]).catch(() => {});
+      if (row) await deleteStoredRows('media', 'id = $1', [row.id]).catch(() => {});
+      else await deleteS3Keys([storageKey]);
       throw err;
     }
     return res.status(201).json({
@@ -4303,7 +4371,7 @@ async function createApp(options = {}) {
    */
   async function serveStoredBytes(req, res, table, id, notFoundMessage) {
     const meta = await query(
-      `SELECT id, mime_type, size_bytes, access_token FROM ${table} WHERE id = $1`,
+      `SELECT id, mime_type, size_bytes, access_token, storage_key FROM ${table} WHERE id = $1`,
       [id]
     );
     const row = meta.rows[0];
@@ -4314,9 +4382,58 @@ async function createApp(options = {}) {
     if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
       return fail(res, 403, 'FORBIDDEN', 'Invalid access token');
     }
+    if (row.storage_key) return serveS3Bytes(req, res, row, notFoundMessage);
+    // Old / fallback rows: bytes in Postgres.
     const data = await query(`SELECT data FROM ${table} WHERE id = $1`, [id]);
     if (!data.rows[0]) return fail(res, 404, 'NOT_FOUND', notFoundMessage);
     return serveTokenBytes(req, res, { ...row, data: data.rows[0].data }, notFoundMessage);
+  }
+
+  /**
+   * Proxy an S3 object to the client, forwarding a valid Range
+   * header so video seeking works exactly like the BYTEA path.
+   * The bucket stays private; only this server holds the keys.
+   */
+  async function serveS3Bytes(req, res, row, notFoundMessage) {
+    if (!s3) {
+      return fail(res, 502, 'STORAGE_UNAVAILABLE', 'Media storage is not configured');
+    }
+    const range = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+    const validRange = /^bytes=\d*-\d*$/.test(range) && range !== 'bytes=-' ? range : '';
+    let upstream;
+    try {
+      upstream = await s3.getObject(row.storage_key, validRange || undefined);
+    } catch (err) {
+      console.warn('[rivo] S3 GET failed:', err.message);
+      return fail(res, 502, 'STORAGE_UNAVAILABLE', 'Media storage is unavailable');
+    }
+    if (upstream.status === 404) return fail(res, 404, 'NOT_FOUND', notFoundMessage);
+    if (upstream.status === 416) {
+      const total = Number(row.size_bytes || 0);
+      res.setHeader('Content-Range',
+        upstream.headers.get('content-range') || `bytes */${total}`);
+      return fail(res, 416, 'RANGE_NOT_SATISFIABLE', 'Range not satisfiable');
+    }
+    if (upstream.status !== 200 && upstream.status !== 206) {
+      console.warn('[rivo] S3 GET returned status', upstream.status);
+      return fail(res, 502, 'STORAGE_UNAVAILABLE', 'Media storage is unavailable');
+    }
+    res.setHeader('Content-Type', row.mime_type);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange) res.setHeader('Content-Range', contentRange);
+    const contentLength = upstream.headers.get('content-length');
+    if (contentLength) res.setHeader('Content-Length', contentLength);
+    res.writeHead(upstream.status);
+    if (!upstream.body) return res.end();
+    if (typeof upstream.body.pipe === 'function') {
+      upstream.body.on('error', () => res.destroy());
+      return upstream.body.pipe(res);
+    }
+    const stream = Readable.fromWeb(upstream.body);
+    stream.on('error', () => res.destroy());
+    return stream.pipe(res);
   }
 
   app.get('/api/media/:id', streamLimiter, wrap(async (req, res) => {
@@ -4330,21 +4447,25 @@ async function createApp(options = {}) {
   // note; the library ships empty) plus the requester's own uploads.
   async function insertMusicTrack({ ownerId, title, artist, mimeType, buffer, licence }) {
     const accessToken = crypto.randomBytes(24).toString('hex');
-    const chunked = buffer.length > BYTEA_SINGLE_MAX;
-    const { rows } = await query(
-      `INSERT INTO music_tracks (owner_id, title, artist, mime_type, size_bytes, access_token, licence, data)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, decode($8, 'base64'))
-       RETURNING *`,
-      [ownerId, title, artist, mimeType, buffer.length, accessToken, licence || null,
-        chunked ? '' : buffer.toString('base64')]
-    );
+    const storageKey = await tryPutS3('music', buffer, mimeType);
+    const chunked = !storageKey && buffer.length > BYTEA_SINGLE_MAX;
+    let row;
     try {
-      if (chunked) await appendByteaChunks('music_tracks', rows[0].id, buffer);
+      const { rows } = await query(
+        `INSERT INTO music_tracks (owner_id, title, artist, mime_type, size_bytes, access_token, licence, storage_key, data)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, decode($9, 'base64'))
+         RETURNING *`,
+        [ownerId, title, artist, mimeType, buffer.length, accessToken, licence || null,
+          storageKey, storageKey || chunked ? '' : buffer.toString('base64')]
+      );
+      row = rows[0];
+      if (chunked) await appendByteaChunks('music_tracks', row.id, buffer);
     } catch (err) {
-      await query('DELETE FROM music_tracks WHERE id = $1', [rows[0].id]).catch(() => {});
+      if (row) await deleteStoredRows('music_tracks', 'id = $1', [row.id]).catch(() => {});
+      else await deleteS3Keys([storageKey]);
       throw err;
     }
-    return rows[0];
+    return row;
   }
 
   function parseMusicUpload(body) {
@@ -4410,11 +4531,10 @@ async function createApp(options = {}) {
   app.delete('/api/music/:id', auth, wrap(async (req, res) => {
     const trackId = parseId(req.params.id);
     if (!trackId) return fail(res, 400, 'VALIDATION', 'Invalid track id');
-    const { rows } = await query(
-      'DELETE FROM music_tracks WHERE id = $1 AND owner_id = $2 RETURNING id',
-      [trackId, req.userId]
+    const deleted = await deleteStoredRows(
+      'music_tracks', 'id = $1 AND owner_id = $2', [trackId, req.userId]
     );
-    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Track not found');
+    if (!deleted) return fail(res, 404, 'NOT_FOUND', 'Track not found');
     return res.json({ ok: true, deletedTrackId: trackId });
   }));
 
@@ -5329,8 +5449,8 @@ async function createApp(options = {}) {
       countOf('SELECT COUNT(*) AS c FROM stories WHERE expires_at > now()'),
       countOf('SELECT COUNT(*) AS c FROM media'),
       countOf(
-        `SELECT (SELECT COALESCE(SUM(octet_length(data)), 0) FROM media)
-              + (SELECT COALESCE(SUM(octet_length(data)), 0) FROM music_tracks) AS c`
+        `SELECT (SELECT COALESCE(SUM(size_bytes), 0) FROM media)
+              + (SELECT COALESCE(SUM(size_bytes), 0) FROM music_tracks) AS c`
       ),
       countOf('SELECT COUNT(*) AS c FROM users WHERE created_at >= $1', [todayStart.toISOString()]),
       countOf('SELECT COUNT(*) AS c FROM users WHERE created_at >= $1', [weekAgo.toISOString()]),
@@ -5354,9 +5474,9 @@ async function createApp(options = {}) {
       countOf('SELECT COUNT(*) AS c FROM calls'),
       countOf('SELECT COUNT(*) AS c FROM stories'),
       countOf('SELECT COUNT(*) AS c FROM posts WHERE featured = true'),
-      countOf("SELECT COALESCE(SUM(octet_length(data)),0) AS c FROM media WHERE kind = 'video'"),
-      countOf("SELECT COALESCE(SUM(octet_length(data)),0) AS c FROM media WHERE kind <> 'video'"),
-      countOf('SELECT COALESCE(SUM(octet_length(data)),0) AS c FROM music_tracks'),
+      countOf("SELECT COALESCE(SUM(size_bytes),0) AS c FROM media WHERE kind = 'video'"),
+      countOf("SELECT COALESCE(SUM(size_bytes),0) AS c FROM media WHERE kind <> 'video'"),
+      countOf('SELECT COALESCE(SUM(size_bytes),0) AS c FROM music_tracks'),
       countOf('SELECT COALESCE(SUM(length(avatar_url)),0) AS c FROM users WHERE avatar_url IS NOT NULL'),
       countOf("SELECT COUNT(*) AS c FROM payment_requests WHERE status = 'approved'"),
       countOf("SELECT COUNT(*) AS c FROM payment_requests WHERE status = 'rejected'"),
@@ -5583,7 +5703,20 @@ async function createApp(options = {}) {
     // FK cascades remove posts (+likes/comments), media, stories,
     // messages, follows, notifications, group memberships/messages,
     // groups this user created, calls, and any password-reset row.
+    // Collect S3 keys first so their objects are cleaned up too.
+    const mediaKeys = await query(
+      'SELECT storage_key FROM media WHERE owner_id = $1 AND storage_key IS NOT NULL',
+      [target.id]
+    );
+    const musicKeys = await query(
+      'SELECT storage_key FROM music_tracks WHERE owner_id = $1 AND storage_key IS NOT NULL',
+      [target.id]
+    );
     await query('DELETE FROM users WHERE id = $1', [target.id]);
+    await deleteS3Keys([
+      ...mediaKeys.rows.map((r) => r.storage_key),
+      ...musicKeys.rows.map((r) => r.storage_key),
+    ]);
     disconnectUser(target.id);
     return res.json({ ok: true, deletedUserId: Number(target.id) });
   }));
@@ -5690,7 +5823,7 @@ async function createApp(options = {}) {
     if (mediaId) {
       // Only delete the uploaded video when no other post uses it.
       const refs = await countOf('SELECT COUNT(*) AS c FROM posts WHERE media_id = $1', [mediaId]);
-      if (refs === 0) await query('DELETE FROM media WHERE id = $1', [mediaId]);
+      if (refs === 0) await deleteStoredRows('media', 'id = $1', [mediaId]);
     }
     return res.json({ ok: true, deletedPostId: postId });
   }));
@@ -6035,10 +6168,10 @@ async function createApp(options = {}) {
   app.delete('/api/admin/music/:id', auth, requireAdmin, wrap(async (req, res) => {
     const trackId = parseId(req.params.id);
     if (!trackId) return fail(res, 400, 'VALIDATION', 'Invalid track id');
-    const { rows } = await query(
-      'DELETE FROM music_tracks WHERE id = $1 AND owner_id IS NULL RETURNING id', [trackId]
+    const deleted = await deleteStoredRows(
+      'music_tracks', 'id = $1 AND owner_id IS NULL', [trackId]
     );
-    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Track not found');
+    if (!deleted) return fail(res, 404, 'NOT_FOUND', 'Track not found');
     return res.json({ ok: true, deletedTrackId: trackId });
   }));
 
