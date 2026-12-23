@@ -1246,6 +1246,136 @@ const WEB_CSS = `
     nav .nav-dl { padding:8px 12px !important; }
     .theme-toggle { padding:8px 10px; }
   }
+  /* ---- Landing drone-style redesign: green/black gradient page,
+     floating dark panel, giant outlined RIVO, floating ghost,
+     glowing orb, side dots, phone mockup with pill nav ---- */
+  body.landing { padding:26px clamp(10px,3.5vw,44px);
+    background:
+      radial-gradient(900px 600px at 88% -5%, rgba(74,222,128,.55), transparent 58%),
+      radial-gradient(900px 700px at 2% 108%, rgba(22,163,74,.5), transparent 58%),
+      linear-gradient(160deg,#14532d 0%,#052e16 42%,#020a05 78%,#03170b 100%); }
+  :root[data-theme="light"] body.landing { background:
+      radial-gradient(900px 600px at 88% -5%, rgba(74,222,128,.65), transparent 58%),
+      radial-gradient(900px 700px at 2% 108%, rgba(34,197,94,.45), transparent 58%),
+      linear-gradient(160deg,#bbf7d0 0%,#dcfce7 45%,#f0fdf4 100%); }
+  body.landing::before { display:none; }
+  .lp-panel { max-width:1240px; margin:0 auto; position:relative;
+    background:linear-gradient(180deg,#10150f,#050807 34%);
+    border:1px solid rgba(255,255,255,.16); border-radius:18px;
+    box-shadow:0 44px 96px rgba(0,0,0,.6); padding-bottom:8px; }
+  :root[data-theme="light"] .lp-panel { background:linear-gradient(180deg,#ffffff,#eef6f0 40%);
+    border-color:rgba(20,83,45,.2); box-shadow:0 44px 96px rgba(20,83,45,.35); }
+  body.landing nav .nav-dl { background:var(--accent); color:var(--accent-ink) !important;
+    box-shadow:0 10px 28px rgba(34,197,94,.45); }
+  .lp-hero { overflow:hidden; }
+  .giant-wrap { position:relative; text-align:center; margin-top:6px; }
+  .giant-rivo { position:relative; display:inline-block; font-size:clamp(96px,19vw,238px);
+    font-weight:800; letter-spacing:.03em; line-height:.95; color:transparent;
+    -webkit-text-stroke:2px rgba(255,255,255,.36); user-select:none; }
+  :root[data-theme="light"] .giant-rivo { -webkit-text-stroke:2px rgba(20,83,45,.42); }
+  .giant-rivo .giant-fill { position:absolute; inset:0; color:var(--accent2);
+    -webkit-text-stroke:0; clip-path:inset(0 100% 0 0);
+    animation:lp-fill linear both; animation-timeline:scroll(root);
+    animation-range:0 540px; }
+  @keyframes lp-fill { to { clip-path:inset(0 0 0 0); } }
+  .ghost-scroll { position:relative; z-index:2; width:fit-content; margin:clamp(-88px,-6vw,-42px) auto 0;
+    animation:lp-drift linear both; animation-timeline:scroll(root);
+    animation-range:0 540px; will-change:transform; }
+  @keyframes lp-drift { to { transform:translateY(-40px) rotate(-7deg) scale(.88); } }
+  .lp-hero img.ghost-float { width:clamp(148px,23vw,226px); height:clamp(148px,23vw,226px);
+    border-radius:23%; object-fit:cover; display:block; margin:0;
+    box-shadow:0 34px 70px rgba(0,0,0,.6), 0 0 64px rgba(34,197,94,.5),
+      0 0 0 1px rgba(255,255,255,.16);
+    animation:lp-hover 4.6s ease-in-out infinite; }
+  @keyframes lp-hover { 0%,100% { transform:translateY(0) rotate(-1.2deg); }
+    50% { transform:translateY(-15px) rotate(1.4deg); } }
+  .lp-hero h1 { margin-top:34px; }
+  .lp-orb { display:block; width:27px; height:27px; border-radius:50%; margin:36px auto 0;
+    background:radial-gradient(circle at 35% 32%,#dcfce7,#4ade80 45%,#15803d 92%);
+    box-shadow:0 0 28px 7px rgba(74,222,128,.65);
+    animation:lp-pulse 2.2s ease-in-out infinite; }
+  @keyframes lp-pulse { 0%,100% { transform:scale(1); } 50% { transform:scale(1.18); } }
+  .lp-scroll-hint { margin-top:12px; font-size:11px; font-weight:800; letter-spacing:.42em;
+    text-indent:.42em; text-transform:uppercase; color:var(--muted); text-align:center; }
+  .lp-side-dots { position:absolute; right:18px; top:44%; z-index:4;
+    display:flex; flex-direction:column; gap:14px; }
+  .lp-side-dots span { width:6px; height:6px; border-radius:50%;
+    background:rgba(255,255,255,.3); }
+  :root[data-theme="light"] .lp-side-dots span { background:rgba(20,83,45,.3); }
+  .lp-side-dots span.on { background:var(--accent2); box-shadow:0 0 11px var(--accent2); }
+  .lp-split { display:grid; grid-template-columns:minmax(0,1.05fr) minmax(0,.95fr);
+    gap:clamp(28px,5vw,64px); align-items:center; }
+  .lp-split > * { min-width:0; }
+  .phone-mock { width:min(322px,88vw); margin:0 auto; border-radius:46px; padding:13px;
+    background:linear-gradient(170deg, rgba(255,255,255,.14), rgba(255,255,255,.03));
+    border:1px solid var(--line); box-shadow:0 36px 80px rgba(0,0,0,.55),
+      0 18px 44px rgba(34,197,94,.22); }
+  .pm-screen { position:relative; border-radius:36px; overflow:hidden; min-height:568px;
+    padding:20px 16px 104px;
+    background:linear-gradient(180deg, rgba(34,197,94,.14), transparent 42%), var(--landing-bg); }
+  .pm-head { display:flex; align-items:center; gap:9px; }
+  .pm-head img { width:34px; height:34px; border-radius:10px; object-fit:cover; }
+  .pm-head .pm-name { font-size:22px; font-weight:800; letter-spacing:-.4px; }
+  .pm-head .pm-name em { font-style:normal; color:var(--accent2); }
+  .pm-icons { margin-left:auto; display:flex; gap:8px; }
+  .pm-ic { width:38px; height:38px; border-radius:50%; display:flex; align-items:center;
+    justify-content:center; background:var(--glass); border:1px solid var(--glass-line);
+    color:var(--text); }
+  .pm-ic svg { width:19px; height:19px; }
+  .pm-stories { display:flex; gap:13px; margin:22px 2px 18px; }
+  .pm-story { width:56px; height:56px; border-radius:50%; flex:none; padding:3px;
+    background:conic-gradient(from 210deg,#4ade80,#15803d,#bbf7d0,#4ade80); }
+  .pm-story i { display:block; width:100%; height:100%; border-radius:50%;
+    background:linear-gradient(140deg, rgba(74,222,128,.75), rgba(20,83,45,.8));
+    border:3px solid var(--landing-bg); }
+  .pm-story img { width:100%; height:100%; border-radius:50%; object-fit:cover;
+    border:3px solid var(--landing-bg); display:block; }
+  .pm-post { border:1px solid var(--line); border-radius:22px; padding:14px;
+    background:var(--panel); }
+  .pm-post .pm-user { display:flex; align-items:center; gap:10px; margin-bottom:12px; }
+  .pm-post .pm-user img { width:36px; height:36px; border-radius:50%; object-fit:cover; }
+  .pm-post .pm-user b { font-size:15.5px; display:block; line-height:1.25; }
+  .pm-post .pm-user small { color:var(--muted); font-size:12.5px; font-weight:800; }
+  .pm-tile { height:196px; border-radius:16px; position:relative; overflow:hidden;
+    background:linear-gradient(145deg, rgba(74,222,128,.65), rgba(20,83,45,.75) 62%, rgba(2,10,5,.9)); }
+  .pm-tile img { position:absolute; right:12px; bottom:-16px; width:104px; height:104px;
+    border-radius:26px; object-fit:cover; opacity:.92; transform:rotate(-7deg);
+    box-shadow:0 16px 36px rgba(0,0,0,.45); }
+  .pm-actions { display:flex; gap:16px; margin-top:13px; color:var(--muted);
+    font-size:13.5px; font-weight:800; }
+  .pm-pill { position:absolute; left:14px; right:14px; bottom:16px; z-index:3;
+    display:flex; align-items:center; justify-content:space-between;
+    padding:9px 17px; border-radius:999px;
+    background:rgba(16,24,18,.78); border:1px solid rgba(255,255,255,.2);
+    backdrop-filter:blur(14px); box-shadow:0 20px 44px rgba(0,0,0,.5); color:#dcefe2; }
+  :root[data-theme="light"] .pm-pill { background:rgba(255,255,255,.85);
+    border-color:rgba(20,83,45,.22); color:#14532d;
+    box-shadow:0 20px 44px rgba(20,83,45,.28); }
+  .pm-pill svg { width:24px; height:24px; display:block; }
+  .pm-pill .pm-active { width:44px; height:44px; border-radius:50%; flex:none;
+    display:flex; align-items:center; justify-content:center;
+    background:linear-gradient(140deg,#4ade80,#16a34a); color:#04120a;
+    box-shadow:0 10px 26px rgba(34,197,94,.55); }
+  .pm-pill .pm-plus { width:42px; height:42px; border-radius:50%; flex:none;
+    display:flex; align-items:center; justify-content:center;
+    border:2.5px solid var(--accent2); color:var(--accent2);
+    font-size:26px; font-weight:800; line-height:1; }
+  .pm-pill .pm-me { width:32px; height:32px; border-radius:50%; object-fit:cover;
+    border:2px solid rgba(255,255,255,.55); display:block; }
+  @media (max-width: 900px) { .lp-split { grid-template-columns:minmax(0,1fr); } }
+  @media (max-width: 640px) {
+    body.landing { padding:14px 8px; }
+    .lp-panel { border-radius:14px; }
+    .giant-rivo { font-size:27vw; }
+    .lp-side-dots { display:none; }
+    .pm-screen { min-height:528px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .lp-hero img.ghost-float, .lp-orb { animation:none; }
+    .ghost-scroll, .giant-rivo .giant-fill { animation:none; }
+    .giant-rivo .giant-fill { clip-path:inset(0 0 0 0); }
+  }
+
 `;
 
 function webPage({ title, description, canonicalPath, ogImage, body, bodyClass }) {
@@ -1348,15 +1478,33 @@ function landingPage(settings) {
   const floatCard = (cls, icon, title, sub) => `<div class="float-card ${cls}" aria-hidden="true">`
     + `<span class="fc-icon">${WEB_ICONS[icon]}</span><span>${escapeHtml(title)}`
     + `<small>${escapeHtml(sub)}</small></span></div>`;
-  const body = webNav()
+  const landingNav = '<div class="wrap"><nav>'
+    + '<a class="brand" href="/"><img src="/logo.png?v=4" alt="Rivo ghost logo">Rivo</a>'
+    + '<div class="links"><a href="/#features">Features</a>'
+    + '<a class="nav-dl" href="/download">Download</a></div>'
+    + '<button type="button" class="theme-toggle" data-theme-toggle aria-pressed="false"'
+    + ' aria-label="Switch to light mode">'
+    + '<svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.8 1.8M16.7 16.7l1.8 1.8M18.5 5.5l-1.8 1.8M7.3 16.7l-1.8 1.8"/></svg>'
+    + '<svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a7 7 0 0 0 11 11z"/></svg>'
+    + '<span class="theme-label">Light</span></button>'
+    + '</nav></div>';
+  const pmIcon = {
+    bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8"/><path d="M10.3 21a2 2 0 0 0 3.4 0"/></svg>',
+    search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>',
+    home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5"/><path d="M5.5 9.5V21h13V9.5"/></svg>',
+    people: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.6"/><path d="M2.8 20c.8-3.4 3.2-5 6.2-5s5.4 1.6 6.2 5"/><circle cx="17.2" cy="9" r="2.8"/><path d="M16.4 15.2c2.4.3 4.1 1.8 4.8 4.8"/></svg>',
+  };
+  const body = '<div class="lp-panel">' + landingNav
     + '<div class="wrap"><div class="lp-hero">'
     + floatCard('fc-feed', 'feed', 'Feed', 'Posts and stories')
     + floatCard('fc-reels', 'reels', 'Reels', 'Watch and upload')
     + floatCard('fc-chat', 'chat', 'Group chat', 'Everyone together')
     + floatCard('fc-call', 'call', 'Video calls', 'Face to face')
     + '<div class="lp-badge"><span class="dot"></span>Free for Android</div>'
-    + '<img class="logo" src="/logo.png?v=4" alt="Rivo ghost logo">'
-    + '<h1>Your people.<br>Your posts.<br><span class="green-word">Your Rivo.</span></h1>'
+    + '<div class="giant-wrap" aria-hidden="true"><span class="giant-rivo">RIVO'
+    + '<span class="giant-fill">RIVO</span></span></div>'
+    + '<div class="ghost-scroll"><img class="logo ghost-float" src="/logo.png?v=4" alt="Rivo ghost logo"></div>'
+    + '<h1>Your people. Your posts.<br><span class="green-word">Your Rivo.</span></h1>'
     + '<p class="lead">Rivo is a social app for sharing photos, reels and stories, '
     + 'chatting with friends, and calling them by voice or video — all in one place.</p>'
     + `<div class="cta-row">${downloadButton(settings)}`
@@ -1367,6 +1515,10 @@ function landingPage(settings) {
     + '<div class="chips"><span class="chip">Posts</span><span class="chip">Reels</span>'
     + '<span class="chip">Stories</span><span class="chip">Group chat</span>'
     + '<span class="chip">Voice and video calls</span></div>'
+    + '<a class="lp-orb" href="#features" aria-label="Scroll to features"></a>'
+    + '<div class="lp-scroll-hint">Scroll</div>'
+    + '<div class="lp-side-dots" aria-hidden="true"><span class="on"></span><span></span>'
+    + '<span></span><span></span></div>'
     + '<div class="fan" data-reveal>'
     + fan.map(([cls, icon, title, text]) => `<div class="fan-card ${cls}">`
       + `<div class="fc-icon">${WEB_ICONS[icon]}</div><h3>${escapeHtml(title)}</h3>`
@@ -1379,6 +1531,42 @@ function landingPage(settings) {
     + '<div class="grid">'
     + features.map(([icon, title, text]) => `<div class="card"><div class="icon">${WEB_ICONS[icon]}</div>`
       + `<h3>${escapeHtml(title)}</h3><p>${escapeHtml(text)}</p></div>`).join('')
+    + '</div></section>'
+    + '<section class="lp-section" id="app" data-reveal><div class="lp-split">'
+    + '<div><span class="lp-kicker">New look</span>'
+    + '<h2>One bar.<br>Everything in reach.</h2>'
+    + '<p class="sub">Notifications, search and chat sit at the top. '
+    + 'Home, reels, create, people and your profile float in one pill bar at the bottom — '
+    + 'the page you are on glows green.</p>'
+    + '<ul class="ticks">'
+    + '<li><strong>Cache-first home</strong> — your feed shows straight away while fresh posts load behind it</li>'
+    + '<li><strong>Floating pill bar</strong> — Home, Reels, +, People and Profile, always one tap away</li>'
+    + '<li><strong>Bell, search, chat</strong> — up top, with badges when something new arrives</li>'
+    + '</ul>'
+    + `<div class="cta-row" style="margin-top:26px">${downloadButton(settings)}</div>`
+    + (settings.apkUrl
+      ? `<p class="note">Android APK, version ${escapeHtml(settings.latestVersionName)}. Free to use.</p>`
+      : '<p class="note">The Android download is being prepared and will appear here. Free to use.</p>')
+    + '</div>'
+    + '<div class="phone-mock" aria-hidden="true"><div class="pm-screen">'
+    + '<div class="pm-head"><img src="/logo.png?v=4" alt="">'
+    + '<span class="pm-name">Ri<em>vo</em></span>'
+    + `<span class="pm-icons"><span class="pm-ic">${pmIcon.bell}</span>`
+    + `<span class="pm-ic">${pmIcon.search}</span>`
+    + `<span class="pm-ic">${WEB_ICONS.chat}</span></span></div>`
+    + '<div class="pm-stories">'
+    + '<span class="pm-story"><img src="/logo.png?v=4" alt=""></span>'
+    + '<span class="pm-story"><i></i></span><span class="pm-story"><i></i></span>'
+    + '<span class="pm-story"><i></i></span><span class="pm-story"><i></i></span></div>'
+    + '<div class="pm-post"><div class="pm-user"><img src="/logo.png?v=4" alt="">'
+    + '<span><b>Rivo</b><small>Your feed, cache-first</small></span></div>'
+    + '<div class="pm-tile"><img src="/logo.png?v=4" alt=""></div>'
+    + '<div class="pm-actions"><span>Like</span><span>Comment</span><span>Share</span></div></div>'
+    + `<div class="pm-pill"><span class="pm-active">${pmIcon.home}</span>`
+    + `<span>${WEB_ICONS.reels}</span><span class="pm-plus">+</span>`
+    + `<span>${pmIcon.people}</span>`
+    + '<img class="pm-me" src="/logo.png?v=4" alt=""></div>'
+    + '</div></div>'
     + '</div></section>'
     + '<section class="lp-section" data-reveal><div class="band band-dark">'
     + '<span class="lp-kicker">Inside Rivo</span><h2>Made to be looked at</h2>'
@@ -1468,7 +1656,7 @@ function landingPage(settings) {
       ? `<p class="note">Android APK, version ${escapeHtml(settings.latestVersionName)}. Free to use.</p>`
       : '<p class="note">The Android download is being prepared and will appear here.</p>')
     + '</div></section></div>'
-    + webFooter();
+    + webFooter() + '</div>';
   return webPage({
     title: 'Rivo — posts, reels, chat and calls',
     description: 'Rivo is a social app for photos, reels, stories, group chat and voice/video calls, with an optional blue tick.',
