@@ -39,6 +39,7 @@ delete process.env.TURN_CREDENTIAL;
 delete process.env.STUN_URL;
 delete process.env.BREVO_API_KEY;
 delete process.env.EMAIL_FROM;
+for (const k of ['S3_ENDPOINT','S3_REGION','S3_BUCKET','S3_ACCESS_KEY_ID','S3_SECRET_ACCESS_KEY']) delete process.env[k];
 // Env-admin bootstrap under test: user "bossadmin" is admin via env.
 process.env.ADMIN_USERNAME = 'bossadmin';
 // The admin/password section makes many auth calls from one IP; the
@@ -51,6 +52,7 @@ const jwt = require('jsonwebtoken');
 const { io: ioClient } = require('socket.io-client');
 const { createApp } = require('../src/app');
 const { applyMigrations } = require('../src/db');
+const { createS3Client } = require('../src/s3');
 
 let passed = 0;
 function check(name, condition) {
@@ -126,6 +128,22 @@ async function main() {
         image_url TEXT, caption TEXT NOT NULL DEFAULT '',
         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
         expires_at TIMESTAMPTZ NOT NULL
+      );
+      CREATE TABLE likes (
+        user_id INTEGER NOT NULL, post_id INTEGER NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (user_id, post_id)
+      );
+      CREATE TABLE comments (
+        id SERIAL PRIMARY KEY, post_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL, text TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      CREATE TABLE messages (
+        id SERIAL PRIMARY KEY, sender_id INTEGER NOT NULL,
+        recipient_id INTEGER NOT NULL, text TEXT NOT NULL,
+        is_read BOOLEAN NOT NULL DEFAULT false,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
       );
       INSERT INTO users (name, username, email, password_hash)
         VALUES ('Old User', 'olduser', 'old@example.com', 'x');
@@ -374,6 +392,13 @@ async function main() {
     const offlineEvt = await offlinePromise;
     check('invite to offline user -> call:offline',
       ackRes.ok === false && ackRes.code === 'OFFLINE' && offlineEvt.toUserId === dave.user.id);
+
+    // Presence grace: Dave heartbeat (recently active, no socket) -> call rings, not offline
+    r = await req('POST', '/api/presence/heartbeat', { token: dave.token });
+    check('presence heartbeat ok', r.status === 200 && r.data.ok === true && r.data.graceMs === 300000);
+    ackRes = await emitAck(bobSocket, 'call:invite', { toUserId: dave.user.id, kind: 'voice' });
+    check('recently-active user call rings (grace, not offline)', ackRes.ok === true && Boolean(ackRes.callId));
+    if (ackRes.callId) await emitAck(bobSocket, 'call:end', { callId: ackRes.callId });
 
     // Invite: Alice -> Bob video, Bob gets call:incoming, Alice gets callId
     let callSignalingMs = null;
@@ -1377,12 +1402,12 @@ async function main() {
     const folPost = await makePost(nina.token, {
       caption: 'zebrafollowers hello', imageUrl: 'https://example.com/zebra2.jpg', privacy: 'followers',
     });
-    const privPost = await makePost(nina.token, {
+    const privPost53 = await makePost(nina.token, {
       caption: 'zebraprivate hello', imageUrl: 'https://example.com/zebra3.jpg', privacy: 'private',
     });
     check('post object carries privacy + music null + author.verified',
       pubPost.privacy === 'public' && folPost.privacy === 'followers'
-      && privPost.privacy === 'private' && pubPost.music === null
+      && privPost53.privacy === 'private' && pubPost.music === null
       && pubPost.author.verified === false);
     r = await req('POST', '/api/posts', {
       token: nina.token,
@@ -1394,27 +1419,27 @@ async function main() {
     check('profile posts: stranger sees public only',
       r.data.posts.some((p) => p.id === pubPost.id)
       && !r.data.posts.some((p) => p.id === folPost.id)
-      && !r.data.posts.some((p) => p.id === privPost.id));
+      && !r.data.posts.some((p) => p.id === privPost53.id));
     r = await req('GET', `/api/users/${nina.user.id}/posts`, { token: omar.token });
     check('profile posts: follower sees public + followers, not private',
       r.data.posts.some((p) => p.id === folPost.id)
-      && !r.data.posts.some((p) => p.id === privPost.id));
+      && !r.data.posts.some((p) => p.id === privPost53.id));
     r = await req('GET', `/api/users/${nina.user.id}/posts`, { token: nina.token });
     check('profile posts: author sees all three',
-      [pubPost.id, folPost.id, privPost.id].every((id) => r.data.posts.some((p) => p.id === id)));
-    r = await req('GET', `/api/posts/${privPost.id}`, { token: pete.token });
+      [pubPost.id, folPost.id, privPost53.id].every((id) => r.data.posts.some((p) => p.id === id)));
+    r = await req('GET', `/api/posts/${privPost53.id}`, { token: pete.token });
     check('GET private post as stranger 404', r.status === 404);
     r = await req('GET', `/api/posts/${folPost.id}`, { token: pete.token });
     check('GET followers post as stranger 404', r.status === 404);
     r = await req('GET', `/api/posts/${folPost.id}`, { token: omar.token });
     check('GET followers post as follower 200', r.status === 200 && r.data.post.id === folPost.id);
-    r = await req('GET', `/api/posts/${privPost.id}`, { token: boss.token });
+    r = await req('GET', `/api/posts/${privPost53.id}`, { token: boss.token });
     check('GET private post as admin via normal endpoint 404 (moderation is /admin)',
       r.status === 404);
     r = await req('GET', '/api/feed', { token: omar.token });
     check('feed: follower sees followers post, not private',
       r.data.posts.some((p) => p.id === folPost.id)
-      && !r.data.posts.some((p) => p.id === privPost.id));
+      && !r.data.posts.some((p) => p.id === privPost53.id));
 
     const pubReel = await makePost(nina.token, {
       caption: 'zebra reel public', mediaType: 'reel',
@@ -1432,11 +1457,11 @@ async function main() {
     check('search: stranger finds public post only',
       r.data.posts.some((p) => p.id === pubPost.id)
       && !r.data.posts.some((p) => p.id === folPost.id)
-      && !r.data.posts.some((p) => p.id === privPost.id));
+      && !r.data.posts.some((p) => p.id === privPost53.id));
     r = await req('GET', '/api/search?q=zebra', { token: omar.token });
     check('search: follower finds followers post, not private',
       r.data.posts.some((p) => p.id === folPost.id)
-      && !r.data.posts.some((p) => p.id === privPost.id));
+      && !r.data.posts.some((p) => p.id === privPost53.id));
 
     // Liked/saved respect privacy changes.
     await req('POST', `/api/posts/${folPost.id}/like`, { token: omar.token });
@@ -1631,10 +1656,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 29, name 4.6, apkUrl GitHub release v4.6)',
-      r.status === 200 && r.data.latestVersionCode === 29
-      && r.data.latestVersionName === '4.6'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v4.6/rivo.apk'
+    check('app-version defaults (code 38, name 5.5, apkUrl GitHub release v5.5)',
+      r.status === 200 && r.data.latestVersionCode === 38
+      && r.data.latestVersionName === '5.5'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v5.5/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price $0.99 USD, not verified, no pending',
@@ -3187,6 +3212,170 @@ async function main() {
       await ringApp.close();
     }
 
+    // S3 object storage (mock client): new uploads go to S3, playback
+    // is proxied with Range, deletes clean objects, S3 failure falls
+    // back to Postgres BYTEA, and old BYTEA rows still serve.
+    {
+      check('S3 client null when env unset', createS3Client({}) === null);
+      let signed = null;
+      const signingClient = createS3Client({
+        S3_ENDPOINT: 'https://s3.sin.coritan.com:7337', S3_REGION: 'sin',
+        S3_BUCKET: 'u1044-rivo-media', S3_ACCESS_KEY_ID: 'test-key',
+        S3_SECRET_ACCESS_KEY: 'test-secret',
+      }, async (url, opts) => { signed = { url, opts }; return new Response(null, { status: 200 }); });
+      await signingClient.putObject('videos/x y.mp4', Buffer.from('abc'), 'video/mp4');
+      check('S3 client path-style signed PUT (no secret in request)',
+        signed.url === 'https://s3.sin.coritan.com:7337/u1044-rivo-media/videos/x%20y.mp4'
+        && /^AWS4-HMAC-SHA256 Credential=test-key\/\d{8}\/sin\/s3\/aws4_request/.test(signed.opts.headers.authorization)
+        && !JSON.stringify(signed.opts.headers).includes('test-secret'));
+
+      const objects = new Map();
+      let failPut = false;
+      const mockS3 = {
+        async putObject(key, buffer) {
+          if (failPut) throw new Error('mock S3 down');
+          objects.set(key, Buffer.from(buffer));
+        },
+        async getObject(key, range) {
+          const data = objects.get(key);
+          if (!data) return new Response('nope', { status: 404 });
+          const m = /^bytes=(\d*)-(\d*)$/.exec(range || '');
+          if (m && (m[1] !== '' || m[2] !== '')) {
+            const start = m[1] === '' ? Math.max(0, data.length - Number(m[2])) : Number(m[1]);
+            const end = m[1] === '' || m[2] === '' ? data.length - 1
+              : Math.min(Number(m[2]), data.length - 1);
+            if (start > end || start >= data.length) {
+              return new Response(null, {
+                status: 416, headers: { 'Content-Range': `bytes */${data.length}` },
+              });
+            }
+            const chunk = data.subarray(start, end + 1);
+            return new Response(chunk, {
+              status: 206,
+              headers: {
+                'Content-Range': `bytes ${start}-${end}/${data.length}`,
+                'Content-Length': String(chunk.length),
+              },
+            });
+          }
+          return new Response(data, {
+            status: 200, headers: { 'Content-Length': String(data.length) },
+          });
+        },
+        async deleteObject(key) { objects.delete(key); },
+      };
+      const s3App = await createApp({ mailer, s3Client: mockS3 });
+      await new Promise((resolve) => s3App.server.listen(0, resolve));
+      const s3Base = `http://127.0.0.1:${s3App.server.address().port}`;
+      const s3Req = async (method, path, { token, body } = {}) => {
+        const res = await fetch(`${s3Base}${path}`, {
+          method,
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        return { status: res.status, data: await res.json().catch(() => ({})) };
+      };
+      const s3User = await s3Req('POST', '/api/auth/register', {
+        body: {
+          name: 'S3 User', username: 's3user',
+          email: 's3user@example.com', password: 's3user-password-1',
+        },
+      });
+      const s3Token = s3User.data.token;
+      const mp4 = Buffer.concat([
+        Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(200, 9),
+      ]);
+      let sr = await s3Req('POST', '/api/media', {
+        token: s3Token,
+        body: { kind: 'video', mimeType: 'video/mp4', dataBase64: mp4.toString('base64') },
+      });
+      check('S3 media upload 201', sr.status === 201);
+      const s3MediaId = sr.data.mediaId;
+      const s3MediaUrl = sr.data.url;
+      const s3Row = await s3App.db.query(
+        'SELECT storage_key, data FROM media WHERE id = $1', [s3MediaId]
+      );
+      check('S3 upload stored as object, DB data empty',
+        Boolean(s3Row.rows[0].storage_key)
+        && objects.get(s3Row.rows[0].storage_key).equals(mp4)
+        && Buffer.from(s3Row.rows[0].data).length === 0);
+      let sraw = await fetch(`${s3Base}${s3MediaUrl}`);
+      check('S3 media proxied full 200 exact bytes',
+        sraw.status === 200 && Buffer.from(await sraw.arrayBuffer()).equals(mp4));
+      sraw = await fetch(`${s3Base}${s3MediaUrl}`, { headers: { Range: 'bytes=10-19' } });
+      check('S3 media proxied Range 206',
+        sraw.status === 206
+        && Buffer.from(await sraw.arrayBuffer()).equals(mp4.subarray(10, 20))
+        && sraw.headers.get('content-range') === `bytes 10-19/${mp4.length}`);
+      sraw = await fetch(`${s3Base}/api/media/${s3MediaId}?t=wrong`);
+      await sraw.arrayBuffer();
+      check('S3 media wrong token 403', sraw.status === 403);
+
+      // Reel post delete removes the S3 object.
+      sr = await s3Req('POST', '/api/posts', {
+        token: s3Token,
+        body: { caption: 's3 reel', mediaType: 'reel', mediaId: s3MediaId },
+      });
+      const s3PostId = sr.data.post.id;
+      sr = await s3Req('DELETE', `/api/posts/${s3PostId}`, { token: s3Token });
+      check('deleting reel post deletes S3 object',
+        sr.status === 200 && objects.size === 0);
+      sraw = await fetch(`${s3Base}${s3MediaUrl}`);
+      await sraw.arrayBuffer();
+      check('deleted S3 media playback 404', sraw.status === 404);
+
+      // S3 PUT failure -> BYTEA fallback, playback still works.
+      failPut = true;
+      sr = await s3Req('POST', '/api/media', {
+        token: s3Token,
+        body: { kind: 'video', mimeType: 'video/mp4', dataBase64: mp4.toString('base64') },
+      });
+      check('S3 failure falls back to DB upload 201', sr.status === 201);
+      const fbRow = await s3App.db.query(
+        'SELECT storage_key FROM media WHERE id = $1', [sr.data.mediaId]
+      );
+      sraw = await fetch(`${s3Base}${sr.data.url}`);
+      check('fallback media has no storage_key and serves from DB',
+        fbRow.rows[0].storage_key === null && sraw.status === 200
+        && Buffer.from(await sraw.arrayBuffer()).equals(mp4));
+      failPut = false;
+
+      // Old Neon BYTEA row (no storage_key) still serves.
+      const oldRow = await s3App.db.query(
+        `INSERT INTO media (owner_id, kind, mime_type, size_bytes, access_token, data)
+         VALUES ($1, 'video', 'video/mp4', $2, 'old-neon-token', decode($3, 'base64'))
+         RETURNING id`,
+        [s3User.data.user.id, mp4.length, mp4.toString('base64')]
+      );
+      sraw = await fetch(`${s3Base}/api/media/${oldRow.rows[0].id}?t=old-neon-token`,
+        { headers: { Range: 'bytes=0-3' } });
+      check('old BYTEA media still serves with Range',
+        sraw.status === 206
+        && Buffer.from(await sraw.arrayBuffer()).equals(mp4.subarray(0, 4)));
+
+      // Music uploads also go to S3; delete cleans the object.
+      const mp3 = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(100, 3)]);
+      sr = await s3Req('POST', '/api/music/upload', {
+        token: s3Token,
+        body: {
+          title: 'S3 Song', artist: 'Tester', mime: 'mp3',
+          dataBase64: mp3.toString('base64'),
+        },
+      });
+      check('S3 music upload 201', sr.status === 201 && objects.size === 1);
+      const trackId = sr.data.track.id;
+      sraw = await fetch(`${s3Base}${sr.data.track.streamUrl}`);
+      check('S3 music proxied stream exact bytes',
+        sraw.status === 200 && Buffer.from(await sraw.arrayBuffer()).equals(mp3));
+      sr = await s3Req('DELETE', `/api/music/${trackId}`, { token: s3Token });
+      check('deleting music track deletes S3 object',
+        sr.status === 200 && objects.size === 0);
+      await s3App.close();
+    }
+
     // Website + validation caps.
     {
       const rawPrivacy = await fetch(`${base}/privacy`);
@@ -3272,6 +3461,250 @@ async function main() {
     check('search suggestions refresh seed still 200 real items',
       r.status === 200 && Array.isArray(r.data.suggestions));
 
+
+    // Admin expansion: analytics/online/storage, blue-tick grant,
+    // force-logout, featured posts, comments, audit log, CSV export,
+    // targeted announcement, maintenance mode.
+    const admA = await registerUser('zzadma');
+    const admB = await registerUser('zzadmb');
+    await req('POST', `/api/users/${admA.user.id}/follow`, { token: admB.token });
+    const admPost = await makePost(admA.token, {
+      caption: 'zzadmin featured post', imageUrl: 'https://example.com/zzadm.jpg',
+    });
+    const admPost2 = await makePost(admA.token, {
+      caption: 'zzadmin normal post', imageUrl: 'https://example.com/zzadm2.jpg',
+    });
+    r = await req('GET', '/api/admin/analytics?days=14', { token: boss.token });
+    check('admin analytics 14d series from DB',
+      r.status === 200 && r.data.dates.length === 14
+      && r.data.series.users.length === 14
+      && r.data.series.users.reduce((a, b) => a + b, 0) >= 2
+      && r.data.series.posts.reduce((a, b) => a + b, 0) >= 2);
+    r = await req('GET', '/api/admin/analytics', { token: admA.token });
+    check('admin analytics non-admin 403', r.status === 403);
+    r = await req('GET', '/api/admin/stats', { token: boss.token });
+    check('admin stats storage/online/payments/appVersion',
+      typeof r.data.stats.onlineNow === 'number'
+      && r.data.stats.storage && typeof r.data.stats.storage.totalBytes === 'number'
+      && r.data.stats.payments && typeof r.data.stats.payments.approvedRevenueUsd === 'number'
+      && r.data.stats.appVersion.code >= 1
+      && r.data.stats.maintenanceMode === false);
+    r = await req('GET', '/api/admin/online', { token: boss.token });
+    check('admin online list shape',
+      r.status === 200 && typeof r.data.onlineNow === 'number' && Array.isArray(r.data.users));
+    r = await req('GET', '/api/admin/users?filter=verified', { token: boss.token });
+    check('admin users verified filter', r.status === 200
+      && r.data.users.every((u) => u.verified));
+    r = await req('GET', '/api/admin/users?filter=nope', { token: boss.token });
+    check('admin users bad filter 400', r.status === 400);
+    r = await req('POST', `/api/admin/users/${admA.user.id}/verified`,
+      { token: boss.token, body: { days: 30 } });
+    check('admin grants blue tick 30d', r.status === 200
+      && r.data.user.verified === true && Boolean(r.data.verifiedUntil));
+    r = await req('POST', `/api/admin/users/${admA.user.id}/verified`,
+      { token: boss.token, body: { days: 0 } });
+    check('admin revokes blue tick', r.status === 200 && r.data.verifiedUntil === null
+      && r.data.user.verified === false);
+    r = await req('POST', `/api/admin/posts/${admPost.id}/feature`,
+      { token: boss.token, body: { featured: true } });
+    check('admin features post', r.status === 200 && r.data.featured === true);
+    r = await req('GET', '/api/feed', { token: admB.token });
+    check('featured post first in feed + featured flag',
+      r.data.posts[0].id === admPost.id && r.data.posts[0].featured === true);
+    r = await req('GET', '/api/admin/posts?featured=1', { token: boss.token });
+    check('admin posts featured filter', r.data.posts.length >= 1
+      && r.data.posts.every((p) => p.featured));
+    r = await req('POST', `/api/posts/${admPost2.id}/comments`,
+      { token: admB.token, body: { text: 'zzadmin comment to remove' } });
+    const admCommentId = r.data.comment && r.data.comment.id;
+    check('comment created for admin test', r.status === 201 && Boolean(admCommentId));
+    r = await req('GET', '/api/admin/comments?q=zzadmin', { token: boss.token });
+    check('admin comments search', r.status === 200
+      && r.data.comments.some((c) => c.id === admCommentId));
+    r = await req('DELETE', `/api/admin/comments/${admCommentId}`, { token: boss.token });
+    check('admin deletes comment', r.status === 200);
+    r = await req('POST', '/api/admin/announcement',
+      { token: boss.token, body: { title: 'Hi one', body: 'Only you', userId: admA.user.id } });
+    check('admin targeted announcement 1 recipient',
+      r.status === 200 && r.data.recipientCount === 1);
+    const csvRes = await fetch(`${base}/api/admin/export/users.csv`,
+      { headers: { Authorization: `Bearer ${boss.token}` } });
+    const csvText = await csvRes.text();
+    check('admin CSV export users', csvRes.status === 200
+      && csvText.includes('username') && csvText.includes('zzadma'));
+    r = await req('GET', '/api/admin/export/nope.csv', { token: boss.token });
+    check('admin CSV bad kind 404', r.status === 404);
+    r = await req('GET', '/api/admin/audit-log?q=verified', { token: boss.token });
+    check('audit log records admin actions', r.status === 200
+      && r.data.entries.some((e) => e.action === 'users.verified'
+        && e.actorUsername === 'bossadmin'));
+    r = await req('POST', `/api/admin/users/${admB.user.id}/force-logout`,
+      { token: boss.token, body: {} });
+    check('admin force-logout ok', r.status === 200);
+    r = await req('GET', '/api/me', { token: admB.token });
+    check('force-logged-out token rejected', r.status === 401);
+    // Maintenance: on -> normal user 503, register 503, admin ok,
+    // login + app-version reachable; then off again.
+    r = await req('PATCH', '/api/admin/settings',
+      { token: boss.token, body: { maintenanceMode: true, maintenanceMessage: 'Back soon zz' } });
+    check('maintenance on via settings', r.status === 200
+      && r.data.settings.maintenanceMode === true);
+    r = await req('GET', '/api/feed', { token: admA.token });
+    check('maintenance blocks normal user 503', r.status === 503
+      && r.data.code === 'MAINTENANCE');
+    r = await req('POST', '/api/auth/register', {
+      body: { name: 'ZZ Maint', username: 'zzmaint', email: 'zzmaint@example.com', password: 'password-12345' },
+    });
+    check('maintenance blocks register 503', r.status === 503);
+    r = await req('GET', '/api/admin/stats', { token: boss.token });
+    check('maintenance admin still works', r.status === 200);
+    r = await req('GET', '/api/app-version');
+    check('maintenance app-version reachable', r.status === 200);
+    r = await req('PATCH', '/api/admin/settings',
+      { token: boss.token, body: { maintenanceMode: false } });
+    check('maintenance off via settings', r.status === 200
+      && r.data.settings.maintenanceMode === false);
+    r = await req('GET', '/api/feed', { token: admA.token });
+    check('after maintenance feed works again', r.status === 200);
+
+
+    // ---------- v5.3 social features ----------
+    const v53a = await registerUser('zzv53a');
+    const v53b = await registerUser('zzv53b');
+    const v53c = await registerUser('zzv53c');
+    await req('POST', `/api/users/${v53a.user.id}/follow`, { token: v53b.token });
+    const v53post = await makePost(v53a.token, { caption: 'zzv53 post', imageUrl: 'https://example.com/v53.jpg' });
+    r = await req('POST', `/api/posts/${v53post.id}/react`, { token: v53b.token, body: { reaction: 'love' } });
+    check('v5.3 post reaction love', r.status === 200 && r.data.myReaction === 'love' && r.data.likesCount === 1);
+    r = await req('GET', `/api/posts/${v53post.id}`, { token: v53b.token });
+    check('v5.3 myReaction on post', r.data.post.myReaction === 'love' && r.data.post.likedByMe === true);
+    r = await req('POST', `/api/posts/${v53post.id}/react`, { token: v53b.token, body: { reaction: 'love' } });
+    check('v5.3 same reaction toggles off', r.data.myReaction === null && r.data.likesCount === 0);
+    r = await req('POST', `/api/posts/${v53post.id}/comments`, { token: v53b.token, body: { text: 'zzv53 parent' } });
+    const v53comment = r.data.comment;
+    r = await req('POST', `/api/posts/${v53post.id}/comments`, { token: v53a.token, body: { text: 'zzv53 reply', parentId: v53comment.id } });
+    check('v5.3 comment reply parent', r.status === 201 && r.data.comment.parentId === v53comment.id);
+    const v53replyId = r.data.comment.id;
+    r = await req('POST', `/api/comments/${v53comment.id}/like`, { token: v53a.token });
+    check('v5.3 comment like', r.data.liked === true && r.data.likesCount === 1);
+    r = await req('POST', `/api/comments/${v53comment.id}/pin`, { token: v53b.token });
+    check('v5.3 pin by non-owner 403', r.status === 403);
+    r = await req('POST', `/api/comments/${v53comment.id}/pin`, { token: v53a.token });
+    check('v5.3 pin by owner', r.data.pinned === true);
+    r = await req('GET', `/api/posts/${v53post.id}/comments`, { token: v53b.token });
+    check('v5.3 pinned first + likes', r.data.comments[0].id === v53comment.id && r.data.comments[0].pinned === true && r.data.comments[0].likesCount === 1);
+    r = await req('DELETE', `/api/comments/${v53replyId}`, { token: v53c.token });
+    check('v5.3 delete others comment forbidden', r.status === 403);
+    r = await req('DELETE', `/api/comments/${v53replyId}`, { token: v53a.token });
+    check('v5.3 delete own comment ok', r.status === 200);
+    // Close friends + close privacy
+    r = await req('POST', `/api/me/close-friends/${v53b.user.id}`, { token: v53a.token });
+    check('v5.3 close friend add', r.data.closeFriend === true);
+    const closePost = await makePost(v53a.token, { caption: 'zzv53 close only', imageUrl: 'https://example.com/close.jpg', privacy: 'close' });
+    r = await req('GET', `/api/posts/${closePost.id}`, { token: v53b.token });
+    check('v5.3 close post visible to close friend', r.status === 200);
+    r = await req('GET', `/api/posts/${closePost.id}`, { token: v53c.token });
+    check('v5.3 close post hidden from others', r.status === 404);
+    // Hide like counts
+    await req('POST', `/api/posts/${v53post.id}/like`, { token: v53b.token });
+    r = await req('PATCH', '/api/me', { token: v53a.token, body: { hideLikeCounts: true } });
+    check('v5.3 hideLikeCounts saved', r.data.user.hideLikeCounts === true);
+    r = await req('GET', `/api/posts/${v53post.id}`, { token: v53b.token });
+    check('v5.3 likesCount hidden for others', r.data.post.likesCount === null);
+    r = await req('GET', `/api/posts/${v53post.id}`, { token: v53a.token });
+    check('v5.3 likesCount visible to owner', r.data.post.likesCount === 1);
+    await req('PATCH', '/api/me', { token: v53a.token, body: { hideLikeCounts: false } });
+    // Collections + drafts + scheduled
+    r = await req('POST', '/api/me/collections', { token: v53b.token, body: { name: 'Favourites zz' } });
+    const colId = r.data.collection.id;
+    check('v5.3 collection create', r.status === 201 && Boolean(colId));
+    r = await req('POST', `/api/me/collections/${colId}/posts/${v53post.id}`, { token: v53b.token });
+    check('v5.3 collection add post', r.status === 200);
+    r = await req('GET', `/api/me/collections/${colId}/posts`, { token: v53b.token });
+    check('v5.3 collection posts list', r.data.posts.some((x) => x.id === v53post.id));
+    r = await req('POST', '/api/me/drafts', { token: v53a.token, body: { caption: 'zzv53 draft caption' } });
+    const draftId = r.data.draft.id;
+    check('v5.3 draft create', r.status === 201 && Boolean(draftId));
+    r = await req('GET', '/api/me/drafts', { token: v53a.token });
+    check('v5.3 draft list', r.data.drafts.some((d) => d.id === draftId));
+    r = await req('DELETE', `/api/me/drafts/${draftId}`, { token: v53a.token });
+    check('v5.3 draft delete', r.status === 200);
+    const schedPost = await makePost(v53a.token, {
+      caption: 'zzv53 scheduled future', imageUrl: 'https://example.com/sched.jpg',
+      publishAt: new Date(Date.now() + 3600 * 1000).toISOString(),
+    });
+    r = await req('GET', `/api/posts/${schedPost.id}`, { token: v53b.token });
+    check('v5.3 scheduled post hidden before time', r.status === 404);
+    r = await req('GET', `/api/posts/${schedPost.id}`, { token: v53a.token });
+    check('v5.3 scheduled post visible to owner', r.status === 200 && Boolean(r.data.post.publishAt));
+    r = await req('GET', '/api/feed', { token: v53b.token });
+    check('v5.3 scheduled not in feed', !r.data.posts.some((x) => x.id === schedPost.id));
+    // Story like + reply
+    r = await req('POST', '/api/stories', { token: v53a.token, body: { imageUrl: 'https://example.com/story53.jpg', caption: 'zzv53 story' } });
+    const story53 = r.data.story;
+    check('v5.3 story create', r.status === 201 && Boolean(story53.id));
+    r = await req('POST', `/api/stories/${story53.id}/like`, { token: v53b.token });
+    check('v5.3 story like', r.data.liked === true && r.data.likesCount === 1);
+    r = await req('POST', `/api/stories/${story53.id}/reply`, { token: v53b.token, body: { text: 'nice story zz' } });
+    check('v5.3 story reply sends DM', r.status === 201 && r.data.message.text.includes('nice story zz'));
+    // Messages: reply, react, edit, voice, delete
+    r = await req('POST', '/api/messages', { token: v53a.token, body: { recipientId: v53b.user.id, text: 'zzv53 hello' } });
+    const msg53 = r.data.message;
+    r = await req('POST', '/api/messages', { token: v53b.token, body: { recipientId: v53a.user.id, text: 'zzv53 reply', replyToId: msg53.id } });
+    check('v5.3 message reply', r.status === 201 && r.data.message.replyToId === msg53.id);
+    const reply53 = r.data.message;
+    r = await req('POST', `/api/messages/item/${msg53.id}/react`, { token: v53b.token, body: { reaction: 'love' } });
+    check('v5.3 message react', r.status === 200 && r.data.reactions.some((x) => x.reaction === 'love'));
+    r = await req('PATCH', `/api/messages/item/${msg53.id}`, { token: v53b.token, body: { text: 'hacked' } });
+    check('v5.3 edit others message 403', r.status === 403);
+    r = await req('PATCH', `/api/messages/item/${msg53.id}`, { token: v53a.token, body: { text: 'zzv53 edited' } });
+    check('v5.3 message edit own', r.status === 200 && r.data.message.text === 'zzv53 edited' && Boolean(r.data.message.editedAt));
+    const voiceData = `data:audio/webm;base64,${Buffer.from('fake-voice-bytes-zz').toString('base64')}`;
+    r = await req('POST', '/api/messages', { token: v53a.token, body: { recipientId: v53b.user.id, text: '', audioUrl: voiceData, audioDuration: 3 } });
+    check('v5.3 voice message', r.status === 201 && r.data.message.audioUrl === voiceData && r.data.message.audioDuration === 3);
+    r = await req('DELETE', `/api/messages/item/${reply53.id}`, { token: v53b.token });
+    check('v5.3 message delete own', r.status === 200 && r.data.message.deleted === true && r.data.message.text === '');
+    r = await req('GET', `/api/messages/${v53a.user.id}`, { token: v53b.token });
+    check('v5.3 messages carry reactions + deleted', r.data.messages.some((m) => m.id === msg53.id && m.reactions.length === 1)
+      && r.data.messages.some((m) => m.id === reply53.id && m.deleted === true));
+
+
+
+    // ---- v5.3 extra: repost, poll, private, attachment, analytics, export, live ----
+    r = await req('POST', `/api/posts/${v53post.id}/repost`, { token: v53b.token, body: { caption: 'sharing this' } });
+    check('v5.3 repost', r.status === 201 && r.data.post.repostOf && r.data.post.repostOf.id === v53post.id);
+    r = await req('POST', '/api/posts', { token: v53a.token, body: { caption: 'Best?', imageUrl: 'https://example.com/poll.jpg', pollOptions: ['Tea', 'Coffee'] } });
+    check('v5.3 poll post', r.status === 201 && r.data.post.poll && r.data.post.poll.options.length === 2);
+    const pollPostId = r.data.post.id; const pollOpt = r.data.post.poll.options[0].id;
+    r = await req('POST', `/api/posts/${pollPostId}/poll-vote`, { token: v53b.token, body: { optionId: pollOpt } });
+    check('v5.3 poll vote', r.status === 200 && r.data.poll.totalVotes === 1 && r.data.poll.myVote === pollOpt);
+    r = await req('POST', '/api/messages', { token: v53a.token, body: { recipientId: v53b.user.id, attachmentUrl: 'data:image/gif;base64,R0lGODlhAQABAAAAACw=', attachmentName: 'fun.gif', attachmentType: 'image/gif' } });
+    check('v5.3 chat gif attachment', r.status === 201 && r.data.message.attachmentName === 'fun.gif');
+    r = await req('GET', '/api/me/analytics', { token: v53a.token });
+    check('v5.3 creator analytics', r.status === 200 && r.data.totals.posts >= 1 && Array.isArray(r.data.topPosts));
+    r = await req('GET', '/api/me/memories', { token: v53a.token });
+    check('v5.3 memories', r.status === 200 && Array.isArray(r.data.posts));
+    r = await req('GET', '/api/me/export', { token: v53a.token });
+    check('v5.3 data export', r.status === 200 && Boolean(r.data.profile) && Array.isArray(r.data.posts));
+    r = await req('GET', '/api/live', { token: v53a.token });
+    check('v5.3 live list', r.status === 200 && Array.isArray(r.data.live));
+    r = await req('GET', '/api/reels?tab=following', { token: v53b.token });
+    check('v5.3 reels following tab', r.status === 200 && Array.isArray(r.data.posts));
+    const v53d = await registerUser('zzv53d');
+    await req('PATCH', '/api/me', { token: v53d.token, body: { isPrivate: true } });
+    const privAcctPost = await makePost(v53d.token, { caption: 'zz private', imageUrl: 'https://example.com/priv.jpg' });
+    r = await req('GET', `/api/posts/${privAcctPost.id}`, { token: v53a.token });
+    check('v5.3 private post hidden', r.status === 404);
+    r = await req('POST', `/api/users/${v53d.user.id}/follow`, { token: v53a.token });
+    check('v5.3 follow private = request', r.data.requested === true && r.data.following === false);
+    r = await req('GET', '/api/me/follow-requests', { token: v53d.token });
+    check('v5.3 follow request listed', r.data.requests.length === 1);
+    r = await req('POST', `/api/me/follow-requests/${v53a.user.id}/approve`, { token: v53d.token });
+    check('v5.3 follow request approve', r.status === 200);
+    r = await req('GET', `/api/posts/${privAcctPost.id}`, { token: v53a.token });
+    check('v5.3 approved sees private post', r.status === 200);
+    r = await req('DELETE', '/api/me', { token: v53d.token, body: { password: 'wrong-pass' } });
+    check('v5.3 delete account wrong password', r.status === 403);
 
     console.log(`\n[smoke] ALL ${passed} CHECKS PASSED`);
   } finally {
