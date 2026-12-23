@@ -1086,10 +1086,11 @@ const WEB_CSS = `
     .gallery { grid-template-columns:repeat(2,minmax(0,1fr)); }
     .foot-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
     .fan { padding-top:48px; }
-    .fan-card { height:262px; padding:20px 17px; margin:0 -18px; }
-    .fan-3 { height:286px; }
+    .fan-card { height:272px; padding:20px 17px; margin:0 -18px; }
+    .fan-3 { height:296px; }
     .fan-card h3 { font-size:21px; }
     .fan-card p { font-size:13.5px; }
+    .fan-card .ghost-mark { width:42px; height:42px; right:12px; bottom:12px; border-radius:12px; }
   }
   @media (max-width: 560px) {
     .lp-hero { padding:40px 0 8px; }
@@ -1098,7 +1099,7 @@ const WEB_CSS = `
     .lp-hero .lead { font-size:18.5px; }
     .lp-badge { font-size:13.5px; padding:8px 15px; }
     .fan { flex-wrap:wrap; gap:14px; padding:40px 0 0; }
-    .fan-card { flex:1 1 42%; height:auto; min-height:196px; margin:0; transform:none !important; }
+    .fan-card { flex:1 1 42%; height:auto; min-height:196px; margin:0; padding-bottom:66px; transform:none !important; }
     .fan-3 { flex-basis:100%; min-height:180px; }
     .fan-card:hover { transform:translateY(-5px) !important; }
     .lp-section { padding:44px 0; }
