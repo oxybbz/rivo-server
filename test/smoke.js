@@ -396,9 +396,58 @@ async function main() {
     // Presence grace: Dave heartbeat (recently active, no socket) -> call rings, not offline
     r = await req('POST', '/api/presence/heartbeat', { token: dave.token });
     check('presence heartbeat ok', r.status === 200 && r.data.ok === true && r.data.graceMs === 300000);
+
+    // Closed-app ringing: Dave has NO socket, only the native
+    // long-poll. Bob invites -> Dave's pending poll gets 'incoming'.
+    const pendingPromise = req('GET', '/api/calls/pending?wait=5', { token: dave.token });
+    await new Promise((resolve) => setTimeout(resolve, 150));
     ackRes = await emitAck(bobSocket, 'call:invite', { toUserId: dave.user.id, kind: 'voice' });
     check('recently-active user call rings (grace, not offline)', ackRes.ok === true && Boolean(ackRes.callId));
-    if (ackRes.callId) await emitAck(bobSocket, 'call:end', { callId: ackRes.callId });
+    const pendingRes = await pendingPromise;
+    const incomingEvt = pendingRes.data.events && pendingRes.data.events[0];
+    check('closed-app long-poll receives incoming call event',
+      pendingRes.status === 200 && incomingEvt && incomingEvt.type === 'incoming'
+      && incomingEvt.callId === ackRes.callId && incomingEvt.kind === 'voice'
+      && incomingEvt.from && incomingEvt.from.username === 'bob');
+    // Native ack/reject auth: only the callee may reject.
+    r = await req('POST', `/api/calls/${ackRes.callId}/ack`, { token: dave.token, body: {} });
+    check('callee native ack ok', r.status === 200 && r.data.state === 'ringing');
+    r = await req('POST', `/api/calls/${ackRes.callId}/ack`, { token: alice.token, body: {} });
+    check('third-party native ack forbidden', r.status === 403);
+    r = await req('POST', `/api/calls/${ackRes.callId}/reject`, { token: alice.token, body: {} });
+    check('third-party native reject forbidden', r.status === 403);
+    r = await req('POST', `/api/calls/${ackRes.callId}/reject`, { token: bob.token, body: {} });
+    check('caller native reject forbidden (must cancel instead)', r.status === 403);
+    // Caller cancels -> Dave's next poll gets 'cancel' so ringing stops.
+    const cancelPromise = req('GET', '/api/calls/pending?wait=5', { token: dave.token });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await emitAck(bobSocket, 'call:end', { callId: ackRes.callId });
+    const cancelRes = await cancelPromise;
+    const cancelEvt = cancelRes.data.events && cancelRes.data.events[0];
+    check('caller cancel queues cancel event for callee device',
+      cancelEvt && cancelEvt.type === 'cancel' && cancelEvt.callId === ackRes.callId
+      && cancelEvt.reason === 'cancelled');
+
+    // Native Decline button: Bob invites Dave (still no socket),
+    // Dave rejects over HTTP, Bob gets call:rejected.
+    ackRes = await emitAck(bobSocket, 'call:invite', { toUserId: dave.user.id, kind: 'video' });
+    check('second closed-app invite rings', ackRes.ok === true && Boolean(ackRes.callId));
+    r = await req('GET', '/api/calls/pending?wait=0', { token: dave.token });
+    check('queued incoming delivered on next poll',
+      r.data.events.length === 1 && r.data.events[0].type === 'incoming'
+      && r.data.events[0].callId === ackRes.callId && r.data.events[0].kind === 'video');
+    const nativeRejectedPromise = waitEvent(bobSocket, 'call:rejected');
+    r = await req('POST', `/api/calls/${ackRes.callId}/reject`, { token: dave.token, body: {} });
+    const nativeRejected = await nativeRejectedPromise;
+    check('native HTTP reject -> caller call:rejected',
+      r.status === 200 && r.data.state === 'rejected'
+      && nativeRejected.callId === ackRes.callId);
+    r = await req('GET', '/api/calls/pending?wait=0', { token: dave.token });
+    check('reject queues cancel for other callee devices',
+      r.data.events.length === 1 && r.data.events[0].type === 'cancel'
+      && r.data.events[0].reason === 'rejected');
+    r = await req('GET', '/api/calls/pending?wait=0', {});
+    check('pending poll requires auth', r.status === 401);
 
     // Invite: Alice -> Bob video, Bob gets call:incoming, Alice gets callId
     let callSignalingMs = null;
@@ -501,6 +550,31 @@ async function main() {
     const disconnectEnded = await disconnectEndedPromise;
     check('disconnect mid-call -> other party call:ended (disconnect)',
       disconnectEnded.callId === ackRes.callId && disconnectEnded.reason === 'disconnect');
+
+    // Callee socket drops WHILE RINGING (app UI closed): the call
+    // must keep ringing for the native notification, and the callee
+    // reconnecting (opening the app) re-receives call:incoming.
+    const ringingIncomingPromise = waitEvent(aliceSocket, 'call:incoming');
+    ackRes = await emitAck(daveSocket, 'call:invite', { toUserId: alice.user.id, kind: 'voice' });
+    const ringingIncoming = await ringingIncomingPromise;
+    check('dave invites alice for ringing-disconnect test',
+      ackRes.ok === true && ringingIncoming.callId === ackRes.callId);
+    let daveGotEnded = false;
+    daveSocket.once('call:ended', () => { daveGotEnded = true; });
+    aliceSocket.close();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    check('callee disconnect while ringing does not end the call', daveGotEnded === false);
+    const aliceSocket2 = ioClient(base, { auth: { token: alice.token }, transports: ['websocket'] });
+    const reIncomingPromise = waitEvent(aliceSocket2, 'call:incoming');
+    const reIncoming = await reIncomingPromise;
+    check('callee reconnect re-receives ringing call:incoming',
+      reIncoming.callId === ackRes.callId && reIncoming.from.username === 'dave');
+    const reRejectedPromise = waitEvent(daveSocket, 'call:rejected');
+    await emitAck(aliceSocket2, 'call:reject', { callId: ackRes.callId });
+    const reRejected = await reRejectedPromise;
+    check('reconnected callee can reject the ringing call',
+      reRejected.callId === ackRes.callId);
+    aliceSocket2.close();
 
     daveSocket.close();
     aliceSocket.close();
@@ -1656,10 +1730,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 38, name 5.5, apkUrl GitHub release v5.5)',
-      r.status === 200 && r.data.latestVersionCode === 38
-      && r.data.latestVersionName === '5.5'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v5.5/rivo.apk'
+    check('app-version defaults (code 40, name 5.7, apkUrl GitHub release v5.7)',
+      r.status === 200 && r.data.latestVersionCode === 40
+      && r.data.latestVersionName === '5.7'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v5.7/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price $0.99 USD, not verified, no pending',
@@ -1950,7 +2024,7 @@ async function main() {
       && !pageHtml.includes('band-blue')
       && !/#22d3ee|#a78bfa|#fb7185|#f43f5e|#7c3aed|#db2777|#ea580c|#f59e0b/i.test(pageHtml)
       && !pageHtml.includes('255,122,89') && !pageHtml.includes('124,58,237')
-      && pageHtml.includes('#1d9bf0')); // blue-tick badge itself stays blue
+      && pageHtml.includes('#079df5')); // blue-tick badge itself stays blue
     check('landing light/dark: dark default, nav toggle, pre-paint site.js in head, CSP self only',
       pageHtml.includes('<html lang="en" data-theme="dark">')
       && pageHtml.includes('data-theme-toggle')
