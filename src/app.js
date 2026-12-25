@@ -59,9 +59,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 38,
-  latestVersionName: '5.5',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v5.5/rivo.apk',
+  latestVersionCode: 40,
+  latestVersionName: '5.7',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v5.7/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
   maintenanceMode: false,
@@ -1456,7 +1456,7 @@ const WEB_ICONS = {
   call: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.13.96.36 1.9.7 2.8a2 2 0 0 1-.45 2.1L8.1 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.45c.9.34 1.84.57 2.8.7A2 2 0 0 1 22 16.9z"/></svg>',
   music: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>',
   shield: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>',
-  tick: '<svg width="24" height="24" viewBox="0 0 24 24" aria-label="Verified" role="img"><path fill="#1d9bf0" d="M12 1.7l2.5 2 3.2-.3 1 3 3 1.2-1.2 3 1.2 3-3 1.2-1 3-3.2-.3-2.5 2-2.5-2-3.2.3-1-3-3-1.2L3.5 9.7l-1.2-3 3-1.2 1-3 3.2.3z"/><path fill="#fff" d="M10.6 15.6l-3-3 1.4-1.4 1.6 1.6 4.4-4.4 1.4 1.4z"/></svg>',
+  tick: '<svg width="24" height="24" viewBox="0 0 24 24" aria-label="Verified" role="img"><path fill="#079df5" d="M12.0 0.8C12.4 0.8 12.9 1.5 13.3 1.8C13.7 2.2 14.0 2.9 14.4 3.0C14.8 3.1 15.4 2.6 15.9 2.5C16.5 2.4 17.2 2.1 17.6 2.3C18.0 2.5 18.1 3.3 18.2 3.9C18.4 4.4 18.3 5.1 18.6 5.4C18.9 5.7 19.6 5.6 20.1 5.8C20.7 5.9 21.5 6.0 21.7 6.4C21.9 6.8 21.6 7.5 21.5 8.1C21.4 8.6 20.9 9.2 21.0 9.6C21.1 10.0 21.8 10.3 22.2 10.7C22.5 11.1 23.2 11.6 23.2 12.0C23.2 12.4 22.5 12.9 22.2 13.3C21.8 13.7 21.1 14.0 21.0 14.4C20.9 14.8 21.4 15.4 21.5 15.9C21.6 16.5 21.9 17.2 21.7 17.6C21.5 18.0 20.7 18.1 20.1 18.2C19.6 18.4 18.9 18.3 18.6 18.6C18.3 18.9 18.4 19.6 18.2 20.1C18.1 20.7 18.0 21.5 17.6 21.7C17.2 21.9 16.5 21.6 15.9 21.5C15.4 21.4 14.8 20.9 14.4 21.0C14.0 21.1 13.7 21.8 13.3 22.2C12.9 22.5 12.4 23.2 12.0 23.2C11.6 23.2 11.1 22.5 10.7 22.2C10.3 21.8 10.0 21.1 9.6 21.0C9.2 20.9 8.6 21.4 8.1 21.5C7.5 21.6 6.8 21.9 6.4 21.7C6.0 21.5 5.9 20.7 5.8 20.1C5.6 19.6 5.7 18.9 5.4 18.6C5.1 18.3 4.4 18.4 3.9 18.2C3.3 18.1 2.5 18.0 2.3 17.6C2.1 17.2 2.4 16.5 2.5 15.9C2.6 15.4 3.1 14.8 3.0 14.4C2.9 14.0 2.2 13.7 1.8 13.3C1.5 12.9 0.8 12.4 0.8 12.0C0.8 11.6 1.5 11.1 1.8 10.7C2.2 10.3 2.9 10.0 3.0 9.6C3.1 9.2 2.6 8.6 2.5 8.1C2.4 7.5 2.1 6.8 2.3 6.4C2.5 6.0 3.3 5.9 3.9 5.8C4.4 5.6 5.1 5.7 5.4 5.4C5.7 5.1 5.6 4.4 5.8 3.9C5.9 3.3 6.0 2.5 6.4 2.3C6.8 2.1 7.5 2.4 8.1 2.5C8.6 2.6 9.2 3.1 9.6 3.0C10.0 2.9 10.3 2.2 10.7 1.8C11.1 1.5 11.6 0.8 12.0 0.8Z"/><path d="m8.1 12.5 2.7 2.7 5.1-5.5" fill="none" stroke="#fff" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
 
 function landingPage(settings) {
@@ -2921,6 +2921,66 @@ async function createApp(options = {}) {
     activeCalls.delete(call.callId);
     if (activeCallByUser.get(call.callerId) === call.callId) activeCallByUser.delete(call.callerId);
     if (activeCallByUser.get(call.calleeId) === call.callId) activeCallByUser.delete(call.calleeId);
+  }
+
+  // Native incoming-call delivery for a closed/background app. The
+  // Android foreground PresenceService long-polls these per-user
+  // events (no Firebase/FCM): 'incoming' rings a full-screen call
+  // notification, 'cancel' stops it when the caller hangs up, the
+  // ring times out, or the call is accepted/rejected elsewhere.
+  // Events are in-memory like activeCalls and expire quickly; a
+  // server restart mid-ring loses them just as it loses the call.
+  const pendingCallEvents = new Map(); // userId -> [event]
+  const pendingCallWaiters = new Map(); // userId -> Set<waiter>
+  function pruneCallEvents(userId) {
+    const now = Date.now();
+    const list = (pendingCallEvents.get(Number(userId)) || [])
+      .filter((e) => e.expiresAt > now);
+    if (list.length) pendingCallEvents.set(Number(userId), list);
+    else pendingCallEvents.delete(Number(userId));
+    return list;
+  }
+  function queueCallEvent(userId, event) {
+    const uid = Number(userId);
+    const full = {
+      ...event,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + (event.type === 'incoming' ? 50000 : 60000),
+    };
+    const waiters = pendingCallWaiters.get(uid);
+    if (waiters && waiters.size) {
+      // Deliver to every device currently long-polling; do not also
+      // queue it, or the next poll would ring the same call again.
+      pendingCallWaiters.delete(uid);
+      for (const waiter of waiters) waiter.finish([full]);
+      return full;
+    }
+    const list = pruneCallEvents(uid);
+    // A cancel supersedes a still-queued incoming for the same call.
+    const kept = full.type === 'cancel'
+      ? list.filter((e) => !(e.type === 'incoming' && e.callId === full.callId))
+      : list;
+    kept.push(full);
+    pendingCallEvents.set(uid, kept.slice(-20));
+    return full;
+  }
+  function queueIncomingCallEvent(call) {
+    return queueCallEvent(call.calleeId, {
+      type: 'incoming',
+      callId: call.callId,
+      kind: call.kind,
+      from: call.callerInfo,
+      fromUserId: call.callerId,
+      callerId: call.callerId,
+      calleeId: call.calleeId,
+      ringTimeoutMs: Number(options.ringTimeoutMs || 45000),
+    });
+  }
+  function queueCallCancel(userId, call, reason) {
+    return queueCallEvent(userId, {
+      type: 'cancel', callId: call.callId, kind: call.kind, reason,
+      callerId: call.callerId, calleeId: call.calleeId,
+    });
   }
 
   const authLimiter = rateLimit({
@@ -5870,6 +5930,76 @@ async function createApp(options = {}) {
   }
 
   app.post('/api/presence/heartbeat', auth, wrap(async (req, res) => { touchPresence(req.userId, true); return res.json({ ok: true, online: true, graceMs: PRESENCE_GRACE_MS }); }));
+
+  // Long-poll for native call events (closed-app ringing). The poll
+  // itself is a presence heartbeat: a device holding this request is
+  // reachable, so callers ring instead of hearing "offline".
+  app.get('/api/calls/pending', auth, (req, res) => {
+    touchPresence(req.userId, true);
+    res.set('Cache-Control', 'no-store');
+    const queued = pruneCallEvents(req.userId);
+    if (queued.length) {
+      pendingCallEvents.delete(Number(req.userId));
+      return res.json({ ok: true, events: queued });
+    }
+    const waitSec = Math.min(25, Math.max(0, Number(req.query.wait ?? 25) || 0));
+    if (!waitSec) return res.json({ ok: true, events: [] });
+    const uid = Number(req.userId);
+    const waiter = { done: false, timer: null, finish: null };
+    waiter.finish = (events) => {
+      if (waiter.done) return;
+      waiter.done = true;
+      if (waiter.timer) clearTimeout(waiter.timer);
+      const set = pendingCallWaiters.get(uid);
+      if (set) { set.delete(waiter); if (!set.size) pendingCallWaiters.delete(uid); }
+      if (!res.writableEnded) res.json({ ok: true, events });
+    };
+    waiter.timer = setTimeout(() => waiter.finish([]), waitSec * 1000);
+    if (typeof waiter.timer.unref === 'function') waiter.timer.unref();
+    if (!pendingCallWaiters.has(uid)) pendingCallWaiters.set(uid, new Set());
+    pendingCallWaiters.get(uid).add(waiter);
+    req.on('close', () => {
+      if (waiter.done) return;
+      waiter.done = true;
+      if (waiter.timer) clearTimeout(waiter.timer);
+      const set = pendingCallWaiters.get(uid);
+      if (set) { set.delete(waiter); if (!set.size) pendingCallWaiters.delete(uid); }
+    });
+    return undefined;
+  });
+
+  // Native Decline button: only the callee, only while ringing.
+  app.post('/api/calls/:callId/reject', auth, wrap(async (req, res) => {
+    const call = activeCalls.get(String(req.params.callId || ''));
+    if (!call) return fail(res, 404, 'CALL_NOT_FOUND', 'Call not found or already ended');
+    if (Number(req.userId) !== call.calleeId) {
+      return fail(res, 403, 'FORBIDDEN', 'Only the person being called can reject');
+    }
+    if (call.state !== 'ringing') {
+      return fail(res, 409, 'VALIDATION', 'Call is not ringing');
+    }
+    cleanupCall(call);
+    io.to(`user:${call.callerId}`).emit('call:rejected', callPayload(call, req.userId));
+    // Stop any in-app incoming UI / other-device ringing for callee.
+    io.to(`user:${call.calleeId}`).emit(
+      'call:ended', callPayload(call, req.userId, { reason: 'rejected' })
+    );
+    queueCallCancel(call.calleeId, call, 'rejected');
+    await updateCallRow(call, 'rejected', true);
+    return res.json({ ok: true, callId: call.callId, state: 'rejected' });
+  }));
+
+  // Native ack (notification shown / opened): participant-only no-op
+  // that also refreshes presence while the app is coming up.
+  app.post('/api/calls/:callId/ack', auth, wrap(async (req, res) => {
+    const call = activeCalls.get(String(req.params.callId || ''));
+    if (!call) return fail(res, 404, 'CALL_NOT_FOUND', 'Call not found or already ended');
+    if (Number(req.userId) !== call.callerId && Number(req.userId) !== call.calleeId) {
+      return fail(res, 403, 'FORBIDDEN', 'You are not a participant in this call');
+    }
+    touchPresence(req.userId, true);
+    return res.json({ ok: true, callId: call.callId, state: call.state });
+  }));
   app.get('/api/app-version', wrap(async (req, res) => {
     const settings = await getSettings();
     return res.json({
@@ -7462,6 +7592,21 @@ async function createApp(options = {}) {
     onlineSockets.get(userId).add(socket.id);
     touchPresence(userId, true);
     socket.on('presence:heartbeat', () => touchPresence(userId, true));
+    // Closed-app accept flow: the callee opens the app from the call
+    // notification and only then gets a socket. Re-deliver the still
+    // ringing invite so the in-app incoming UI (and accept) works.
+    {
+      const ringingId = activeCallByUser.get(userId);
+      const ringing = ringingId ? activeCalls.get(ringingId) : null;
+      if (ringing && ringing.state === 'ringing' && ringing.calleeId === userId) {
+        socket.emit('call:incoming', {
+          callId: ringing.callId,
+          from: ringing.callerInfo,
+          fromUserId: ringing.callerId,
+          kind: ringing.kind,
+        });
+      }
+    }
     if (socket.data.sessionId) {
       if (!socketsBySession.has(socket.data.sessionId)) {
         socketsBySession.set(socket.data.sessionId, new Set());
@@ -7672,6 +7817,7 @@ async function createApp(options = {}) {
           io.to(`user:${toUserId}`).emit(
             'call:ended', callPayload(call, userId, { reason: 'timeout' })
           );
+          queueCallCancel(toUserId, call, 'timeout');
           await updateCallRow(call, 'missed', true);
         }, ringTimeoutMs);
         if (typeof call.ringTimer.unref === 'function') call.ringTimer.unref();
@@ -7682,6 +7828,10 @@ async function createApp(options = {}) {
           fromUserId: userId,
           kind,
         });
+        // Also wake the native foreground service: if the app UI is
+        // closed/background this rings the call notification; if it
+        // is foreground the service forwards it and JS dedupes.
+        queueIncomingCallEvent(call);
         // Tell the caller the server-generated callId (also in the ack),
         // which it needs for call:signal / call:end.
         socket.emit('call:ringing', { callId, toUserId, kind, state: 'ringing' });
@@ -7706,6 +7856,7 @@ async function createApp(options = {}) {
       }
       call.state = 'accepted';
       call.acceptedAt = new Date().toISOString();
+      queueCallCancel(call.calleeId, call, 'accepted');
       io.to(`user:${call.callerId}`).emit('call:accepted', callPayload(call, userId));
       await updateCallRow(call, 'accepted');
       if (typeof ack === 'function') ack({ ok: true, callId: call.callId, state: 'accepted' });
@@ -7723,6 +7874,7 @@ async function createApp(options = {}) {
         return;
       }
       cleanupCall(call);
+      queueCallCancel(call.calleeId, call, 'rejected');
       io.to(`user:${call.callerId}`).emit('call:rejected', callPayload(call, userId));
       await updateCallRow(call, 'rejected', true);
       if (typeof ack === 'function') ack({ ok: true, callId: call.callId, state: 'rejected' });
@@ -7734,6 +7886,7 @@ async function createApp(options = {}) {
       const otherId = userId === call.callerId ? call.calleeId : call.callerId;
       const wasRinging = call.state === 'ringing';
       cleanupCall(call);
+      queueCallCancel(otherId, call, wasRinging ? 'cancelled' : 'ended');
       io.to(`user:${otherId}`).emit(
         'call:ended',
         callPayload(call, userId, { reason: wasRinging ? 'cancelled' : 'ended' })
@@ -7848,9 +8001,18 @@ async function createApp(options = {}) {
       const callId = activeCallByUser.get(userId);
       const call = callId ? activeCalls.get(callId) : null;
       if (!call) return;
+      // Callee socket dropping while ringing usually means the app
+      // UI closed/backgrounded, not that they declined: keep the
+      // call ringing for the native notification + reconnect until
+      // caller cancel, native reject, accept, or the 45s timeout.
+      if (call.state === 'ringing' && userId === call.calleeId) {
+        queueIncomingCallEvent(call);
+        return;
+      }
       const otherId = userId === call.callerId ? call.calleeId : call.callerId;
       const wasRinging = call.state === 'ringing';
       cleanupCall(call);
+      queueCallCancel(otherId, call, 'disconnect');
       await updateCallRow(call, wasRinging ? 'missed' : 'ended', true);
       io.to(`user:${otherId}`).emit(
         'call:ended',
