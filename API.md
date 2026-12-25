@@ -289,9 +289,12 @@ Body: `{ "text": "1-1000 chars" }` → `201 { "comment": {...} }`
 
 ## Media (reel video upload / playback)
 
-Videos are stored in Postgres (BYTEA). **Decoded cap 12 MB** (**25 MB**
-for blue-tick subscribers) — compress on the device before uploading.
-See README for the storage warning.
+New uploads are stored in S3-compatible object storage when the
+`S3_*` env vars are set (proxied playback, Range supported; see
+README), otherwise — and on S3 failure — in Postgres (BYTEA), where
+all pre-S3 media also remains and keeps serving. **Decoded cap
+12 MB** (**25 MB** for blue-tick subscribers) — compress on the
+device before uploading.
 
 ### `POST /api/media` — auth
 Body:
@@ -421,9 +424,13 @@ Mark all read. `200 { "ok": true }`
 ## Voice/video calls (WebRTC signaling)
 
 Media is peer-to-peer WebRTC in the app; the server only relays signaling
-over Socket.io (events below) and records history. A call only rings a
-recipient who is currently connected — there is no push wake-up yet, so a
-closed app gets `call:offline` and the attempt is stored as a missed call.
+over Socket.io (events below) and records history. A call rings a recipient
+who is socket-connected OR recently active (presence heartbeat / native
+long-poll within the 5-minute grace): the Android foreground service
+long-polls `GET /api/calls/pending` and rings a call notification when the
+app UI is closed (no Firebase/FCM). A recipient with neither gets
+`call:offline` and the attempt is stored as a missed call. Unanswered
+rings time out server-side after 45s (`call:missed` to the caller).
 
 ### `GET /api/calls/ice-servers` — auth
 ICE servers for the app's `RTCPeerConnection`. Always includes STUN
@@ -439,6 +446,25 @@ networks — see README "Voice/video calls".
   ],
   "turnConfigured": false }
 ```
+
+### `GET /api/calls/pending?wait=25` — auth
+Native closed-app call delivery. Long-polls up to `wait` seconds (max 25)
+and returns `{ ok: true, events: [...] }` as soon as an event arrives.
+Events: `{ type: "incoming", callId, kind, from, fromUserId, callerId,
+calleeId, ringTimeoutMs, createdAt, expiresAt }` and
+`{ type: "cancel", callId, kind, reason, callerId, calleeId, ... }`
+(reason: `cancelled | timeout | rejected | accepted | ended |
+disconnect`) — cancel stops the ringing notification. The poll itself
+refreshes presence. Events are in-memory and expire in ~1 minute.
+
+### `POST /api/calls/:callId/reject` — auth
+Native Decline button. Callee only, while ringing; caller receives
+`call:rejected`. `403` for caller/third parties, `404` unknown/ended
+call, `409` not ringing.
+
+### `POST /api/calls/:callId/ack` — auth
+Participant-only acknowledgement (notification shown/opened); refreshes
+presence, changes no call state.
 
 ### `GET /api/calls?limit&offset` — auth
 Your call history, newest first. `status` is one of
@@ -493,11 +519,11 @@ calling across a block is refused with ack/`call:error` code
 the two participants can accept/reject/end/signal a call, and only the
 callee can accept/reject (the caller cancels with `call:end`).
 `call:signal` is relayed only to the other participant, while ringing or
-accepted, so either offer-first or accept-first flows work. If a user's
-last socket disconnects mid-call, the other party gets
-`call:ended` with `reason: "disconnect"` and the call is cleaned up.
-There is no server ring timeout — the app should time out and send
-`call:end`.
+accepted, so either offer-first or accept-first flows work. If the
+callee's socket drops while ringing, the call keeps ringing for the
+native notification and `call:incoming` is re-emitted when they
+reconnect; caller disconnect while ringing, or either side disconnecting
+an accepted call, ends it with `call:ended` reason `"disconnect"`.
 
 
 ## Music
@@ -672,7 +698,8 @@ default 30) and `?offset=`, and return `total`.
 **Panel:** `GET /admin` serves a self-contained admin web page (no
 external assets): log in with a Rivo admin account (email two-step is
 supported), then Dashboard / Users / Posts / Groups / Payments /
-Reports / Music / Settings / Announcement tabs. The token is kept in
+Reports / Music / Ads / Comments / Audit log / Settings /
+Announcement tabs (dashboard activity chart, online users, storage). The token is kept in
 `sessionStorage`; a non-admin login is rejected by the stats check.
 
 ### `GET /api/admin/stats` — admin
@@ -682,7 +709,21 @@ Reports / Music / Settings / Announcement tabs. The token is kept in
 bytes), "newUsersToday" (UTC day), "newUsers7d", "verifiedUsers",
 "pendingPayments", "openReports", "musicTracks" (library) } }`
 
-### `GET /api/admin/users?q=&limit=&offset=` — admin
+Stats also include `onlineNow`, `comments`, `likes`, `follows`,
+`calls`, `featuredPosts`, `storage` (video/image/music/avatar bytes),
+`payments` (pending/approved/rejected + `approvedRevenueUsd`),
+`reports`, `appVersion`, `maintenanceMode/Message`, uptime, DB mode.
+
+### `GET /api/admin/analytics?days=14` — admin
+Per-day (Asia/Dhaka, zero-filled, days 1–90) counts from the DB:
+`{ days, dates[], series: { users, posts, reels, messages,
+comments, reports, payments, likes } }`.
+
+### `GET /api/admin/online` — admin
+`{ onlineNow, users[] }` — live socket or seen in the last 5 minutes.
+
+### `GET /api/admin/users?q=&filter=&limit=&offset=` — admin
+`filter`: `all|online|verified|admin|banned`.
 Search matches name/username/email. Each user: `{ id, name, username,
 email, avatarUrl, createdAt, postsCount, followersCount (real +
 demo), realFollowersCount, demoFollowers, isAdmin
@@ -705,6 +746,36 @@ follower count added to the displayed follower total everywhere
 are created; the followers list shows real followers only, and
 normal users never see the demo portion separately. Returns
 `{ ok, user, demoFollowers, previousDemoFollowers, changedBy }`.
+
+### `POST /api/admin/users/:id/verified` — admin
+Body `{ "days": 30 }` grants/stacks blue tick; `days: 0` revokes the
+subscription (admins stay verified). Notifies the user on grant.
+
+### `POST /api/admin/users/:id/force-logout` — admin
+Revokes all tokens/sessions and drops sockets; password unchanged.
+
+### `POST /api/admin/posts/:id/feature` — admin
+Body `{ "featured": true|false }`. Featured posts sort first in
+followers' feeds and carry `featured: true` in post objects.
+`GET /api/admin/posts?featured=1&privacy=public` filters.
+
+### `GET /api/admin/comments?q=` / `DELETE /api/admin/comments/:id`
+Search (text/author) and remove comments.
+
+### `GET /api/admin/audit-log?q=` — admin
+Every successful admin mutation (incl. CSV exports) is recorded:
+`{ entries: [{ actorUsername, action, targetType, targetId, detail,
+createdAt }], total }`. Secrets/passwords are never logged.
+
+### `GET /api/admin/export/:kind.csv` — admin
+`kind`: `users|posts|payments|reports|comments`, max 5000 rows,
+formula-injection-guarded CSV download.
+
+**Maintenance mode:** settings `maintenanceMode` +
+`maintenanceMessage`. While on, non-admin API calls get
+`503 MAINTENANCE` with the message; login, `/api/app-version` and
+`/api/admin/*` stay reachable so the owner can turn it off.
+Announcement accepts optional `userId` to notify one user only.
 
 ### `POST /api/admin/users/:id/reset-password` — admin
 Generates a readable temporary password (e.g. `Rivo-K7QX2M`), revokes
