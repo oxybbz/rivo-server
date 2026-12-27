@@ -13,6 +13,7 @@ const jwt = require('jsonwebtoken');
 const { Server } = require('socket.io');
 const { createDb } = require('./db');
 const { createS3Client } = require('./s3');
+const aiWork = require('./ai-work');
 const { Readable } = require('stream');
 
 const USERNAME_RE = /^[a-z0-9_.]{3,30}$/;
@@ -66,6 +67,110 @@ const AI_MEMBERS = [
   { key: 'fiona', name: 'Fiona', username: 'fiona.ai', role: 'Manager', persona: 'tidy manager who tracks tasks, time and follow-ups' },
 ];
 const AI_BY_KEY = Object.fromEntries(AI_MEMBERS.map((m) => [m.key, m]));
+
+// Gemini key copied through dashboards sometimes arrives quoted or with
+// stray whitespace. Clean it without ever logging the value.
+function cleanGeminiKey(value) {
+  let key = String(value || '').trim();
+  if ((key.startsWith('"') && key.endsWith('"')) || (key.startsWith("'") && key.endsWith("'"))) {
+    key = key.slice(1, -1).trim();
+  }
+  return key.replace(/^Bearer\s+/i, '').replace(/\s+/g, '');
+}
+function geminiApiKey() {
+  return cleanGeminiKey(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.GEMINI_KEY || '');
+}
+function normalizeAiContents(history, latest) {
+  const turns = [];
+  for (const h of [...(history || []), { fromAi: false, text: latest }]) {
+    const text = String((h && h.text) || '').trim().slice(0, 2000);
+    if (!text) continue;
+    const role = h.fromAi ? 'model' : 'user';
+    if (!turns.length && role === 'model') continue; // Gemini history must start with user
+    const last = turns[turns.length - 1];
+    if (last && last.role === role) last.parts[0].text += `\n${text}`;
+    else turns.push({ role, parts: [{ text }] });
+  }
+  return turns.length ? turns : [{ role: 'user', parts: [{ text: 'হ্যালো' }] }];
+}
+function safeGeminiError(data, status, key) {
+  const e = (data && data.error) || {};
+  let detail = [e.status, e.code, e.message].filter(Boolean).join(' ');
+  if (key) detail = detail.split(key).join('[redacted]');
+  detail = detail.replace(/AIza[0-9A-Za-z_-]+/g, '[redacted]').slice(0, 240);
+  return `HTTP ${status}${detail ? ` ${detail}` : ''}`;
+}
+// Robust Gemini text call for AI members. The old call used only
+// gemini-2.5-flash-lite/flash with maxOutputTokens=500 and no
+// thinkingBudget: on 2.5 models thinking can consume the whole budget
+// and return 200 with no text (MAX_TOKENS), which users saw as the
+// generic Bengali "sorry" every time. Now: thinking off, larger budget,
+// more fallback models, retry transient errors, and if a model rejects
+// the structured payload (400) or returns empty, retry once with a
+// simple single-turn prompt. Errors are logged with model/status only.
+async function geminiAiReply({ key, modelEnv, system, history, latest, fetchImpl, sleep, logger, maxOutputTokens = 900, maxChars = 1900 } = {}) {
+  const apiKey = cleanGeminiKey(key);
+  if (!apiKey) return '';
+  const doFetch = fetchImpl || fetch;
+  const wait = sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const log = logger || console;
+  const models = [...new Set([
+    String(modelEnv || '').trim(),
+    'gemini-2.5-flash-lite', 'gemini-flash-lite-latest',
+    'gemini-2.5-flash', 'gemini-flash-latest',
+    'gemini-2.0-flash-lite', 'gemini-2.0-flash',
+  ].filter(Boolean))];
+  const structured = {
+    systemInstruction: { parts: [{ text: system }] },
+    contents: normalizeAiContents(history, latest),
+    generationConfig: { maxOutputTokens, temperature: 0.8, thinkingConfig: { thinkingBudget: 0 } },
+  };
+  const simple = {
+    contents: [{ role: 'user', parts: [{ text: `${system}\n\nUser: ${String(latest || '').slice(0, 2000)}` }] }],
+    generationConfig: { maxOutputTokens, temperature: 0.8 },
+  };
+  const deadline = Date.now() + 40000;
+  let lastErr = null;
+  for (const model of models) {
+    let payload = structured;
+    let simplified = false;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (Date.now() > deadline) break;
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 12000);
+        const r = await doFetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+          {
+            method: 'POST', signal: ctrl.signal,
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+            body: JSON.stringify(payload),
+          }
+        ).finally(() => clearTimeout(timer));
+        const data = await r.json().catch(() => null);
+        if (r.ok) {
+          const cand = ((data && data.candidates) || [])[0] || {};
+          const text = ((cand.content || {}).parts || []).map((part) => part.text || '').join('').trim();
+          if (text) return text.slice(0, maxChars);
+          lastErr = new Error(`${model} empty reply${cand.finishReason ? ` (${cand.finishReason})` : ''}`);
+          if (!simplified) { payload = simple; simplified = true; continue; }
+          break;
+        }
+        lastErr = new Error(`${model} ${safeGeminiError(data, r.status, apiKey)}`);
+        if (r.status === 400 && !simplified) { payload = simple; simplified = true; continue; }
+        if ([429, 500, 502, 503, 504].includes(r.status) && attempt === 0) { await wait(700); continue; }
+        break; // 401/403/404 etc: next model / final log
+      } catch (err) {
+        lastErr = new Error(`${model} ${err && err.name === 'AbortError' ? 'timeout' : 'network error'}`);
+        if (attempt === 0) { await wait(500); continue; }
+        break;
+      }
+    }
+  }
+  if (lastErr) log.warn('[rivo] AI reply failed:', lastErr.message);
+  return '';
+}
+
 // Admin-editable settings (settings table) and their defaults, used
 // until an admin saves a value from the panel.
 const SETTINGS_DEFAULTS = {
@@ -2960,7 +3065,7 @@ async function createApp(options = {}) {
 
   // ---------- AI members ----------
   function aiConfigured() {
-    return Boolean(options.aiResponder || (process.env.GEMINI_API_KEY || '').trim());
+    return Boolean(options.aiResponder || geminiApiKey());
   }
   async function isMutedBy(userId, targetId) {
     const { rows } = await query(
@@ -3009,12 +3114,12 @@ async function createApp(options = {}) {
     aiCooldown.set(key, now);
     return true;
   }
-  async function aiGenerate(member, history, latest) {
+  async function aiGenerate(member, history, latest, opts = {}) {
     if (options.aiResponder) {
       const out = await options.aiResponder({ member, history, latest });
-      return String(out || '').trim().slice(0, 1900);
+      return String(out || '').trim().slice(0, opts.maxChars || 1900);
     }
-    const key = (process.env.GEMINI_API_KEY || '').trim();
+    const key = geminiApiKey();
     if (!key) {
       return `আমি ${member.name}, Rivo-র AI member। এখন আমার Gemini brain server-এ বসানো নেই, তাই ঠিকমতো উত্তর দিতে পারছি না। বসানো হলেই বাংলায় কথা বলব।`;
     }
@@ -3023,44 +3128,135 @@ async function createApp(options = {}) {
       'You are NOT a human. Never claim to be human, never claim real feelings or a real life.',
       'DEFAULT LANGUAGE IS BANGLA: reply in Bengali script. Roman Bengali or short/unclear messages also get Bengali script replies. Reply in English only when the user clearly writes full English sentences or asks for English.',
       'Use neutral greetings only. Keep replies short and helpful (1-4 sentences unless asked for more).',
-      'You can chat and comment inside Rivo only. You cannot publish, send, pay, delete, upload or change anything outside this chat. If asked to do an external action, prepare the draft/plan and ask the user to approve and do it themselves; never claim it is done.',
+      'Inside Rivo DM you CAN do work: generate images, files, website HTML/ZIP, plans, web research with sources, translate, summarize, YouTube packs and post drafts. Same-day preview for website/file/design work; never say 3 days for a simple website.',
+      'Publish/send/pay/delete outside this chat always needs the user approval first. Post drafts stay drafts until the user approves.',
       'Never ask for passwords, OTPs, codes or payment details.',
     ].join('\n');
-    const contents = [
-      ...history.map((h) => ({ role: h.fromAi ? 'model' : 'user', parts: [{ text: h.text }] })),
-      { role: 'user', parts: [{ text: latest }] },
-    ];
-    const models = [...new Set([
-      'gemini-2.5-flash-lite', process.env.GEMINI_MODEL || 'gemini-2.5-flash', 'gemini-2.5-flash',
-    ])];
-    let lastErr = null;
-    for (const model of models) {
-      try {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 25000);
-        const r = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-          {
-            method: 'POST',
-            signal: ctrl.signal,
-            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-            body: JSON.stringify({
-              systemInstruction: { parts: [{ text: system }] },
-              contents,
-              generationConfig: { maxOutputTokens: 500, temperature: 0.8 },
-            }),
-          }
-        ).finally(() => clearTimeout(timer));
-        if (!r.ok) { lastErr = new Error(`Gemini ${r.status}`); continue; }
-        const data = await r.json();
-        const text = (((data.candidates || [])[0] || {}).content || {}).parts
-          ?.map((part) => part.text || '').join('').trim();
-        if (text) return text.slice(0, 1900);
-        lastErr = new Error('Gemini empty reply');
-      } catch (err) { lastErr = err; }
+    const text = await geminiAiReply({
+      key, modelEnv: process.env.GEMINI_MODEL, system, history, latest,
+      fetchImpl: options.aiFetch,
+      maxOutputTokens: opts.maxOutputTokens || 900, maxChars: opts.maxChars || 1900,
+    });
+    return text || 'দুঃখিত, এখন উত্তর দিতে পারছি না। একটু পরে আবার message করো।';
+  }
+
+  function aiDataUrl(buffer, mime) {
+    return `data:${mime};base64,${Buffer.from(buffer).toString('base64')}`;
+  }
+  async function aiSendFile(aiRow, userId, text, filename, mime, content) {
+    const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+    await sendMessage(aiRow.id, userId, text.slice(0, 1900), {
+      attachmentUrl: aiDataUrl(buf, mime), attachmentName: filename, attachmentType: mime,
+    });
+  }
+  // AI-member work in DM: image/file/website/plan/research/translate/
+  // summary/youtube/post-draft. Returns true when handled.
+  async function aiWorkReply(aiRow, userId, member, history, latestText) {
+    const intent = aiWork.parseAiWorkIntent(latestText);
+    if (!intent) return false;
+    const args = (intent.args || latestText).slice(0, 1800);
+    const bn = !/^[ -~]+$/.test(latestText) || /\b(banau|banao|dau|dao|koro|chobi|tumi|ki)\b/i.test(latestText);
+    if (intent.kind === 'help') {
+      await sendMessage(aiRow.id, userId, aiWork.AI_WORK_HELP);
+      return true;
     }
-    console.warn('[rivo] AI reply failed:', lastErr && lastErr.message);
-    return 'দুঃখিত, এখন উত্তর দিতে পারছি না। একটু পরে আবার message করো।';
+    if (intent.kind === 'approve-post') {
+      const draftMsg = [...history].reverse().find((h) => h.fromAi && /Post draft:/.test(h.text));
+      if (!draftMsg) {
+        await sendMessage(aiRow.id, userId, 'আগে একটা post draft বানাই, তারপর approve করলে publish করব। যেমন: “post caption বানাও Rivo launch”।');
+        return true;
+      }
+      const caption = draftMsg.text.split('Post draft:')[1]
+        .split(/\n\s*Approve/i)[0].trim().slice(0, 1000);
+      const { rows } = await query(
+        `INSERT INTO posts (user_id, caption, media_type, privacy) VALUES ($1, $2, 'image', 'public') RETURNING id`,
+        [aiRow.id, caption]
+      );
+      await sendMessage(aiRow.id, userId,
+        `✅ Approve পেয়েছি, post publish হয়েছে (AI member হিসেবে)। Post ID: ${rows[0].id}`);
+      return true;
+    }
+    if (intent.kind === 'image') {
+      const prompt = args.replace(/^!(image|pic|photo|chobi)\s*/i, '').trim() || 'a cute cat, digital art';
+      await sendMessage(aiRow.id, userId, `🎨 ছবি বানাচ্ছি: ${prompt.slice(0, 200)}`);
+      const img = await aiWork.generateAiImage(prompt, options.aiImageFetch || fetch, options.aiSleep);
+      if (!img) {
+        await sendMessage(aiRow.id, userId,
+          `দুঃখিত, free image route এখন ছবি দিতে পারল না। একটু পরে আবার বলো। Prompt: ${prompt.slice(0, 300)}`);
+        return true;
+      }
+      await aiSendFile(aiRow, userId, `🎨 হয়ে গেছে! ${prompt.slice(0, 200)}`,
+        `rivo-ai-image.${img.ext}`, img.mime, img.buffer);
+      return true;
+    }
+    if (intent.kind === 'website' || intent.kind === 'file') {
+      const spec = intent.kind === 'website'
+        ? { filename: 'index.html', ext: 'html' } : aiWork.parseFileRequest(args);
+      await sendMessage(aiRow.id, userId, intent.kind === 'website'
+        ? '🌐 Website বানাচ্ছি — আজই preview, ৩ দিন লাগবে না।'
+        : `📄 ${spec.filename} বানাচ্ছি।`);
+      const raw = await aiGenerate(member, [], [
+        `Create a complete ${spec.filename} file for this request: ${args}`,
+        intent.kind === 'website'
+          ? 'Single self-contained HTML file, inline CSS/JS, responsive, pretty modern design, no external assets, no fake testimonials/stats.'
+          : 'Complete working file content only.',
+        'Output ONLY the file content, no explanation, no markdown fence.',
+      ].join('\n'), { maxChars: 60000, maxOutputTokens: 6000 });
+      let content = aiWork.stripCodeFence(raw);
+      if (!content || /Gemini brain|দুঃখিত, এখন উত্তর/.test(content)) {
+        content = aiWork.fallbackFile(spec.ext, args);
+      }
+      await aiSendFile(aiRow, userId,
+        intent.kind === 'website' ? '🌐 index.html ready — browser-এ খুললেই preview দেখবে। Publish করতে তোমার approve লাগবে।'
+          : `📄 ${spec.filename} ready।`,
+        spec.filename, aiWork.FILE_TYPES[spec.ext] || 'text/plain', content);
+      if (intent.kind === 'website') {
+        const zip = aiWork.makeZip([
+          { name: 'index.html', data: content },
+          { name: 'README.md', data: `# Website preview\n\nRequest: ${args}\n\nOpen index.html in a browser. Publish only after owner approval.\n` },
+        ]);
+        await aiSendFile(aiRow, userId, '📦 website.zip-ও দিলাম।', 'website.zip', 'application/zip', zip);
+      }
+      return true;
+    }
+    if (intent.kind === 'research') {
+      const topic = args.replace(/^!(research|search)\s*/i, '')
+        .replace(/\b(research|search the web|google kore|khuje dau|khujo)\b/gi, '').trim() || args;
+      const results = await aiWork.webSearch(topic, options.aiSearchFetch || fetch);
+      if (!results.length) {
+        await sendMessage(aiRow.id, userId, `🔎 “${topic.slice(0, 120)}” নিয়ে web search-এ এখন result পেলাম না। আরেকভাবে লিখে বলো।`);
+        return true;
+      }
+      const sources = results.map((r, i) => `[${i + 1}] ${r.title}\n${r.snippet}\n${r.url}`).join('\n\n');
+      const body = await aiGenerate(member, [],
+        `Summarize this web research about "${topic}" using ONLY these sources, cite [1][2]. ${bn ? 'Bangla script.' : 'English.'} Max 900 characters.\n${sources}`,
+        { maxChars: 1200 });
+      const summary = body && !/Gemini brain|দুঃখিত, এখন উত্তর/.test(body)
+        ? body : results.map((r, i) => `[${i + 1}] ${r.title} — ${r.snippet}`).join('\n');
+      await sendMessage(aiRow.id, userId,
+        `🔎 Research: ${topic.slice(0, 120)}\n${summary}\n\nSources:\n${results.map((r, i) => `[${i + 1}] ${r.url}`).join('\n')}`.slice(0, 1900));
+      return true;
+    }
+    const prompts = {
+      plan: `Make a clear step-by-step plan for: ${args}\nWho does what (Oxy/Alex/Mia/Ryan/Sofia/Leo/Nina/Kevin/Ruby/Joy/Fiona), today first preview, approval before publish/send/pay/delete. ${bn ? 'Bangla script.' : 'English.'}`,
+      translate: `Translate this text. Bangla/Roman Bengali -> English; English -> Bangla script. Output only the translation:\n${args.replace(/^!(translate|onubad)\s*/i, '')}`,
+      summarize: `Summarize in bullet points, ${bn ? 'Bangla script' : 'English'}:\n${args.replace(/^!(summarize|summary)\s*/i, '')}`,
+      youtube: `YouTube pack for: ${args}\nGive 5 titles, hook, short script outline, thumbnail text/design, description, tags, upload checklist. ${bn ? 'Bangla script.' : 'English.'} No virality promise.`,
+      post: `Write one Rivo post caption draft for: ${args}\nCaption only, with hashtags. ${bn ? 'Bangla script.' : 'English.'}`,
+    };
+    let body = await aiGenerate(member, history, prompts[intent.kind] || args, { maxChars: 1700 });
+    if (intent.kind === 'summarize' && (!body || /Gemini brain|দুঃখিত, এখন উত্তর/.test(body))) {
+      body = aiWork.extractiveSummary(args.replace(/^!(summarize|summary)\s*/i, ''));
+    }
+    if (!body) body = 'দুঃখিত, এখন উত্তর দিতে পারছি না। একটু পরে আবার message করো।';
+    if (intent.kind === 'post') {
+      await sendMessage(aiRow.id, userId,
+        `📝 Post draft:\n${body.slice(0, 1000)}\n\nApprove করতে “approve” লেখো, তাহলেই publish করব।`);
+      return true;
+    }
+    const heads = { plan: '📋 Plan', translate: '🌐 Translation', summarize: '📝 Summary', youtube: '🎬 YouTube pack' };
+    await sendMessage(aiRow.id, userId, `${heads[intent.kind] || '✅'}\n${body}`.slice(0, 1900));
+    return true;
   }
   async function aiReplyDm(aiRow, userId, latestText) {
     try {
@@ -3077,13 +3273,14 @@ async function createApp(options = {}) {
       );
       const history = rows.reverse().slice(0, -1)
         .map((r) => ({ fromAi: Number(r.sender_id) === Number(aiRow.id), text: r.text.slice(0, 1000) }));
-      const reply = await aiGenerate(member, history, latestText.slice(0, 2000));
-      if (!reply) return;
-      if (await isMutedBy(userId, aiRow.id)) return;
       await query(
         'UPDATE messages SET is_read = true WHERE sender_id = $1 AND recipient_id = $2 AND is_read = false',
         [userId, aiRow.id]
       );
+      if (await aiWorkReply(aiRow, userId, member, history, latestText.slice(0, 2000))) return;
+      const reply = await aiGenerate(member, history, latestText.slice(0, 2000));
+      if (!reply) return;
+      if (await isMutedBy(userId, aiRow.id)) return;
       await sendMessage(aiRow.id, userId, reply);
     } catch (err) {
       console.warn('[rivo] AI DM reply failed:', err.message);
@@ -8883,5 +9080,6 @@ async function createApp(options = {}) {
 
 module.exports = {
   createApp, googleTokenAudiences, emailConfig, defaultMailer,
+  cleanGeminiKey, normalizeAiContents, geminiAiReply,
   sanitizeProfileDetails, filterProfileDetails,
 };
