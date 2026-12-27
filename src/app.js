@@ -59,9 +59,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 42,
-  latestVersionName: '5.9',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v5.9/rivo.apk',
+  latestVersionCode: 43,
+  latestVersionName: '6.0',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v6.0/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
   maintenanceMode: false,
@@ -141,7 +141,11 @@ function publicUser(row, { includeEmail = false } = {}) {
     // Own object only: lets the admin panel tell the owner account
     // (who may demote/ban other admins) from a flag admin.
     user.isEnvAdmin = isEnvAdmin(row);
+    // Email ownership (signup code / Google / password reset), not
+    // the blue-tick `verified` flag above. Own object only.
+    user.emailVerified = Boolean(row.email_verified);
     user.hideLikeCounts = Boolean(row.hide_like_counts);
+    user.profileDetails = parseProfileDetails(row);
     user.verifiedUntil = row.verified_until
       ? new Date(row.verified_until).toISOString()
       : null;
@@ -151,6 +155,99 @@ function publicUser(row, { includeEmail = false } = {}) {
   if (row.following_count !== undefined) user.followingCount = Number(row.following_count);
   if (row.is_following !== undefined) user.isFollowing = Boolean(row.is_following);
   return user;
+}
+
+// Editable profile sections. One sanitized JSON document on the user
+// row; every section has its own privacy: public, friends (mutual
+// follow) or only_me. Unknown keys are dropped on save.
+const PROFILE_PRIVACY_VALUES = ['public', 'friends', 'only_me'];
+const PROFILE_DETAIL_FIELDS = {
+  intro: { pinnedDetails: 500 },
+  personal: {
+    location: 120, hometown: 120, birthday: 10, relationship: 60,
+    family: 240, gender: 60, languages: 240,
+  },
+  highlights: { title: 80, description: 240 },
+  work: { jobTitle: 120, company: 160, description: 360 },
+  education: { school: 180, degree: 180, description: 360 },
+  hobbies: { items: 420 },
+  interests: { music: 320, tv: 320, movies: 320, games: 320, sports: 320 },
+  travel: { places: 520 },
+  links: {
+    website: 320, facebook: 320, instagram: 320, youtube: 320,
+    tiktok: 320, x: 320, other: 520,
+  },
+  contact: { email: 254, phone: 40, whatsapp: 40, telegram: 120 },
+};
+const PROFILE_DETAIL_DEFAULT_PRIVACY = {
+  intro: 'public', personal: 'friends', highlights: 'public',
+  work: 'public', education: 'public', hobbies: 'public',
+  interests: 'public', travel: 'public', links: 'public',
+  contact: 'only_me',
+};
+
+function emptyProfileDetails() {
+  const out = {};
+  for (const [section, fields] of Object.entries(PROFILE_DETAIL_FIELDS)) {
+    out[section] = { privacy: PROFILE_DETAIL_DEFAULT_PRIVACY[section] };
+    for (const field of Object.keys(fields)) out[section][field] = '';
+  }
+  return out;
+}
+
+function sanitizeProfileDetails(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  const out = emptyProfileDetails();
+  for (const [section, fields] of Object.entries(PROFILE_DETAIL_FIELDS)) {
+    const raw = input[section];
+    if (raw === undefined) continue;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    if (raw.privacy !== undefined) {
+      if (!PROFILE_PRIVACY_VALUES.includes(raw.privacy)) return null;
+      out[section].privacy = raw.privacy;
+    }
+    for (const [field, max] of Object.entries(fields)) {
+      if (raw[field] === undefined) continue;
+      if (typeof raw[field] !== 'string') return null;
+      out[section][field] = raw[field].trim().slice(0, max);
+    }
+  }
+  const birthday = out.personal.birthday;
+  if (birthday) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(birthday);
+    const date = match ? new Date(`${birthday}T00:00:00Z`) : null;
+    if (!match || Number.isNaN(date.getTime())
+      || date.toISOString().slice(0, 10) !== birthday
+      || date.getUTCFullYear() < 1900 || date.getTime() > Date.now()) {
+      return null;
+    }
+  }
+  if (out.contact.email && !EMAIL_RE.test(out.contact.email)) return null;
+  return out;
+}
+
+function parseProfileDetails(row) {
+  let parsed = null;
+  try {
+    parsed = typeof row.profile_details === 'string'
+      ? JSON.parse(row.profile_details || '{}')
+      : row.profile_details;
+  } catch {
+    parsed = null;
+  }
+  return sanitizeProfileDetails(parsed || {}) || emptyProfileDetails();
+}
+
+function filterProfileDetails(details, { isOwner = false, isFriend = false } = {}) {
+  if (isOwner) return details;
+  const out = {};
+  for (const [section, value] of Object.entries(details)) {
+    if (value.privacy === 'only_me') continue;
+    if (value.privacy === 'friends' && !isFriend) continue;
+    const { privacy, ...fields } = value;
+    if (Object.values(fields).some((field) => field)) out[section] = fields;
+  }
+  return out;
 }
 
 function publicPost(row) {
@@ -611,9 +708,11 @@ async function defaultVerifyGoogleToken(idToken) {
   return ticket.getPayload();
 }
 
-const RESET_CODE_TTL_MS = 10 * 60 * 1000; // forgot-password code validity
+const RESET_CODE_TTL_MS = 10 * 60 * 1000; // emailed code validity (signup/reset/login)
 const RESET_CODE_COOLDOWN_MS = 60 * 1000; // min gap between codes per account
 const RESET_CODE_MAX_ATTEMPTS = 5;
+const PENDING_REGISTRATION_TTL_MS = 24 * 60 * 60 * 1000; // unverified signup lifetime
+const SIGNUP_CODE_MAX_SENDS_PER_HOUR = 5;
 
 function escapeHtml(value) {
   return String(value)
@@ -646,37 +745,47 @@ function escapeHtml(value) {
  * (SPF/DKIM/DMARC in Brevo) — code alone cannot provide that while
  * the sender is a freemail address Brevo rewrites to brevosend.com.
  */
+function cleanEnvValue(value) {
+  // Render env values are sometimes pasted with surrounding quotes.
+  return String(value || '').trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+}
+
 function parseEmailAddress(value) {
-  const raw = String(value || '').trim();
+  const raw = cleanEnvValue(value);
   const angled = raw.match(/<([^<>]+)>/);
-  const email = (angled ? angled[1] : raw).trim().toLowerCase();
+  const email = cleanEnvValue(angled ? angled[1] : raw).toLowerCase();
   return EMAIL_RE.test(email) ? email : null;
 }
 
+function emailConfig(env = process.env) {
+  const apiKey = cleanEnvValue(env.BREVO_API_KEY);
+  const from = [
+    env.EMAIL_FROM,
+    env.BREVO_SENDER_EMAIL,
+    env.BREVO_FROM_EMAIL,
+    env.EMAIL_FROM_ADDRESS,
+    env.BREVO_SENDER,
+    env.SENDER_EMAIL,
+  ].map(parseEmailAddress).find(Boolean) || null;
+  return { apiKey, from, configured: Boolean(apiKey && from) };
+}
+
 async function defaultMailer({ to, toName, subject, text, html, tag }) {
-  const apiKey = process.env.BREVO_API_KEY;
-  const from = parseEmailAddress(process.env.EMAIL_FROM);
+  const { apiKey, from } = emailConfig();
   if (!apiKey || !from) {
     console.warn(
-      '[rivo] BREVO_API_KEY / EMAIL_FROM not set: password reset email NOT sent. '
-      + 'Set both env vars (Brevo API key + verified sender) to enable forgot-password email.'
+      '[rivo] BREVO_API_KEY / EMAIL_FROM not set: account email NOT sent. '
+      + 'Set both env vars (Brevo API key + verified sender) to enable signup, '
+      + 'forgot-password and sign-in code email.'
     );
     return { sent: false, reason: 'not_configured' };
   }
-  const senderName = String(process.env.EMAIL_FROM_NAME || 'Rivo').trim().slice(0, 70) || 'Rivo';
+  const senderName = cleanEnvValue(process.env.EMAIL_FROM_NAME || 'Rivo').slice(0, 70) || 'Rivo';
   const replyTo = parseEmailAddress(process.env.EMAIL_REPLY_TO) || from;
   const recipient = { email: to };
   if (toName) recipient.name = String(toName).slice(0, 70);
   const safeTag = /^[a-z0-9-]{1,40}$/.test(String(tag || '')) ? String(tag) : 'account';
-  const res = await fetch('https://api.brevo.com/v3/smtp/email', {
-    method: 'POST',
-    signal: AbortSignal.timeout(8000),
-    headers: {
-      'api-key': apiKey,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify({
+  const payload = JSON.stringify({
       sender: { name: senderName, email: from },
       replyTo: { name: senderName, email: replyTo },
       to: [recipient],
@@ -685,13 +794,42 @@ async function defaultMailer({ to, toName, subject, text, html, tag }) {
       htmlContent: html,
       tags: ['rivo', safeTag],
       headers: { 'X-Entity-Ref-Id': crypto.randomUUID() },
-    }),
-  });
-  if (!res.ok) {
-    throw new Error(`Brevo email send failed (HTTP ${res.status})`);
+    });
+  // One retry on transient Brevo/network failure (5xx, timeout) so a
+  // single blip does not silently eat a password-reset code. A 4xx
+  // (bad key, unverified sender) will not fix itself — fail fast and
+  // log Brevo's own error code/message (never the API key or code).
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+        method: 'POST',
+        signal: AbortSignal.timeout(8000),
+        headers: {
+          'api-key': apiKey,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: payload,
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        return { sent: true, messageId: data && data.messageId ? data.messageId : null };
+      }
+      const detail = await res.json().catch(() => null);
+      const code = detail && detail.code ? String(detail.code).slice(0, 60) : '';
+      const message = detail && detail.message ? String(detail.message).slice(0, 200) : '';
+      lastError = new Error(
+        `Brevo email send failed (HTTP ${res.status}${code ? ` ${code}` : ''}${message ? `: ${message}` : ''})`
+      );
+      if (res.status < 500) throw lastError;
+    } catch (err) {
+      if (err === lastError && !/HTTP 5/.test(err.message)) throw err;
+      lastError = err;
+    }
+    if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 700));
   }
-  const data = await res.json().catch(() => null);
-  return { sent: true, messageId: data && data.messageId ? data.messageId : null };
+  throw lastError || new Error('Brevo email send failed');
 }
 
 // ---------- Public website (landing / download / privacy / profiles) ----------
@@ -1905,6 +2043,10 @@ async function createApp(options = {}) {
     googleOAuthClientId
     && (options.verifyGoogleToken || googleTokenAudiences().length > 0));
   const mailer = options.mailer || defaultMailer;
+  // Signup verification must not create a pending account that can
+  // never receive its code because Brevo env vars are missing. An
+  // injected mailer (tests) counts as configured.
+  const emailServiceConfigured = () => Boolean(options.mailer || emailConfig().configured);
   // S3 object storage for new media/music uploads (env-configured,
   // see src/s3.js). Null when unset: uploads then stay in Postgres
   // BYTEA exactly as before. Tests may inject a mock client.
@@ -2294,6 +2436,8 @@ async function createApp(options = {}) {
    */
   async function runMaintenance({ staleCalls = false } = {}) {
     await query('DELETE FROM stories WHERE expires_at <= now()');
+    // Abandoned unverified signups free their email/username again.
+    await query('DELETE FROM pending_registrations WHERE expires_at <= now()');
     const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
     // Candidate orphans filtered in JS (portable across PostgreSQL
     // and the pg-mem fallback, whose correlated-subquery support is
@@ -2452,22 +2596,58 @@ async function createApp(options = {}) {
     return { token: signToken(user, sessionId), sessionId };
   }
 
-  /** Two-step sign-in code email (English, same style as reset email). */
-  async function sendLoginCodeEmail(user, code) {
-    const subject = 'Your Rivo sign-in code';
+  /**
+   * One Brevo code-email builder for signup verification, password
+   * reset and two-step sign-in, so all three share the same sender,
+   * deliverability headers and failure handling. English only, same
+   * branded style as the login-alert email.
+   */
+  async function sendAccountCodeEmail(user, code, kind) {
+    const copy = {
+      signup: {
+        subject: 'Your Rivo verification code',
+        heading: 'Confirm your email',
+        codeLabel: 'verification code',
+        action: 'confirm your email and finish creating your account',
+        security: 'If you did not create a Rivo account, ignore this email — '
+          + 'the account will not be activated without this code.',
+        reason: 'an account was created with this email address',
+        tag: 'signup-verification',
+      },
+      reset: {
+        subject: 'Your Rivo password reset code',
+        heading: 'Reset your password',
+        codeLabel: 'password reset code',
+        action: 'set a new password',
+        security: 'Rivo will never ask for it. If you did not request a password reset, '
+          + 'ignore this email — your password stays unchanged.',
+        reason: 'a password reset was requested for your Rivo account',
+        tag: 'password-reset',
+      },
+      login: {
+        subject: 'Your Rivo sign-in code',
+        heading: 'Confirm it is you',
+        codeLabel: 'sign-in code',
+        action: 'finish signing in',
+        security: 'If you did not try to sign in, change your password in the Rivo app right away.',
+        reason: 'a sign-in code was requested for your Rivo account',
+        tag: 'sign-in-code',
+      },
+    }[kind] || {};
+    const subject = copy.subject;
     const text = [
-      'Confirm it is you',
+      copy.heading,
       '',
       `Hi ${user.name},`,
-      `Your Rivo sign-in code is: ${code}`,
+      `Your Rivo ${copy.codeLabel} is: ${code}`,
       '',
-      'Enter this code in the Rivo app to finish signing in.',
+      `Enter this code in the Rivo app to ${copy.action}.`,
       'It is valid for 10 minutes and can be used only once.',
       '',
       'Security note: never share this code with anyone. Rivo will never ask for it.',
-      'If you did not try to sign in, change your password in the Rivo app right away.',
+      copy.security,
       '',
-      'You received this email because a sign-in code was requested for your Rivo account.',
+      `You received this email because ${copy.reason}.`,
       '',
       '--',
       'Rivo',
@@ -2489,9 +2669,9 @@ async function createApp(options = {}) {
       + '<div style="font-size:30px;font-weight:900;letter-spacing:-0.5px;margin-top:14px;">Rivo</div>'
       + '</td></tr>'
       + '<tr><td style="padding:22px 36px 0;text-align:center;">'
-      + '<h1 style="font-size:26px;font-weight:900;margin:0 0 10px;">Confirm it is you</h1>'
+      + `<h1 style="font-size:26px;font-weight:900;margin:0 0 10px;">${escapeHtml(copy.heading)}</h1>`
       + '<p style="font-size:17px;line-height:1.55;color:#a9c8b4;margin:0;">'
-      + `Hi ${escapeHtml(user.name)}, enter this code in the Rivo app to finish signing in.</p>`
+      + `Hi ${escapeHtml(user.name)}, enter this code in the Rivo app to ${escapeHtml(copy.action)}.</p>`
       + '</td></tr>'
       + '<tr><td align="center" style="padding:26px 36px 0;">'
       + '<div style="background:#04120a;border:1px solid rgba(74,222,128,0.45);border-radius:18px;padding:22px 12px;">'
@@ -2504,16 +2684,22 @@ async function createApp(options = {}) {
       + '<div style="background:rgba(255,255,255,0.06);border-radius:14px;padding:16px 18px;">'
       + '<p style="font-size:15px;line-height:1.55;color:#a9c8b4;margin:0;">'
       + '<strong style="color:#f2fff6;">Security note:</strong> never share this code with anyone. '
-      + 'If you did not try to sign in, change your password in the Rivo app right away.</p></div>'
+      + `${escapeHtml(copy.security)}</p></div>`
       + '</td></tr>'
       + '<tr><td align="center" style="padding:28px 36px 34px;">'
       + `<a href="${SITE_URL}" style="color:#4ade80;font-size:15px;font-weight:800;text-decoration:none;">${SITE_URL}</a>`
       + `<div style="font-size:13px;margin-top:8px;"><a href="${SITE_URL}/privacy" style="color:#7fa38d;">Privacy</a></div>`
       + '<div style="font-size:13px;color:#7fa38d;margin-top:10px;">'
-      + 'You received this email because a sign-in code was requested for your Rivo account.</div>'
+      + `You received this email because ${escapeHtml(copy.reason)}.</div>`
       + '</td></tr>'
       + '</table></td></tr></table></body></html>';
-    return mailer({ to: user.email, subject, text, html, code, toName: user.name, tag: 'sign-in-code' });
+    return mailer({
+      to: user.email, subject, text, html, code, toName: user.name, tag: copy.tag,
+    });
+  }
+
+  async function sendLoginCodeEmail(user, code) {
+    return sendAccountCodeEmail(user, code, 'login');
   }
 
   // Runs after auth on every /api/admin/* endpoint.
@@ -3260,7 +3446,7 @@ async function createApp(options = {}) {
   }));
 
   app.get('/health', (req, res) => {
-    res.json({ ok: true, service: 'rivo-server', db: db.mode, googleLoginConfigured: googleConfigured, time: new Date().toISOString() });
+    res.json({ ok: true, service: 'rivo-server', db: db.mode, googleLoginConfigured: googleConfigured, emailConfigured: emailServiceConfigured(), time: new Date().toISOString() });
   });
 
   // Admin panel page (login happens in-page against the API; the page
@@ -3272,6 +3458,138 @@ async function createApp(options = {}) {
     res.setHeader('Cache-Control', 'no-store');
     return res.type('html').send(adminHtml);
   });
+
+  // ---------- Signup email verification ----------
+  // Password signups live in pending_registrations until the emailed
+  // code is confirmed; only then is a users row (the active account)
+  // created. Existing users never pass through here, so they are
+  // grandfathered exactly as they are.
+  async function getPendingRegistration(email) {
+    const { rows } = await query(
+      'SELECT * FROM pending_registrations WHERE email = $1', [email]
+    );
+    const pending = rows[0] || null;
+    if (pending && new Date(pending.expires_at).getTime() <= Date.now()) {
+      await query('DELETE FROM pending_registrations WHERE email = $1', [email]);
+      return null;
+    }
+    return pending;
+  }
+
+  async function getPendingRegistrationByUsername(username) {
+    const { rows } = await query(
+      'SELECT * FROM pending_registrations WHERE username = $1', [username]
+    );
+    const pending = rows[0] || null;
+    if (pending && new Date(pending.expires_at).getTime() <= Date.now()) {
+      await query('DELETE FROM pending_registrations WHERE email = $1', [pending.email]);
+      return null;
+    }
+    return pending;
+  }
+
+  function signupResendAfterSeconds(pending, now = Date.now()) {
+    if (!pending || !pending.code_sent_at) return 0;
+    const elapsed = now - new Date(pending.code_sent_at).getTime();
+    return Math.max(0, Math.ceil((RESET_CODE_COOLDOWN_MS - elapsed) / 1000));
+  }
+
+  /**
+   * Issue + email a fresh signup code. One code per minute and at
+   * most SIGNUP_CODE_MAX_SENDS_PER_HOUR sends per pending account.
+   * The UPDATE claim is atomic on the cooldown, so parallel resends
+   * cannot email two different live codes. A failed send invalidates
+   * the unsent code and clears the cooldown for an immediate retry.
+   */
+  async function sendSignupCode(pending) {
+    const now = Date.now();
+    const windowStartMs = new Date(pending.send_window_started_at).getTime();
+    const windowExpired = !Number.isFinite(windowStartMs)
+      || now - windowStartMs >= 60 * 60 * 1000;
+    const sendCount = windowExpired ? 0 : Number(pending.send_count || 0);
+    const effectiveWindowStart = windowExpired ? now : windowStartMs;
+    if (sendCount >= SIGNUP_CODE_MAX_SENDS_PER_HOUR) {
+      return {
+        sent: false,
+        reason: 'rate_limited',
+        resendAfterSeconds: Math.max(
+          1, Math.ceil((effectiveWindowStart + 60 * 60 * 1000 - now) / 1000)
+        ),
+      };
+    }
+    const cooldownSeconds = signupResendAfterSeconds(pending, now);
+    if (cooldownSeconds > 0) {
+      return { sent: false, reason: 'cooldown', resendAfterSeconds: cooldownSeconds };
+    }
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    const codeHash = hashResetCode(code);
+    const nowIso = new Date(now).toISOString();
+    const cooldownCutoff = new Date(now - RESET_CODE_COOLDOWN_MS).toISOString();
+    const { rows } = await query(
+      `UPDATE pending_registrations
+       SET code_hash = $1,
+           code_expires_at = $2,
+           code_attempts = 0,
+           code_sent_at = $3,
+           send_count = $4,
+           send_window_started_at = $5,
+           updated_at = $3
+       WHERE email = $6
+         AND expires_at > $3
+         AND (code_sent_at IS NULL OR code_sent_at <= $7)
+       RETURNING *`,
+      [
+        codeHash,
+        new Date(now + RESET_CODE_TTL_MS).toISOString(),
+        nowIso,
+        sendCount + 1,
+        new Date(effectiveWindowStart).toISOString(),
+        pending.email,
+        cooldownCutoff,
+      ]
+    );
+    if (!rows[0]) {
+      const latest = await getPendingRegistration(pending.email);
+      return {
+        sent: false,
+        reason: 'cooldown',
+        resendAfterSeconds: signupResendAfterSeconds(latest),
+      };
+    }
+    try {
+      const result = await sendAccountCodeEmail(rows[0], code, 'signup');
+      if (result && result.sent === false) throw new Error('email not sent');
+    } catch (err) {
+      console.error('[rivo] signup verification email failed:', err.message);
+      await query(
+        `UPDATE pending_registrations
+         SET code_expires_at = $1, code_sent_at = NULL, send_count = $2,
+             updated_at = $1
+         WHERE email = $3 AND code_hash = $4`,
+        [new Date().toISOString(), sendCount, pending.email, codeHash]
+      ).catch(() => {});
+      return { sent: false, reason: 'email_failed', resendAfterSeconds: 0 };
+    }
+    return {
+      sent: true,
+      reason: 'sent',
+      resendAfterSeconds: Math.ceil(RESET_CODE_COOLDOWN_MS / 1000),
+    };
+  }
+
+  function emailVerificationPayload(pending, sendResult) {
+    return {
+      ok: true,
+      emailVerificationRequired: true,
+      email: pending.email,
+      username: pending.username,
+      emailSent: Boolean(sendResult && sendResult.sent),
+      resendAfterSeconds: Number(
+        (sendResult && sendResult.resendAfterSeconds) || 0
+      ),
+      codeExpiresInSeconds: Math.ceil(RESET_CODE_TTL_MS / 1000),
+    };
+  }
 
   /**
    * Issue + email a two-step login code, honouring the per-account
@@ -3314,6 +3632,9 @@ async function createApp(options = {}) {
   }
 
   // ---------- Auth: email + password (primary) ----------
+  // Register does NOT create the account yet: it stores a pending
+  // registration and emails a 6-digit code. The account becomes
+  // active (and a token is issued) only at register/verify below.
   app.post('/api/auth/register', authLimiter, wrap(async (req, res) => {
     const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
     const username = typeof req.body.username === 'string' ? req.body.username.trim().toLowerCase() : '';
@@ -3326,19 +3647,61 @@ async function createApp(options = {}) {
     }
     if (email.length > 254 || !EMAIL_RE.test(email)) return fail(res, 400, 'VALIDATION', 'email is not valid');
     if (password.length < 8 || password.length > 128) return fail(res, 400, 'VALIDATION', 'password must be 8-128 characters');
+    if (!emailServiceConfigured()) {
+      return fail(res, 503, 'EMAIL_NOT_CONFIGURED',
+        'Email verification is not set up on this server yet');
+    }
 
     const existing = await query('SELECT id, username, email FROM users WHERE username = $1 OR email = $2', [username, email]);
     if (existing.rows.length > 0) {
-      const clash = existing.rows[0].username === username ? 'username' : 'email';
+      const clash = existing.rows.some((row) => row.username === username)
+        ? 'username' : 'email';
       return fail(res, 409, 'ALREADY_EXISTS', `${clash} is already taken`);
     }
+
+    const pendingByEmail = await getPendingRegistration(email);
+    if (pendingByEmail) {
+      // Re-registering the same pending signup with its own password
+      // is a resend (the app may have been closed). A different
+      // username/password cannot overwrite someone else's pending
+      // signup; it expires within 24 hours.
+      const passwordOk = pendingByEmail.username === username
+        && await bcrypt.compare(password, pendingByEmail.password_hash);
+      if (!passwordOk) {
+        return fail(res, 409, 'EMAIL_VERIFICATION_PENDING',
+          'This email is waiting for verification. Log in to get a new code, or try again later.');
+      }
+      let pending = pendingByEmail;
+      if (pending.name !== name) {
+        const updated = await query(
+          `UPDATE pending_registrations SET name = $1, updated_at = now()
+           WHERE email = $2 RETURNING *`,
+          [name, email]
+        );
+        pending = updated.rows[0] || pending;
+      }
+      const sendResult = await sendSignupCode(pending);
+      return res.status(202).json(emailVerificationPayload(pending, sendResult));
+    }
+    const pendingByUsername = await getPendingRegistrationByUsername(username);
+    if (pendingByUsername) {
+      return fail(res, 409, 'ALREADY_EXISTS', 'username is already taken');
+    }
+
     const passwordHash = await bcrypt.hash(password, 12);
+    const now = new Date();
     let rows;
     try {
       ({ rows } = await query(
-        `INSERT INTO users (name, username, email, password_hash)
-         VALUES ($1, $2, $3, $4) RETURNING *`,
-        [name, username, email, passwordHash]
+        `INSERT INTO pending_registrations
+           (email, name, username, password_hash, code_hash,
+            code_expires_at, expires_at)
+         VALUES ($1, $2, $3, $4, '', $5, $6) RETURNING *`,
+        [
+          email, name, username, passwordHash,
+          now.toISOString(),
+          new Date(now.getTime() + PENDING_REGISTRATION_TTL_MS).toISOString(),
+        ]
       ));
     } catch (err) {
       if (isUniqueViolation(err)) {
@@ -3346,9 +3709,91 @@ async function createApp(options = {}) {
       }
       throw err;
     }
-    const user = rows[0];
+    const pending = rows[0];
+    const sendResult = await sendSignupCode(pending);
+    return res.status(202).json(emailVerificationPayload(pending, sendResult));
+  }));
+
+  // Confirm the signup code: this is the moment the real account is
+  // created (email_verified = true) and the first session issued.
+  app.post('/api/auth/register/verify', authLimiter, wrap(async (req, res) => {
+    const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const code = typeof req.body.code === 'string' ? req.body.code.trim() : '';
+    if (email.length > 254 || !EMAIL_RE.test(email)) return fail(res, 400, 'VALIDATION', 'email is not valid');
+    if (!/^\d{6}$/.test(code)) return fail(res, 400, 'INVALID_CODE', 'Invalid or expired code');
+    const invalid = () => fail(res, 400, 'INVALID_CODE', 'Invalid or expired code');
+    const pending = await getPendingRegistration(email);
+    if (!pending) return invalid();
+    if (new Date(pending.code_expires_at).getTime() <= Date.now()) {
+      return fail(res, 400, 'EXPIRED_CODE', 'This code has expired. Request a new one.');
+    }
+    // Atomic attempt claim: parallel guesses cannot exceed 5.
+    const claimed = await query(
+      `UPDATE pending_registrations SET code_attempts = code_attempts + 1
+       WHERE email = $1 AND code_attempts < $2 AND code_expires_at > now()
+         AND expires_at > now()
+       RETURNING *`,
+      [email, RESET_CODE_MAX_ATTEMPTS]
+    );
+    const row = claimed.rows[0];
+    if (!row) return invalid();
+    const expected = Buffer.from(String(row.code_hash));
+    const given = Buffer.from(hashResetCode(code));
+    const matches = given.length === expected.length
+      && crypto.timingSafeEqual(given, expected);
+    if (!matches) return invalid();
+
+    let user;
+    try {
+      user = await withTransaction(async (txQuery) => {
+        const inserted = await txQuery(
+          `INSERT INTO users (name, username, email, password_hash, email_verified)
+           VALUES ($1, $2, $3, $4, true) RETURNING *`,
+          [row.name, row.username, row.email, row.password_hash]
+        );
+        await txQuery('DELETE FROM pending_registrations WHERE email = $1', [email]);
+        return inserted.rows[0];
+      });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        // The email/username was claimed while verification was
+        // pending (e.g. Google signup). The pending row is obsolete.
+        await query('DELETE FROM pending_registrations WHERE email = $1', [email])
+          .catch(() => {});
+        return fail(res, 409, 'ALREADY_EXISTS', 'username or email is already taken');
+      }
+      throw err;
+    }
     const { token } = await issueSession(req, user);
-    return res.status(201).json({ token, user: publicUser(user, { includeEmail: true }) });
+    return res.status(201).json({
+      token,
+      user: publicUser(user, { includeEmail: true }),
+      isNewUser: true,
+    });
+  }));
+
+  // Resend the signup code. The pending password must be supplied so
+  // strangers cannot spam codes to an address; the per-account
+  // cooldown + hourly cap in sendSignupCode apply on top.
+  app.post('/api/auth/register/resend', forgotLimiter, wrap(async (req, res) => {
+    const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body.password === 'string' ? req.body.password : '';
+    if (email.length > 254 || !EMAIL_RE.test(email) || !password) {
+      return fail(res, 400, 'VALIDATION', 'email and password are required');
+    }
+    if (!emailServiceConfigured()) {
+      return fail(res, 503, 'EMAIL_NOT_CONFIGURED',
+        'Email verification is not set up on this server yet');
+    }
+    const pending = await getPendingRegistration(email);
+    const passwordOk = await bcrypt.compare(
+      password, (pending && pending.password_hash) || DUMMY_PASSWORD_HASH
+    );
+    if (!pending || !passwordOk) {
+      return fail(res, 401, 'BAD_CREDENTIALS', 'Invalid email or password');
+    }
+    const sendResult = await sendSignupCode(pending);
+    return res.json(emailVerificationPayload(pending, sendResult));
   }));
 
   app.post('/api/auth/login', authLimiter, wrap(async (req, res) => {
@@ -3357,12 +3802,34 @@ async function createApp(options = {}) {
     if (email.length > 254 || !EMAIL_RE.test(email) || !password) return fail(res, 400, 'VALIDATION', 'email and password are required');
     const { rows } = await query('SELECT * FROM users WHERE email = $1', [email]);
     const user = rows[0];
+    if (!user) {
+      // No active account: this may be an unverified signup. With
+      // the correct pending password, send/refresh the code and ask
+      // for confirmation instead of issuing a token. Existing
+      // accounts are unaffected (they have a users row and log in
+      // below whether or not email_verified was ever set).
+      const pending = await getPendingRegistration(email);
+      const pendingOk = await bcrypt.compare(
+        password, (pending && pending.password_hash) || DUMMY_PASSWORD_HASH
+      );
+      if (!pending || !pendingOk) {
+        return fail(res, 401, 'BAD_CREDENTIALS', 'Invalid email or password');
+      }
+      const sendResult = emailServiceConfigured()
+        ? await sendSignupCode(pending)
+        : {
+          sent: false,
+          reason: 'not_configured',
+          resendAfterSeconds: signupResendAfterSeconds(pending),
+        };
+      return res.json(emailVerificationPayload(pending, sendResult));
+    }
     // Generic error + dummy compare: do not reveal (by message or
     // timing) whether the email exists or is Google-only.
     const passwordOk = await bcrypt.compare(
-      password, (user && user.password_hash) || DUMMY_PASSWORD_HASH
+      password, user.password_hash || DUMMY_PASSWORD_HASH
     );
-    if (!user || !user.password_hash || !passwordOk) {
+    if (!user.password_hash || !passwordOk) {
       return fail(res, 401, 'BAD_CREDENTIALS', 'Invalid email or password');
     }
     if (user.banned) {
@@ -3516,7 +3983,11 @@ async function createApp(options = {}) {
       for (let n = 2; ; n += 1) {
         if (!isReservedUsername(username)) {
           const taken = await query('SELECT id FROM users WHERE username = $1', [username]);
-          if (taken.rows.length === 0) break;
+          // A pending signup holds its username too — unless it is
+          // this same Google-verified email, which may claim it now.
+          const pendingTaken = await getPendingRegistrationByUsername(username);
+          if (taken.rows.length === 0
+            && (!pendingTaken || pendingTaken.email === email)) break;
         }
         username = `${base}_${n}`.slice(0, 30);
       }
@@ -3534,6 +4005,10 @@ async function createApp(options = {}) {
         throw err;
       }
       user = rows[0];
+      // Google verified this email, so any pending password signup
+      // for it is superseded by the active Google account.
+      await query('DELETE FROM pending_registrations WHERE email = $1', [email])
+        .catch(() => {});
       const issued = await issueSession(req, user);
       return res.status(201).json({ token: issued.token, user: publicUser(user, { includeEmail: true }), isNewUser: true });
     }
@@ -3541,6 +4016,8 @@ async function createApp(options = {}) {
     if (user.banned) {
       return fail(res, 403, 'ACCOUNT_BANNED', 'This account has been banned');
     }
+    await query('DELETE FROM pending_registrations WHERE email = $1', [email])
+      .catch(() => {});
     // Same email two-step challenge as password login.
     if (user.two_step_email) {
       await maybeSendLoginCode(user);
@@ -3601,68 +4078,8 @@ async function createApp(options = {}) {
       [user.id, hashResetCode(code), expiresAt]
     );
 
-    const subject = 'Your Rivo password reset code';
-    const text = [
-      'Reset your Rivo password',
-      '',
-      `Hi ${user.name},`,
-      `Your Rivo password reset code is: ${code}`,
-      '',
-      'Enter this code in the Rivo app to set a new password.',
-      'It is valid for 10 minutes and can be used only once.',
-      '',
-      'Security note: never share this code with anyone. Rivo will never ask for it.',
-      'If you did not request this, ignore this email — your password stays unchanged.',
-      '',
-      'You received this email because a password reset was requested for your Rivo account.',
-      '',
-      '--',
-      'Rivo',
-      SITE_URL,
-      `Privacy: ${SITE_URL}/privacy`,
-    ].join('\n');
-    const html = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
-      + '<meta name="viewport" content="width=device-width,initial-scale=1">'
-      + `<title>${escapeHtml(subject)}</title></head>`
-      + '<body style="margin:0;padding:0;background:#04120a;">'
-      + '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#04120a;padding:32px 16px;">'
-      + '<tr><td align="center">'
-      + '<table role="presentation" width="560" cellpadding="0" cellspacing="0" '
-      + 'style="max-width:560px;width:100%;background:#0a2415;border:1px solid rgba(255,255,255,0.14);border-radius:24px;'
-      + 'font-family:system-ui,-apple-system,\'Segoe UI\',Roboto,Arial,sans-serif;color:#f2fff6;">'
-      + '<tr><td align="center" style="padding:36px 36px 0;">'
-      + `<img src="${SITE_URL}/logo.png?v=4" alt="Rivo ghost logo" width="96" height="96" `
-      + 'style="width:96px;height:96px;border-radius:24px;display:block;">'
-      + '<div style="font-size:30px;font-weight:900;letter-spacing:-0.5px;margin-top:14px;">Rivo</div>'
-      + '</td></tr>'
-      + '<tr><td style="padding:22px 36px 0;text-align:center;">'
-      + '<h1 style="font-size:26px;font-weight:900;margin:0 0 10px;">Reset your password</h1>'
-      + '<p style="font-size:17px;line-height:1.55;color:#a9c8b4;margin:0;">'
-      + `Hi ${escapeHtml(user.name)}, enter this code in the Rivo app to set a new password.</p>`
-      + '</td></tr>'
-      + '<tr><td align="center" style="padding:26px 36px 0;">'
-      + '<div style="background:#04120a;border:1px solid rgba(74,222,128,0.45);border-radius:18px;padding:22px 12px;">'
-      + `<span style="font-size:42px;font-weight:900;letter-spacing:10px;color:#4ade80;">${escapeHtml(code)}</span>`
-      + '</div>'
-      + '<p style="font-size:16px;color:#a9c8b4;margin:16px 0 0;">'
-      + 'This code is valid for <strong style="color:#f2fff6;">10 minutes</strong> and can be used only once.</p>'
-      + '</td></tr>'
-      + '<tr><td style="padding:24px 36px 0;">'
-      + '<div style="background:rgba(255,255,255,0.06);border-radius:14px;padding:16px 18px;">'
-      + '<p style="font-size:15px;line-height:1.55;color:#a9c8b4;margin:0;">'
-      + '<strong style="color:#f2fff6;">Security note:</strong> never share this code with anyone. '
-      + 'Rivo will never ask for it. If you did not request a password reset, ignore this email — '
-      + 'your password stays unchanged.</p></div>'
-      + '</td></tr>'
-      + '<tr><td align="center" style="padding:28px 36px 34px;">'
-      + `<a href="${SITE_URL}" style="color:#4ade80;font-size:15px;font-weight:800;text-decoration:none;">${SITE_URL}</a>`
-      + `<div style="font-size:13px;margin-top:8px;"><a href="${SITE_URL}/privacy" style="color:#7fa38d;">Privacy</a></div>`
-      + '<div style="font-size:13px;color:#7fa38d;margin-top:10px;">'
-      + 'You received this email because a password reset was requested for your Rivo account.</div>'
-      + '</td></tr>'
-      + '</table></td></tr></table></body></html>';
     try {
-      const result = await mailer({ to: user.email, subject, text, html, code, toName: user.name, tag: 'password-reset' });
+      const result = await sendAccountCodeEmail(user, code, 'reset');
       if (result && result.sent === false) throw new Error('email not sent');
     } catch (err) {
       // Swallowed on purpose: the response stays generic. The code
@@ -3715,6 +4132,7 @@ async function createApp(options = {}) {
     const passwordHash = await bcrypt.hash(newPassword, 12);
     await query(
       `UPDATE users SET password_hash = $1,
+         email_verified = true,
          token_version = COALESCE(token_version, 0) + 1
        WHERE id = $2`,
       [passwordHash, user.id]
@@ -3808,9 +4226,16 @@ async function createApp(options = {}) {
     const isPrivate = req.body.isPrivate === undefined ? Boolean(me.is_private) : Boolean(req.body.isPrivate);
     const hideLikeCounts = req.body.hideLikeCounts === undefined
       ? Boolean(me.hide_like_counts) : Boolean(req.body.hideLikeCounts);
+    const profileDetails = req.body.profileDetails === undefined
+      ? parseProfileDetails(me)
+      : sanitizeProfileDetails(req.body.profileDetails);
+    if (!profileDetails) {
+      return fail(res, 400, 'VALIDATION', 'profileDetails is not valid');
+    }
     const { rows } = await query(
-      'UPDATE users SET name = $1, bio = $2, avatar_url = $3, cover_url = $4, hide_like_counts = $5, is_private = $6 WHERE id = $7 RETURNING *',
-      [name, bio, avatarUrl || null, coverUrl || null, hideLikeCounts, isPrivate, req.userId]
+      'UPDATE users SET name = $1, bio = $2, avatar_url = $3, cover_url = $4, hide_like_counts = $5, is_private = $6, profile_details = $7 WHERE id = $8 RETURNING *',
+      [name, bio, avatarUrl || null, coverUrl || null, hideLikeCounts, isPrivate,
+        JSON.stringify(profileDetails), req.userId]
     );
     // @mentions in a bio are stored as-is and linked by clients / the
     // public profile page; they do not send notifications.
@@ -3945,9 +4370,25 @@ async function createApp(options = {}) {
     if (!isMe && (rows[0].banned || await isBlockedEither(req.userId, rows[0].id))) {
       return fail(res, 404, 'NOT_FOUND', 'User not found');
     }
-    const user = publicUser(rows[0]);
+    const user = publicUser(rows[0], { includeEmail: isMe });
     user.isMe = isMe;
     user.isBlocked = false;
+    if (!isMe) {
+      // Friends = mutual follow. Private-account owners who are not
+      // followed back only expose their public sections.
+      const relation = await query(
+        `SELECT
+           EXISTS (SELECT 1 FROM follows WHERE follower_id = $1 AND following_id = $2) AS i_follow,
+           EXISTS (SELECT 1 FROM follows WHERE follower_id = $2 AND following_id = $1) AS follows_me`,
+        [req.userId, rows[0].id]
+      );
+      const isFriend = Boolean(
+        relation.rows[0].i_follow && relation.rows[0].follows_me
+      );
+      user.profileDetails = filterProfileDetails(
+        parseProfileDetails(rows[0]), { isFriend }
+      );
+    }
     return res.json({ user });
   }));
 
@@ -8186,4 +8627,7 @@ async function createApp(options = {}) {
   };
 }
 
-module.exports = { createApp, googleTokenAudiences };
+module.exports = {
+  createApp, googleTokenAudiences, emailConfig, defaultMailer,
+  sanitizeProfileDetails, filterProfileDetails,
+};

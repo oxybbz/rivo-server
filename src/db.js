@@ -232,6 +232,12 @@ const MIGRATIONS_SQL = `
     -- New columns on existing tables (cover photo, reel media/views,
     -- group notifications). media/groups must exist before these FKs.
     ALTER TABLE users ADD COLUMN IF NOT EXISTS cover_url TEXT;
+    -- Editable profile sections (intro/pinned, personal, work,
+    -- education, hobbies, interests, travel, links, contact) as one
+    -- sanitized JSON document; each section carries its own privacy
+    -- (public / friends / only_me) enforced in app.js.
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_details TEXT NOT NULL DEFAULT '{}';
+    UPDATE users SET profile_details = '{}' WHERE profile_details IS NULL;
     ALTER TABLE posts ADD COLUMN IF NOT EXISTS media_id INTEGER REFERENCES media(id) ON DELETE SET NULL;
     ALTER TABLE posts ADD COLUMN IF NOT EXISTS views_count INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE notifications ADD COLUMN IF NOT EXISTS group_id INTEGER REFERENCES groups(id) ON DELETE CASCADE;
@@ -591,6 +597,34 @@ const MIGRATIONS_SQL = `
     ALTER TABLE messages ADD COLUMN IF NOT EXISTS attachment_url TEXT;
     ALTER TABLE messages ADD COLUMN IF NOT EXISTS attachment_name TEXT;
     ALTER TABLE messages ADD COLUMN IF NOT EXISTS attachment_type TEXT;
+
+    -- Signup email verification (v6.0). A password signup is stored
+    -- here, NOT in users, until the emailed 6-digit code is confirmed:
+    -- no active/searchable account and no login token exist before
+    -- that. Existing users are untouched (grandfathered), and Google
+    -- signups are created directly with email_verified = true because
+    -- Google has already verified the address. Pending rows expire
+    -- after 24 hours so an abandoned signup cannot hold a username
+    -- or email forever. Codes are SHA-256 hashed, expire in
+    -- 10 minutes, allow 5 guesses, and resends are cooldown/cap
+    -- limited in app.js (send_count within send_window_started_at).
+    CREATE TABLE IF NOT EXISTS pending_registrations (
+      email TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      username TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      code_expires_at TIMESTAMPTZ NOT NULL,
+      code_attempts INTEGER NOT NULL DEFAULT 0,
+      code_sent_at TIMESTAMPTZ,
+      send_count INTEGER NOT NULL DEFAULT 0,
+      send_window_started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      expires_at TIMESTAMPTZ NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_pending_registrations_expires
+      ON pending_registrations(expires_at);
 `;
 
 // Partial unique indexes are created separately and best-effort: if a
