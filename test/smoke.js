@@ -50,7 +50,7 @@ process.env.FORGOT_RATE_LIMIT_MAX = '50';
 const assert = require('assert');
 const jwt = require('jsonwebtoken');
 const { io: ioClient } = require('socket.io-client');
-const { createApp } = require('../src/app');
+const { createApp, googleTokenAudiences } = require('../src/app');
 const { applyMigrations } = require('../src/db');
 const { createS3Client } = require('../src/s3');
 
@@ -625,6 +625,20 @@ async function main() {
     check('google config configured with client id',
       r.status === 200 && r.data.configured === true
       && r.data.clientId === 'test-oauth-client-id');
+    // ID-token audiences: Android (installed-app) tokens carry the
+    // GOOGLE_OAUTH_CLIENT_ID as aud; web tokens carry GOOGLE_CLIENT_ID.
+    // Both must be accepted or real app login fails verification.
+    check('google audiences include web + android client ids',
+      JSON.stringify(googleTokenAudiences({
+        GOOGLE_CLIENT_ID: 'web-id',
+        GOOGLE_OAUTH_CLIENT_ID: 'android-id',
+      })) === JSON.stringify(['web-id', 'android-id']));
+    check('google audiences comma list, trim, dedupe, empty-safe',
+      JSON.stringify(googleTokenAudiences({
+        GOOGLE_CLIENT_ID: ' web-id , other-id ',
+        GOOGLE_OAUTH_CLIENT_ID: 'web-id',
+      })) === JSON.stringify(['web-id', 'other-id'])
+      && googleTokenAudiences({}).length === 0);
     // Google: new user created, then same token logs in, then link to Alice
     r = await req('POST', '/api/auth/google', { body: { idToken: 'fake-token-new' } });
     check('google new user created 201', r.status === 201 && r.data.isNewUser === true && r.data.user.username === 'carol');
