@@ -954,3 +954,23 @@ bio and intro post.
   outlined WebP sticker (animated WebP for video, first 3s);
   "sticker pack dau" returns a ZIP of stickers made in that chat.
   Needs `sharp` + `ffmpeg-static` (in package.json).
+
+## Achievement badges (0.0.139)
+
+18 badges (Group Guardian = own a 100-day-old group, Trusted Friend =
+10 mutual friends, First Post, Creator, Pro Creator, Reel Star,
+Rising Star 100 followers, Superstar 1,000, Early Member, Helpful,
+Commenter, Loved, Storyteller, Social Butterfly, Group Founder,
+Chatty, Loyal Member, Verified Star). Earned badges start
+`claimable` with a `badge` claim notification (`badgeId` + `badge`);
+claiming adds them to the profile collection below the name. The user
+pins ONE claimed badge beside their name everywhere
+(`selectedBadge` on user/post/comment author objects).
+
+- `GET /api/me/badges` — full catalog, status + progress (evaluates rules first).
+- `GET /api/users/:id/badges` — that user's claimed collection only.
+- `POST /api/badges/:badgeId/claim` — claim an earned badge (403 if locked).
+- `POST /api/me/selected-badge` `{badgeId|null}` — pin/unpin beside name.
+- `POST /api/admin/users/:id/badges` `{badgeId, action: grant|revoke}` — admin grant (claim notification) / revoke.
+- Icons: `GET /badges/<id>.png` (owner-supplied shield/handshake,
+  colourful glow) and `GET /badges/<id>.svg` (generated glossy badges).
