@@ -47,7 +47,7 @@ See [.env.example](.env.example). Summary:
 | `DATABASE_URL` | for real data | Postgres connection string (Neon). Empty = in-memory local fallback. |
 | `GOOGLE_CLIENT_ID` | for Google login | OAuth 2.0 Web client ID; comma-separate multiple IDs. Empty = Google endpoint returns 503. |
 | `ADMIN_USERNAME` | for admin panel | Rivo username that is always an admin (case-insensitive) and permanently blue-tick verified. Set to the owner's username; more admins can be granted in the panel. |
-| `BREVO_API_KEY` | for email | Brevo API key (Settings -> SMTP & API). Used for password-reset codes, login alerts and two-step sign-in codes. Empty = no email is sent (warning logged). |
+| `BREVO_API_KEY` | for email | Brevo API key (Settings -> SMTP & API). Used for signup verification codes, password-reset codes, login alerts and two-step sign-in codes. Sender aliases `BREVO_SENDER_EMAIL` / `EMAIL_FROM_ADDRESS` / `SENDER_EMAIL` are also accepted. Empty = no email is sent (warning logged). |
 | `EMAIL_FROM` | for email | Sender address verified in Brevo. |
 | `AUTH_RATE_LIMIT_MAX` / `FORGOT_RATE_LIMIT_MAX` / `API_RATE_LIMIT_MAX` | no | Per-IP 15-minute rate-limit overrides. Defaults 30 / 5 / 1000. |
 | `CORS_ORIGIN` | no | Comma-separated origins, or `*` (default). Restrict if a website client is added. |
@@ -118,11 +118,20 @@ do/decide later. No deployment has been made from this folder.
 
 ## Reel video storage — read this (Neon free 1 GB)
 
-Uploaded reel videos are stored **inside Postgres** as BYTEA
-(`POST /api/media`, see API.md), capped at **12 MB decoded per video**
-(**25 MB for blue-tick subscribers**). Music tracks are BYTEA too,
-capped at 8 MB.
-That is simple and works today, but it eats the database:
+New uploaded reel videos and music tracks go to **S3-compatible
+object storage** when `S3_ENDPOINT` / `S3_REGION` / `S3_BUCKET` /
+`S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` are set (e.g. Coritan:
+endpoint `https://s3.sin.coritan.com:7337`, region `sin`, bucket
+`u1044-rivo-media`, path-style). The bucket stays private: playback
+is proxied by this server with Range support, and deleting a
+post/track/user/orphan cleans up its object. Media uploaded before
+S3 (Postgres BYTEA, `storage_key` NULL) keeps working unchanged,
+and if S3 is unset or an upload to it fails, new bytes fall back to
+BYTEA so uploads never break. Caps are unchanged: **12 MB decoded
+per video** (**25 MB for blue-tick subscribers**), 8 MB music.
+
+Without S3 configured, uploads are stored **inside Postgres** as
+BYTEA (`POST /api/media`, see API.md), which eats the database:
 
 - **Neon free is 1 GB storage per project.** At the 12 MB cap that is
   roughly **80 max-size videos total** (less once posts, messages, and
@@ -134,9 +143,8 @@ That is simple and works today, but it eats the database:
 - The app should compress/resize videos on the device before upload
   (short vertical reels at modest bitrate are usually 1–4 MB), and
   treat the cap as a hard ceiling, not a target.
-- Before real growth, move media to object storage (e.g. Cloudflare R2
-  / S3) + CDN and keep only URLs in Postgres. The `media` table and
-  token-URL shape are designed so that swap does not change the app API.
+- With S3 configured (above), new media no longer eats Neon storage
+  or transfer; old BYTEA media still does until it is deleted.
 
 ## Admin panel + moderation
 
@@ -167,7 +175,16 @@ posts, media, stories, messages, follows, notifications, group
 memberships, groups they created, and calls. You cannot ban, demote,
 or delete yourself.
 
-## Forgot password (Brevo email)
+## Signup verification + forgot password (Brevo email)
+
+Password signup emails a 6-digit code first: `POST /api/auth/register`
+stores a pending registration (no active account/token) and
+`POST /api/auth/register/verify` creates the account once the code is
+confirmed (10-minute expiry, 5 guesses, 60-second resend cooldown, max
+5 sends/hour, pending signup expires in 24 hours). Existing accounts
+are grandfathered; Google accounts are verified automatically.
+`GET /health` reports `emailConfigured` (boolean) so a missing Brevo
+setup is visible before users get stuck.
 
 `POST /api/auth/forgot-password` emails a 6-digit code (valid 10
 minutes, hashed at rest, 5 wrong attempts locks it, one code per
@@ -327,10 +344,9 @@ to deploy or test this, and it does not block deployment.
   there is no bundled catalogue.
 - **Blue-tick payment is manual** (Binance Pay/USDT transaction ID checked
   by an admin) — no payment gateway, no automatic renewal.
-- **No email verification** on register and no self-service account
-  deletion yet (admins can ban/delete from the panel; the privacy
-  page tells users to ask the admin). Email features need Brevo env
-  vars to actually send mail.
+- **Email verification** is required for new password signups (see
+  above); existing accounts are grandfathered. Email features need
+  Brevo env vars to actually send mail.
 - **No push notifications** (Firebase Cloud Messaging) — notifications are
   in-app + realtime only while connected.
 - **Single server instance:** Socket.io rooms and active-call state are

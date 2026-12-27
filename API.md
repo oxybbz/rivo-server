@@ -68,7 +68,7 @@ Base URL: local `http://localhost:3000`, deployed e.g.
 ## Health
 
 ### `GET /health` — no auth
-`200 { "ok": true, "service": "rivo-server", "db": "postgres" | "pg-mem (in-memory, local only)", "googleLoginConfigured": false, "time": "..." }`
+`200 { "ok": true, "service": "rivo-server", "db": "postgres" | "pg-mem (in-memory, local only)", "googleLoginConfigured": false, "emailConfigured": false, "time": "..." }` (`emailConfigured` is a boolean only — no secrets)
 
 ## Auth — email + password (primary)
 
@@ -76,12 +76,39 @@ Base URL: local `http://localhost:3000`, deployed e.g.
 Body: `{ "name": "Alice A", "username": "alice", "email": "alice@example.com", "password": "at-least-8-chars" }`
 - `username`: 3–30 chars, `a-z 0-9 . _` (stored lowercase), unique.
 - `email`: unique. `password`: 8–128 chars, bcrypt-hashed, never returned.
-- `201 { "token": "<jwt>", "user": {user with email} }`
-- `409 ALREADY_EXISTS` if username or email is taken.
+- Signup is **email-verified**: register stores a pending registration
+  (not an active/searchable account, no token) and emails a 6-digit
+  code via Brevo. `202 { "ok": true, "emailVerificationRequired": true,
+  "email", "username", "emailSent", "resendAfterSeconds": 60,
+  "codeExpiresInSeconds": 600 }`.
+- `503 EMAIL_NOT_CONFIGURED` if Brevo env vars are missing;
+  `409 ALREADY_EXISTS` if username or email is taken;
+  `409 EMAIL_VERIFICATION_PENDING` if that email already has a pending
+  signup with a different username/password. Re-registering the same
+  pending signup with its own password resends (cooldown applies).
+  Pending signups expire after 24 hours. Existing accounts are
+  grandfathered and never need this code; Google accounts are verified
+  automatically.
+
+### `POST /api/auth/register/verify` — no auth, rate limited
+Body: `{ "email": "...", "code": "123456" }` — confirms the signup code
+(10-minute expiry, 5 guesses, hashed at rest). This creates the active
+account with `emailVerified: true`.
+- `201 { "token": "<jwt>", "user": {user with email}, "isNewUser": true }`
+- `400 INVALID_CODE` / `400 EXPIRED_CODE`.
+
+### `POST /api/auth/register/resend` — no auth, strict rate limit
+Body: `{ "email": "...", "password": "..." }` (pending password proves
+ownership). Sends a fresh code: one per 60 seconds, max 5 per hour per
+pending signup. `200` verification-required payload as register;
+`401 BAD_CREDENTIALS` for unknown email / wrong password.
 
 ### `POST /api/auth/login` — no auth, rate limited
 Body: `{ "email": "alice@example.com", "password": "..." }`
 - `200 { "token": "<jwt>", "user": {user with email} }`
+- Unverified pending signup + correct password:
+  `200 { "emailVerificationRequired": true, ... }` (fresh code emailed
+  if the cooldown allows; no token until register/verify).
 - `401 BAD_CREDENTIALS` for wrong email/password (also for Google-only
   accounts, which have no password).
 - `403 ACCOUNT_BANNED` if the account is banned (checked only after the
@@ -146,9 +173,21 @@ Body: `{ "currentPassword": "...", "newPassword": "at-least-8-chars" }`
 `200 { "user": {user with email, postsCount, followersCount, followingCount} }`
 
 ### `PATCH /api/me` — auth
-Body (any subset): `{ "name": "...", "bio": "max 300 chars", "avatarUrl": "https://... or data:image/...;base64,... or null", "coverUrl": "https://... or data:image/...;base64,... or null" }`
+Body (any subset): `{ "name": "...", "bio": "max 300 chars", "avatarUrl": "https://... or data:image/...;base64,... or null", "coverUrl": "https://... or data:image/...;base64,... or null", "profileDetails": {...} }`
 `coverUrl` is the profile cover photo; `null` or `""` clears it (same
 for `avatarUrl`). `200 { "user": {...} }`
+`profileDetails` sections: `intro` (pinnedDetails), `personal`
+(location, hometown, birthday `YYYY-MM-DD`, relationship, family,
+gender, languages), `highlights` (title, description), `work`
+(jobTitle, company, description), `education` (school, degree,
+description), `hobbies` (items), `interests` (music, tv, movies,
+games, sports), `travel` (places), `links` (website, facebook,
+instagram, youtube, tiktok, x, other), `contact` (email, phone,
+whatsapp, telegram). Each section carries `privacy`:
+`public` | `friends` (mutual follow) | `only_me`. Unknown keys are
+dropped; invalid values are `400 VALIDATION`. Own `/api/me` returns all
+sections; `GET /api/users/:username` returns only sections the viewer
+may see.
 `@username` mentions in the bio are stored and linked by clients and
 the public profile page; they do not send notifications.
 
