@@ -1582,6 +1582,7 @@ function loadUsers() {
         + '<td class="muted">' + esc(fmtDate(u.createdAt)) + '</td>'
         + '<td><div class="actions">' + banBtn + adminBtn
         + '<button class="small" data-act="tick" data-id="' + u.id + '" data-name="' + esc(u.username) + '">Blue tick</button>'
+        + '<button class="small" data-act="badge" data-id="' + u.id + '" data-name="' + esc(u.username) + '">Badge</button>'
         + '<button class="small" data-act="force-logout" data-id="' + u.id + '" data-name="' + esc(u.username) + '"'
         + (isMe ? ' disabled title="You cannot force-logout yourself"' : protectedAdmin ? protectTitle : '') + '>Force logout</button>'
         + '<button class="small" data-act="reset" data-id="' + u.id + '" data-name="' + esc(u.username) + '"'
@@ -1702,6 +1703,17 @@ $('usersBody').addEventListener('click', function (e) {
     api('POST', '/api/admin/users/' + id + '/verified', { days: days })
       .then(function () { toast(days ? 'Blue tick given for ' + days + ' days' : 'Blue tick revoked'); loadUsers(); refreshBadges(); })
       .catch(function (err) { setRowButtonsDisabled(btn, false); toast(err.message, true); });
+  } else if (act === 'badge') {
+    var badgeId = window.prompt('Badge id for @' + name + ' (group-guardian, trusted-friend, first-post, creator, pro-creator, reel-star, rising-star, superstar, early-member, helpful, commenter, loved, storyteller, social-butterfly, group-founder, chatty, loyal, verified-star). Add " revoke" at the end to revoke:', 'group-guardian');
+    if (badgeId === null) return;
+    badgeId = badgeId.trim().toLowerCase();
+    var revoke = / revoke$/.test(badgeId);
+    if (revoke) badgeId = badgeId.replace(/ revoke$/, '').trim();
+    setRowButtonsDisabled(btn, true);
+    api('POST', '/api/admin/users/' + id + '/badges', { badgeId: badgeId, action: revoke ? 'revoke' : 'grant' })
+      .then(function () { toast(revoke ? 'Badge revoked' : 'Badge granted (claim notification sent)'); })
+      .catch(function (err) { toast(err.message, true); })
+      .then(function () { setRowButtonsDisabled(btn, false); });
   } else if (act === 'force-logout') {
     confirmModal('Force logout @' + name + '?', 'All their devices will be logged out now. Their password stays the same.', 'Force logout')
       .then(function (yes) {

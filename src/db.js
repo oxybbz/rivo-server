@@ -640,6 +640,24 @@ const MIGRATIONS_SQL = `
       created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       PRIMARY KEY (user_id, muted_id)
     );
+
+    -- Achievement badges (0.0.139): earned badges start 'claimable'
+    -- (with a claim notification) and become 'claimed' when the user
+    -- claims them; only claimed badges show in the profile collection
+    -- below the name. users.selected_badge is the ONE claimed badge
+    -- the user pinned beside their name everywhere (NULL = none).
+    CREATE TABLE IF NOT EXISTS user_badges (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      badge_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'claimable',
+      source TEXT NOT NULL DEFAULT 'rule',
+      earned_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      claimed_at TIMESTAMPTZ,
+      PRIMARY KEY (user_id, badge_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_badges_user ON user_badges(user_id, status);
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS selected_badge TEXT;
+    ALTER TABLE notifications ADD COLUMN IF NOT EXISTS badge_id TEXT;
 `;
 
 // Partial unique indexes are created separately and best-effort: if a

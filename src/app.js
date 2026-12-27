@@ -16,6 +16,7 @@ const { createS3Client } = require('./s3');
 const aiWork = require('./ai-work');
 const aiSticker = require('./ai-sticker');
 const { normalizeProfileLinks } = require('./social-links');
+const { BADGES, BADGE_BY_ID, badgeIconUrl, publicBadge, badgeSvg } = require('./badges');
 const { Readable } = require('stream');
 
 const USERNAME_RE = /^[a-z0-9_.]{3,30}$/;
@@ -182,9 +183,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 138,
-  latestVersionName: '0.0.138',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.138/rivo.apk',
+  latestVersionCode: 139,
+  latestVersionName: '0.0.139',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.139/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
   maintenanceMode: false,
@@ -243,6 +244,11 @@ function isVerifiedUser(row) {
   return new Date(row.verified_until).getTime() > Date.now();
 }
 
+function selectedBadgeShape(badgeId) {
+  const badge = badgeId && BADGE_BY_ID[badgeId];
+  return badge ? { id: badge.id, name: badge.name, iconUrl: badgeIconUrl(badge) } : null;
+}
+
 function publicUser(row, { includeEmail = false } = {}) {
   if (!row) return null;
   const user = {
@@ -256,6 +262,7 @@ function publicUser(row, { includeEmail = false } = {}) {
     isAi: Boolean(row.is_ai),
     aiRole: row.is_ai && row.ai_key && AI_BY_KEY[row.ai_key] ? AI_BY_KEY[row.ai_key].role : null,
     isPrivate: Boolean(row.is_private),
+    selectedBadge: selectedBadgeShape(row.selected_badge),
     createdAt: row.created_at,
   };
   if (includeEmail) {
@@ -440,6 +447,7 @@ function publicPost(row) {
         verified_until: row.author_verified_until,
       }),
       isAi: Boolean(row.author_is_ai),
+      selectedBadge: selectedBadgeShape(row.author_selected_badge),
       followersCount: Number(row.author_followers_count || 0),
     },
   };
@@ -2929,10 +2937,10 @@ async function createApp(options = {}) {
     const recipientRow = await getUserById(userId);
     if (recipientRow && recipientRow.is_ai) return null; // AI members need no notifications
     const { rows } = await query(
-      `INSERT INTO notifications (user_id, actor_id, type, post_id, message_id, group_id, title, body, text)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+      `INSERT INTO notifications (user_id, actor_id, type, post_id, message_id, group_id, title, body, text, badge_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
       [userId, actorId, type, postId, messageId, groupId,
-        extra.title || null, extra.body || null, extra.text || null]
+        extra.title || null, extra.body || null, extra.text || null, extra.badgeId || null]
     );
     const row = rows[0];
     const actor = await getUserById(actorId);
@@ -2945,6 +2953,7 @@ async function createApp(options = {}) {
       postId: row.post_id ? Number(row.post_id) : null,
       messageId: row.message_id ? Number(row.message_id) : null,
       groupId: row.group_id ? Number(row.group_id) : null,
+      badgeId: row.badge_id || null,
       isRead: Boolean(row.is_read),
       createdAt: row.created_at,
       actor: publicUser(actor),
@@ -3967,6 +3976,200 @@ async function createApp(options = {}) {
       followers: Number(counts.rows[0].followers),
       following: Number(counts.rows[0].following),
     }, posts.rows));
+  }));
+
+
+  // ---------- Achievement badges ----------
+  // Earned badges become 'claimable' + a claim notification; claiming
+  // puts them in the profile collection (below the name). The user
+  // pins ONE claimed badge beside their name everywhere.
+  async function badgeStats(userRow) {
+    const id = userRow.id;
+    const one = async (sql, params = [id]) => {
+      const { rows } = await query(sql, params);
+      return Number(rows[0] && rows[0].c || 0);
+    };
+    const [posts, reels, followers, following, comments, likesReceived,
+      stories, groupsCreated, groupOwnerDays, mutualFriends, messagesSent] =
+      await Promise.all([
+        one('SELECT COUNT(*) AS c FROM posts WHERE user_id = $1'),
+        one("SELECT COUNT(*) AS c FROM posts WHERE user_id = $1 AND media_type = 'reel'"),
+        one('SELECT COUNT(*) AS c FROM follows WHERE following_id = $1'),
+        one('SELECT COUNT(*) AS c FROM follows WHERE follower_id = $1'),
+        one('SELECT COUNT(*) AS c FROM comments WHERE user_id = $1'),
+        one(`SELECT COUNT(*) AS c FROM likes l JOIN posts p ON p.id = l.post_id
+             WHERE p.user_id = $1 AND l.user_id <> $1`),
+        one('SELECT COUNT(*) AS c FROM stories WHERE user_id = $1'),
+        one('SELECT COUNT(*) AS c FROM groups WHERE created_by = $1'),
+        (async () => {
+          const { rows } = await query(
+            'SELECT MIN(created_at) AS oldest FROM groups WHERE created_by = $1', [id]);
+          const oldest = rows[0] && rows[0].oldest;
+          return oldest ? Math.floor((Date.now() - new Date(oldest).getTime()) / 86400e3) : 0;
+        })(),
+        one(`SELECT COUNT(*) AS c FROM follows f1
+             JOIN follows f2 ON f2.follower_id = f1.following_id AND f2.following_id = f1.follower_id
+             WHERE f1.follower_id = $1`),
+        one('SELECT COUNT(*) AS c FROM messages WHERE sender_id = $1'),
+      ]);
+    const accountDays = userRow.created_at
+      ? Math.floor((Date.now() - new Date(userRow.created_at).getTime()) / 86400e3) : 0;
+    return {
+      posts, reels, followers: followers + Number(userRow.demo_followers || 0),
+      following, comments, likesReceived, stories, groupsCreated,
+      groupOwnerDays, mutualFriends, messagesSent,
+      accountDays, earlyMember: Number(id) <= 100 ? 1 : 0,
+      verified: isVerifiedUser(userRow) ? 1 : 0,
+    };
+  }
+
+  async function grantBadge(userId, badge, source = 'rule', actorId = null) {
+    const { rows } = await query(
+      `INSERT INTO user_badges (user_id, badge_id, status, source)
+       VALUES ($1, $2, 'claimable', $3) ON CONFLICT DO NOTHING RETURNING *`,
+      [userId, badge.id, source]
+    );
+    if (!rows.length) return null;
+    await notify(userId, actorId || userId, 'badge', null, null, null, {
+      allowSelf: true, badgeId: badge.id,
+      title: `New badge: ${badge.name}`,
+      body: `${badge.description}. Tap Claim to add it to your profile.`,
+      text: `New badge: ${badge.name}\n${badge.description}. Tap Claim to add it to your profile.`,
+    });
+    return rows[0];
+  }
+
+  // Check rules for one user; newly earned badges notify for claiming.
+  async function evaluateBadges(userId) {
+    const user = await getUserById(userId);
+    if (!user || user.is_ai || user.banned) return [];
+    const stats = await badgeStats(user);
+    const { rows: have } = await query(
+      'SELECT badge_id FROM user_badges WHERE user_id = $1', [userId]);
+    const haveIds = new Set(have.map((r) => r.badge_id));
+    const earned = [];
+    for (const badge of BADGES) {
+      if (haveIds.has(badge.id) || !badge.rule) continue;
+      if (Number(stats[badge.rule.stat] || 0) >= badge.rule.target) {
+        const row = await grantBadge(userId, badge, 'rule');
+        if (row) earned.push(badge.id);
+      }
+    }
+    return earned;
+  }
+  function evaluateBadgesSoon(userId) {
+    evaluateBadges(userId).catch((err) => console.warn('[rivo] badge check failed:', err.message));
+  }
+
+  async function badgeListFor(userRow, { withStats = false } = {}) {
+    const { rows } = await query(
+      'SELECT * FROM user_badges WHERE user_id = $1', [userRow.id]);
+    const byId = Object.fromEntries(rows.map((r) => [r.badge_id, r]));
+    const stats = withStats ? await badgeStats(userRow) : null;
+    return BADGES.map((b) => publicBadge(b, byId[b.id] || null, stats));
+  }
+
+  app.get('/badges/:name', (req, res) => {
+    const m = String(req.params.name || '').match(/^([a-z0-9-]+)\.(png|svg)$/);
+    const badge = m && BADGE_BY_ID[m[1]];
+    if (!badge) return res.status(404).end();
+    res.set('Cache-Control', 'public, max-age=86400');
+    if (badge.icon === 'png' && m[2] === 'png') {
+      return res.sendFile(path.join(__dirname, 'badge-icons', `${badge.id}.png`));
+    }
+    if (badge.icon !== 'png' && m[2] === 'svg') {
+      return res.type('image/svg+xml').send(badgeSvg(badge));
+    }
+    return res.status(404).end();
+  });
+
+  // Own badges: full catalog with status + progress (evaluates first,
+  // so a just-earned badge appears claimable with its notification).
+  app.get('/api/me/badges', auth, wrap(async (req, res) => {
+    await evaluateBadges(req.userId);
+    const me = await getUserById(req.userId);
+    return res.json({
+      badges: await badgeListFor(me, { withStats: true }),
+      selectedBadge: me.selected_badge || null,
+    });
+  }));
+
+  // Another user's claimed collection (profile, below the name).
+  app.get('/api/users/:id/badges', auth, wrap(async (req, res) => {
+    const userId = parseId(req.params.id);
+    if (!userId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    const target = await getUserById(userId);
+    if (!target || target.banned) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    if (userId !== req.userId && await isBlockedEither(req.userId, userId)) {
+      return fail(res, 404, 'NOT_FOUND', 'User not found');
+    }
+    const all = await badgeListFor(target);
+    return res.json({
+      badges: all.filter((b) => b.status === 'claimed'),
+      selectedBadge: target.selected_badge || null,
+    });
+  }));
+
+  app.post('/api/badges/:badgeId/claim', auth, wrap(async (req, res) => {
+    const badge = BADGE_BY_ID[String(req.params.badgeId || '')];
+    if (!badge) return fail(res, 404, 'NOT_FOUND', 'Badge not found');
+    await evaluateBadges(req.userId);
+    const { rows } = await query(
+      `UPDATE user_badges SET status = 'claimed', claimed_at = now()
+       WHERE user_id = $1 AND badge_id = $2 AND status = 'claimable' RETURNING *`,
+      [req.userId, badge.id]
+    );
+    if (!rows.length) {
+      const cur = await query(
+        'SELECT * FROM user_badges WHERE user_id = $1 AND badge_id = $2',
+        [req.userId, badge.id]);
+      if (cur.rows.length && cur.rows[0].status === 'claimed') {
+        return res.json({ ok: true, badge: publicBadge(badge, cur.rows[0]) });
+      }
+      return fail(res, 403, 'BADGE_LOCKED', 'You have not earned this badge yet');
+    }
+    return res.json({ ok: true, badge: publicBadge(badge, rows[0]) });
+  }));
+
+  // Pin ONE claimed badge beside the name (or null to remove).
+  app.post('/api/me/selected-badge', auth, wrap(async (req, res) => {
+    const badgeId = req.body && req.body.badgeId !== undefined ? req.body.badgeId : null;
+    if (badgeId !== null) {
+      const badge = BADGE_BY_ID[String(badgeId)];
+      if (!badge) return fail(res, 404, 'NOT_FOUND', 'Badge not found');
+      const { rows } = await query(
+        `SELECT * FROM user_badges WHERE user_id = $1 AND badge_id = $2 AND status = 'claimed'`,
+        [req.userId, badge.id]);
+      if (!rows.length) {
+        return fail(res, 403, 'BADGE_NOT_CLAIMED', 'Claim this badge first, then pin it beside your name');
+      }
+    }
+    const { rows } = await query(
+      'UPDATE users SET selected_badge = $1 WHERE id = $2 RETURNING *',
+      [badgeId, req.userId]);
+    return res.json({ ok: true, user: publicUser(rows[0], { includeEmail: true }) });
+  }));
+
+  // Admin grant/revoke any badge (grant = claimable + notification).
+  app.post('/api/admin/users/:id/badges', auth, requireAdmin, wrap(async (req, res) => {
+    const badge = BADGE_BY_ID[String((req.body || {}).badgeId || '')];
+    if (!badge) return fail(res, 404, 'NOT_FOUND', 'Badge not found');
+    const action = (req.body || {}).action || 'grant';
+    if (!['grant', 'revoke'].includes(action)) {
+      return fail(res, 400, 'VALIDATION', 'action must be grant or revoke');
+    }
+    const target = await adminTargetUser(req, res);
+    if (!target) return undefined;
+    if (action === 'revoke') {
+      await query('DELETE FROM user_badges WHERE user_id = $1 AND badge_id = $2',
+        [target.id, badge.id]);
+      if (target.selected_badge === badge.id) {
+        await query('UPDATE users SET selected_badge = NULL WHERE id = $1', [target.id]);
+      }
+      return res.json({ ok: true, action, badgeId: badge.id });
+    }
+    const row = await grantBadge(target.id, badge, 'admin', req.userId);
+    return res.json({ ok: true, action, badgeId: badge.id, alreadyHad: !row });
   }));
 
   app.get('/ai-avatars/:name', (req, res) => {
@@ -5166,7 +5369,7 @@ async function createApp(options = {}) {
     SELECT p.*, u.name AS author_name, u.username AS author_username,
       u.avatar_url AS author_avatar_url, p.user_id AS author_id,
       u.is_admin AS author_is_admin, u.verified_until AS author_verified_until,
-      COALESCE(u.is_ai, false) AS author_is_ai,
+      COALESCE(u.is_ai, false) AS author_is_ai, u.selected_badge AS author_selected_badge,
       (COALESCE(fer.c, 0) + COALESCE(u.demo_followers, 0)) AS author_followers_count,
       mt.title AS music_title, mt.artist AS music_artist,
       mt.access_token AS music_access_token,
@@ -5312,6 +5515,7 @@ async function createApp(options = {}) {
     }
     const found = await query(sql, [rows[0].id, req.userId]);
     await withPolls(found.rows, req.userId);
+    evaluateBadgesSoon(req.userId);
     return res.status(201).json({ post: publicPost(found.rows[0]) });
   }));
 
@@ -5667,7 +5871,7 @@ async function createApp(options = {}) {
     const { rows } = await query(
       `SELECT c.*, u.name AS author_name, u.username AS author_username, u.avatar_url AS author_avatar_url,
          u.is_admin AS author_is_admin, u.verified_until AS author_verified_until,
-         COALESCE(u.is_ai, false) AS author_is_ai,
+         COALESCE(u.is_ai, false) AS author_is_ai, u.selected_badge AS author_selected_badge,
          COALESCE(clc.c, 0) AS likes_count,
          (clm.user_id IS NOT NULL) AS liked_by_me
        FROM comments c JOIN users u ON u.id = c.user_id
@@ -5702,6 +5906,7 @@ async function createApp(options = {}) {
             verified_until: r.author_verified_until,
           }),
           isAi: Boolean(r.author_is_ai),
+          selectedBadge: selectedBadgeShape(r.author_selected_badge),
         },
       })),
     });
@@ -6980,6 +7185,7 @@ async function createApp(options = {}) {
 
   // ---------- Notifications ----------
   app.get('/api/notifications', auth, wrap(async (req, res) => {
+    await evaluateBadges(req.userId); // surface new claim notifications
     const { limit, offset, cursor } = pagination(req, 50, 100);
     const params = [req.userId];
     let cursorSql = '';
@@ -7011,6 +7217,10 @@ async function createApp(options = {}) {
         postId: r.post_id ? Number(r.post_id) : null,
         messageId: r.message_id ? Number(r.message_id) : null,
         groupId: r.group_id ? Number(r.group_id) : null,
+        badgeId: r.badge_id || null,
+        badge: r.badge_id && BADGE_BY_ID[r.badge_id]
+          ? { id: r.badge_id, name: BADGE_BY_ID[r.badge_id].name, iconUrl: badgeIconUrl(BADGE_BY_ID[r.badge_id]) }
+          : null,
         isRead: Boolean(r.is_read),
         createdAt: r.created_at,
         actor: {
