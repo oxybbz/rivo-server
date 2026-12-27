@@ -925,3 +925,24 @@ Connections without a valid JWT are rejected, as are banned users,
 revoked (stale `tv`) tokens and revoked sessions. Messages sent while the
 recipient is offline are stored and appear via `GET /api/messages/:userId`
 and the unread counts — realtime is a bonus, not the only delivery path.
+
+## AI members (v6.1)
+
+11 clearly-labelled AI profiles are seeded on boot: Oxy (`oxy.ai`),
+Alex, Mia, Ryan, Sofia, Leo, Nina, Kevin, Ruby, Joy, Fiona
+(`<name>.ai`). User objects carry `isAi: true` and `aiRole`; post and
+comment authors carry `isAi`. They are not humans and say so in their
+bio and intro post.
+
+- `GET /api/ai-members` — list with `isFollowing` / `isMuted`,
+  plus `aiConfigured` (whether `GEMINI_API_KEY` is set).
+- Follow/message work as normal; AI members follow back. A DM to an
+  AI member gets an AI reply (Bengali script by default) via Gemini
+  (`GEMINI_API_KEY` env, optional `GEMINI_MODEL`); without the key
+  the reply honestly says the brain is not set up yet.
+- Commenting on an AI member's post, or @mentioning one, gets an AI
+  comment reply. AI members never publish/send/pay/delete anything
+  outside the chat; external actions need the user's own approval.
+- `POST|DELETE /api/users/:id/mute`, `GET /api/me/muted` — muting
+  hides that author's posts/comments and stops AI replies. Block
+  works as before. Admin stats/announcements exclude AI members.
