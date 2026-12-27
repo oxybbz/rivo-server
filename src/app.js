@@ -1966,6 +1966,37 @@ function downloadPage(settings) {
   });
 }
 
+
+const BIMI_LOGO_SVG = '<svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" width="512" height="512" viewBox="0 0 512 512">'
+  + '<title>Rivo</title>'
+  + '<rect width="512" height="512" fill="#111114"/>'
+  + '<path fill="#ffffff" d="M256 108c-74 0-118 58-118 148 0 34 4 78 10 104 3 14 20 18 30 8 8-8 18-8 26 0 10 10 24 14 36 8 10-5 22-5 32 0 12 6 26 2 36-8 8-8 18-8 26 0 10 10 27 6 30-8 6-26 10-70 10-104 0-90-44-148-118-148z"/>'
+  + '<ellipse cx="216" cy="238" rx="17" ry="26" fill="#111114"/>'
+  + '<ellipse cx="296" cy="238" rx="17" ry="26" fill="#111114"/>'
+  + '</svg>';
+
+const COPY_CODE_JS = "(function(){var code=(location.hash||'').replace(/^#/,'');var el=document.getElementById('code'),msg=document.getElementById('msg'),btn=document.getElementById('copy');if(!/^\\d{6}$/.test(code)){el.textContent='------';msg.textContent='Open the Copy code button from your Rivo email.';btn.disabled=true;return;}el.textContent=code;function done(){msg.textContent='Copied. Now paste it in the Rivo app.';btn.textContent='Copied';}function fallback(){var r=document.createRange();r.selectNodeContents(el);var sel=getSelection();sel.removeAllRanges();sel.addRange(r);try{document.execCommand('copy');done();}catch(e){msg.textContent='Long-press the code to copy it.';}}function copy(){if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(code).then(done).catch(fallback);}else{fallback();}}btn.addEventListener('click',copy);copy();})();";
+
+function copyCodePage() {
+  return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width,initial-scale=1">'
+    + '<meta name="referrer" content="no-referrer"><meta name="robots" content="noindex,nofollow">'
+    + '<title>Copy your Rivo code</title>'
+    + '<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;'
+    + 'background:#04120a;color:#f2fff6;font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;padding:20px;box-sizing:border-box}'
+    + '.card{max-width:420px;width:100%;background:#0a2415;border:1px solid rgba(255,255,255,.14);border-radius:24px;padding:34px 26px;text-align:center}'
+    + 'img{width:84px;height:84px;border-radius:22px}h1{font-size:24px;margin:16px 0 6px}'
+    + 'p{color:#a9c8b4;font-size:16px;line-height:1.5;margin:0 0 20px}'
+    + '#code{font-size:44px;font-weight:900;letter-spacing:10px;color:#4ade80;background:#04120a;'
+    + 'border:1px solid rgba(74,222,128,.45);border-radius:18px;padding:20px 8px;user-select:all;-webkit-user-select:all}'
+    + 'button{margin-top:18px;width:100%;border:0;border-radius:999px;padding:16px;font-size:18px;font-weight:900;'
+    + 'background:#22c55e;color:#04120a;cursor:pointer}#msg{min-height:24px;margin-top:14px;color:#4ade80;font-weight:700}</style></head>'
+    + '<body><main class="card"><img src="/logo.png?v=4" alt="Rivo ghost logo">'
+    + '<h1>Your Rivo code</h1><p>Tap Copy, then paste it in the Rivo app. Never share this code.</p>'
+    + '<div id="code">------</div><button id="copy" type="button">Copy code</button><div id="msg"></div></main>'
+    + '<script src="/copy-code.js"></script></body></html>';
+}
+
 function privacyPage() {
   const body = webNav()
     + '<div class="wrap"><div class="prose"><div class="prose-card">'
@@ -2297,7 +2328,8 @@ async function createApp(options = {}) {
     if (req.path === '/admin' || req.path === '/admin/') return adminHelmet(req, res, next);
     if (req.path === '/' || req.path === '/download' || req.path === '/privacy'
       || req.path.startsWith('/u/') || req.path.startsWith('/fonts/')
-      || req.path === '/site.js') return webHelmet(req, res, next);
+      || req.path === '/site.js' || req.path === '/copy-code'
+      || req.path === '/copy-code.js') return webHelmet(req, res, next);
     return apiHelmet(req, res, next);
   });
   const corsOrigins = (process.env.CORS_ORIGIN || '*').split(',').map((s) => s.trim()).filter(Boolean);
@@ -2767,6 +2799,7 @@ async function createApp(options = {}) {
       `Your Rivo ${copy.codeLabel} is: ${code}`,
       '',
       `Enter this code in the Rivo app to ${copy.action}.`,
+      `Copy the code: ${SITE_URL}/copy-code#${code}`,
       'It is valid for 10 minutes and can be used only once.',
       '',
       'Security note: never share this code with anyone. Rivo will never ask for it.',
@@ -2800,7 +2833,16 @@ async function createApp(options = {}) {
       + '</td></tr>'
       + '<tr><td align="center" style="padding:26px 36px 0;">'
       + '<div style="background:#04120a;border:1px solid rgba(74,222,128,0.45);border-radius:18px;padding:22px 12px;">'
-      + `<span style="font-size:42px;font-weight:900;letter-spacing:10px;color:#4ade80;">${escapeHtml(code)}</span>`
+      + `<span style="font-size:42px;font-weight:900;letter-spacing:10px;color:#4ade80;-webkit-user-select:all;user-select:all;">${escapeHtml(code)}</span>`
+      + '</div>'
+      // Email clients strip JavaScript, so a real clipboard copy inside
+      // Gmail is impossible. The button opens our copy page with the
+      // code in the URL fragment (#...), which is never sent to the
+      // server; that page copies it with one tap.
+      + '<div style="margin-top:16px;">'
+      + `<a href="${SITE_URL}/copy-code#${escapeHtml(code)}" `
+      + 'style="display:inline-block;background:#22c55e;color:#04120a;font-size:17px;font-weight:900;'
+      + 'text-decoration:none;padding:14px 34px;border-radius:999px;">Copy code</a>'
       + '</div>'
       + '<p style="font-size:16px;color:#a9c8b4;margin:16px 0 0;">'
       + 'This code is valid for <strong style="color:#f2fff6;">10 minutes</strong> and can be used only once.</p>'
@@ -3656,6 +3698,29 @@ async function createApp(options = {}) {
     return res.type('html').send(downloadPage(settings));
   }));
   app.get('/privacy', publicPageLimiter, (req, res) => res.type('html').send(privacyPage()));
+  // Copy-code page linked from account-code emails. The code rides in
+  // the URL fragment (#123456), so it never reaches the server/logs;
+  // page JS reads it locally and copies on tap (auto-copy attempt too).
+  app.get('/copy-code', publicPageLimiter, (req, res) => {
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.type('html').send(copyCodePage());
+  });
+  app.get('/copy-code.js', publicPageLimiter, (req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.send(COPY_CODE_JS);
+  });
+  // BIMI logo (SVG Tiny PS) for a future custom sending domain:
+  // Gmail shows it as sender avatar only with DMARC p=quarantine/reject
+  // + a VMC/CMC certificate + default._bimi DNS record. Hosting the
+  // logo here is the free part we can do now.
+  app.get('/bimi-logo.svg', (req, res) => {
+    res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.send(BIMI_LOGO_SVG);
+  });
   app.get('/.well-known/assetlinks.json', (req, res) => res.type('application/json').send(JSON.stringify([{
     relation: ['delegate_permission/common.handle_all_urls'],
     target: {
