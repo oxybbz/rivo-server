@@ -1014,3 +1014,8 @@ ageDays*2 + messages/10 + members*5. Colour tiers Starter/Green/
 Blue/Purple/Pink/Orange/Ruby/Gold/Diamond/Rainbow/Legend.
 `group.level` on group objects; icon `GET /group-level/<1-100>.svg`
 (original glow shield with level number).
+
+
+## Badge size fix (0.0.141)
+
+Profile badge collection below username uses compact 23px Discord-like icons in a wrapping row; pinned name badge is 18px. Badge sheet grid icons are larger at 88px.
