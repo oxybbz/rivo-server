@@ -1684,6 +1684,27 @@ async function main() {
     check('reset email contains 6-digit code + 10 minute note',
       /^\d{6}$/.test(resetCode) && resetMail.text.includes(resetCode)
       && resetMail.text.includes('10 minutes'));
+    check('reset email has Copy code button + copy link with code fragment',
+      resetMail.html.includes('>Copy code</a>')
+      && resetMail.html.includes(`https://rivo-server-r5sl.onrender.com/copy-code#${resetCode}`)
+      && resetMail.text.includes(`Copy the code: https://rivo-server-r5sl.onrender.com/copy-code#${resetCode}`));
+    raw = await fetch(`${base}/copy-code`);
+    const copyPage = await raw.text();
+    check('copy-code page serves button + external script, noindex',
+      raw.status === 200 && copyPage.includes('id="copy"')
+      && copyPage.includes('/copy-code.js')
+      && (raw.headers.get('x-robots-tag') || '').includes('noindex'));
+    raw = await fetch(`${base}/copy-code.js`);
+    const copyJs = await raw.text();
+    check('copy-code.js reads fragment + clipboard with fallback',
+      raw.status === 200 && copyJs.includes('location.hash')
+      && copyJs.includes('navigator.clipboard') && copyJs.includes('execCommand'));
+    raw = await fetch(`${base}/bimi-logo.svg`);
+    const bimi = await raw.text();
+    check('bimi-logo.svg is SVG Tiny PS ghost for Gmail avatar setup',
+      raw.status === 200
+      && (raw.headers.get('content-type') || '').includes('image/svg+xml')
+      && bimi.includes('baseProfile="tiny-ps"') && bimi.includes('<title>Rivo</title>'));
     check('reset email is English-only rich HTML with ghost logo + code box',
       resetMail.html.includes('https://rivo-server-r5sl.onrender.com/logo.png')
       && resetMail.html.includes(resetCode)
