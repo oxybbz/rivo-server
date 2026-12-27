@@ -217,7 +217,7 @@ async function main() {
   const sentEmails = [];
   const mailer = async (msg) => { sentEmails.push(msg); return { sent: true }; };
 
-  const { server, db, close, maintenance } = await createApp({ verifyGoogleToken, mailer });
+  const { server, db, close, maintenance } = await createApp({ verifyGoogleToken, googleOAuthClientId: 'test-oauth-client-id', mailer });
   await new Promise((resolve) => server.listen(0, resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   console.log(`[smoke] server at ${base}`);
@@ -343,6 +343,21 @@ async function main() {
     ]);
     check('bob received realtime message:new', realtimeMsg.text === 'Hello Bob!' && realtimeMsg.sender.username === 'alice');
 
+    // Native background message notification poll: unread DM event
+    // with sender + preview, dedupe cursor via after=latestId.
+    r = await req('GET', '/api/messages/pending?wait=0&after=0', { token: bob.token });
+    check('message pending returns DM sender+preview',
+      r.status === 200 && r.data.events.some((e) => e.type === 'message'
+        && e.preview === 'Hello Bob!' && e.sender.username === 'alice'
+        && e.notificationId > 0));
+    const bobPendingLatest = r.data.latestId;
+    r = await req('GET', `/api/messages/pending?wait=0&after=${bobPendingLatest}`, { token: bob.token });
+    check('message pending after cursor dedupes', r.status === 200 && r.data.events.length === 0);
+    r = await req('GET', '/api/messages/pending?wait=0&after=0', { token: alice.token });
+    const alicePendingLatest = r.data.latestId;
+    const alicePendingWait = req('GET',
+      `/api/messages/pending?wait=5&after=${alicePendingLatest}`, { token: alice.token });
+
     // Bob replies via Socket.io with ack
     const aliceReceived = new Promise((resolve) => aliceSocket.once('message:new', resolve));
     const ack = await new Promise((resolve) => {
@@ -354,6 +369,10 @@ async function main() {
       new Promise((_, reject) => setTimeout(() => reject(new Error('socket reply timeout')), 5000)),
     ]);
     check('alice received realtime reply', replyMsg.text === 'Hi Alice!');
+    const alicePending = await alicePendingWait;
+    check('message pending long-poll wakes on new DM',
+      alicePending.status === 200 && alicePending.data.events.some((e) =>
+        e.type === 'message' && e.preview === 'Hi Alice!' && e.sender.username === 'bob'));
 
     // ---------- Voice/video call signaling ----------
     const waitEvent = (socket, event, ms = 5000) => Promise.race([
@@ -601,6 +620,11 @@ async function main() {
     r = await req('GET', '/api/notifications', { token: bob.token });
     check('notifications unread 0 after read', r.data.unreadCount === 0);
 
+    // Google config endpoint reports configured + public client id
+    r = await req('GET', '/api/auth/google/config');
+    check('google config configured with client id',
+      r.status === 200 && r.data.configured === true
+      && r.data.clientId === 'test-oauth-client-id');
     // Google: new user created, then same token logs in, then link to Alice
     r = await req('POST', '/api/auth/google', { body: { idToken: 'fake-token-new' } });
     check('google new user created 201', r.status === 201 && r.data.isNewUser === true && r.data.user.username === 'carol');
@@ -719,6 +743,11 @@ async function main() {
     check('group_message notification with groupId',
       r.data.notifications.some((n) => n.type === 'group_message'
         && n.groupId === groupId && n.actor.username === 'gina'));
+    r = await req('GET', '/api/messages/pending?wait=0&after=0', { token: hank.token });
+    check('message pending returns group sender+preview+group',
+      r.status === 200 && r.data.events.some((e) => e.type === 'group_message'
+        && e.groupId === groupId && e.groupName === 'Study Group'
+        && e.preview === 'Hello group!' && e.sender.username === 'gina'));
     r = await req('GET', '/api/notifications', { token: bob.token });
     check('non-group notifications have groupId null',
       r.data.notifications.length > 0 && r.data.notifications.every((n) => n.groupId === null));
@@ -1730,10 +1759,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 41, name 5.8, apkUrl GitHub release v5.8)',
-      r.status === 200 && r.data.latestVersionCode === 41
-      && r.data.latestVersionName === '5.8'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v5.8/rivo.apk'
+    check('app-version defaults (code 42, name 5.9, apkUrl GitHub release v5.9)',
+      r.status === 200 && r.data.latestVersionCode === 42
+      && r.data.latestVersionName === '5.9'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v5.9/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price $0.99 USD, not verified, no pending',
