@@ -974,3 +974,43 @@ pins ONE claimed badge beside their name everywhere
 - `POST /api/admin/users/:id/badges` `{badgeId, action: grant|revoke}` — admin grant (claim notification) / revoke.
 - Icons: `GET /badges/<id>.png` (owner-supplied shield/handshake,
   colourful glow) and `GET /badges/<id>.svg` (generated glossy badges).
+
+## Premium name sticker + avatar decoration + group level (0.0.140)
+
+60 badges total: 18 original + 42 owner-supplied pictures
+(background removed, colourful glow, `badge-icons/*.png`) with rules
+(Crown Royal 500 followers, Crystal Creator 25 posts, Eagle 10 reels,
+Helper Pro 100 comments, Connector 100 following, Social Star 5 mutual,
+Connected 25 mutual, Chat Ninja 500 messages, Smart Creator 25 stories,
+Royal Member 365 days, Diamond 500 likes, Group Builder 3 groups,
+Challenger 25 comments, Crystal Star 250 followers, Royal Star 5,000,
+Flame 1,000 likes, Warrior 250 comments, Lightning 1,000 messages,
+Bolt 25 reels, Shield Star 365-day group, Phoenix 100 posts, Wave 50
+stories, Sun 2,500 followers, Vortex 250 following, Ghost first 50,
+Blue Diamond + VIP = Premium, Earth 500 following) and staff-only
+badges (admin grant only: Owner, Super Admin, Admin, Manager,
+National Manager, Support Admin, Agent, OXZAi Member, Staff 1-6).
+
+Premium = active blue-tick plan ($0.99/1mo, $1.79/2mo, $7.99/12mo) or
+admin. Premium users put an animated sticker/emoji beside their name
+(Telegram-style): premium-pack emoji, a claimed badge, or their own
+sticker. Non-premium gets 403 `PREMIUM_REQUIRED` + plans (upsell).
+Expired premium hides the sticker/decoration everywhere.
+
+- `GET /api/me/premium-stickers` — premium state, plans, sticker pack,
+  claimed badges, own stickers, avatar decoration catalog + current.
+- `POST /api/me/name-sticker` `{sticker: "emoji:🔥"|"badge:<id>"|"custom:<url>"|null}`
+- `POST /api/me/avatar-decoration` `{decoration: <id>|null}` — original
+  hanging ghost/blob, frames, crown, cat ears, wings, sparkles
+  (CSS/SVG, reduced-motion respected). No copied assets.
+- `POST /api/admin/users/:id/premium` `{days}` — admin grant/revoke
+  Premium (0 = revoke; stacks on remaining time).
+- User objects carry `premium`, `nameSticker`, `avatarDecoration`.
+
+Group level badge: shown ONLY on the group (chat list, group header,
+group info) — nobody can claim/pin/use it; it is not in the user
+badge catalog. Level 1-100, 20 points/level, points =
+ageDays*2 + messages/10 + members*5. Colour tiers Starter/Green/
+Blue/Purple/Pink/Orange/Ruby/Gold/Diamond/Rainbow/Legend.
+`group.level` on group objects; icon `GET /group-level/<1-100>.svg`
+(original glow shield with level number).
