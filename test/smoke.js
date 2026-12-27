@@ -2127,10 +2127,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 139, name 0.0.139, apkUrl GitHub release v0.0.139)',
-      r.status === 200 && r.data.latestVersionCode === 139
-      && r.data.latestVersionName === '0.0.139'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.139/rivo.apk'
+    check('app-version defaults (code 140, name 0.0.140, apkUrl GitHub release v0.0.140)',
+      r.status === 200 && r.data.latestVersionCode === 140
+      && r.data.latestVersionName === '0.0.140'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.140/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price $0.99 USD, not verified, no pending',
@@ -4291,8 +4291,10 @@ async function main() {
       check('badge user first post', r.status === 201);
       r = await req('GET', '/api/me/badges', { token: bTok });
       const byId = Object.fromEntries((r.data.badges || []).map((b) => [b.id, b]));
-      check('badges catalog 18 with first-post claimable + progress',
-        r.status === 200 && r.data.badges.length === 18
+      check('badges catalog 60 with first-post claimable + progress',
+        r.status === 200 && r.data.badges.length === 60
+        && byId['manager'].staff === true && byId['national-manager'].staff === true
+        && byId.vip.premium === true && byId['crown-royal'].iconUrl === '/badges/crown-royal.png'
         && byId['first-post'].status === 'claimable'
         && byId['group-guardian'].target === 100
         && byId['trusted-friend'].iconUrl === '/badges/trusted-friend.png'
@@ -4340,6 +4342,87 @@ async function main() {
       check('svg badge served colorful', svgRes.status === 200 && svgText.includes('linearGradient'));
       r = await req('POST', '/api/me/selected-badge', { token: bTok, body: { badgeId: null } });
       check('unpin badge', r.status === 200 && r.data.user.selectedBadge === null);
+
+      // Premium name sticker: locked for non-premium, admin grant unlocks
+      r = await req('GET', '/api/me/premium-stickers', { token: bTok });
+      check('premium stickers locked data + plans',
+        r.status === 200 && r.data.premium === false
+        && r.data.stickers.length === 20 && r.data.plans.length === 3);
+      r = await req('POST', '/api/me/name-sticker',
+        { token: bTok, body: { sticker: 'emoji:🔥' } });
+      check('non-premium name sticker 403 PREMIUM_REQUIRED',
+        r.status === 403 && r.data.code === 'PREMIUM_REQUIRED');
+      r = await req('POST', `/api/admin/users/${bId}/premium`,
+        { token: boss.token, body: { days: 30 } });
+      check('admin grant premium', r.status === 200 && Boolean(r.data.premiumUntil));
+      r = await req('POST', '/api/me/name-sticker',
+        { token: bTok, body: { sticker: 'emoji:🔥' } });
+      check('premium emoji name sticker set',
+        r.status === 200 && r.data.user.premium === true
+        && r.data.user.nameSticker.emoji === '🔥'
+        && r.data.user.nameSticker.anim === 'bounce');
+      r = await req('GET', '/api/users/badgeuser', { token: aiUser.token });
+      check('name sticker visible to others',
+        r.data.user.nameSticker && r.data.user.nameSticker.emoji === '🔥');
+      r = await req('POST', '/api/me/name-sticker',
+        { token: bTok, body: { sticker: 'badge:superstar' } });
+      check('unclaimed badge sticker 403', r.status === 403);
+      r = await req('POST', '/api/me/name-sticker',
+        { token: bTok, body: { sticker: 'badge:first-post' } });
+      check('claimed badge as name sticker',
+        r.status === 200 && r.data.user.nameSticker.type === 'badge');
+      // Staff badge grant (Manager) + claim + pin
+      r = await req('POST', `/api/admin/users/${bId}/badges`,
+        { token: boss.token, body: { badgeId: 'manager', action: 'grant' } });
+      check('admin grant manager staff badge', r.status === 200);
+      r = await req('POST', '/api/badges/manager/claim', { token: bTok });
+      check('claim manager badge', r.status === 200 && r.data.badge.staff === true);
+      const mgrIcon = await fetch(`${base}/badges/manager.png`);
+      check('manager badge png served', mgrIcon.status === 200
+        && /image\/png/.test(mgrIcon.headers.get('content-type') || ''));
+      // Avatar decoration: premium choose/remove, original catalog
+      r = await req('GET', '/api/me/premium-stickers', { token: bTok });
+      check('avatar decorations catalog', r.data.avatarDecorations.length === 12
+        && r.data.avatarDecorations[0].id === 'hanging-ghost');
+      r = await req('POST', '/api/me/avatar-decoration',
+        { token: bTok, body: { decoration: 'hanging-ghost' } });
+      check('premium avatar decoration set',
+        r.status === 200 && r.data.user.avatarDecoration.id === 'hanging-ghost');
+      r = await req('POST', '/api/me/avatar-decoration',
+        { token: bTok, body: { decoration: 'nope' } });
+      check('unknown avatar decoration 400', r.status === 400);
+      r = await req('POST', '/api/me/avatar-decoration',
+        { token: bTok, body: { decoration: null } });
+      check('avatar decoration removed',
+        r.status === 200 && !r.data.user.avatarDecoration);
+      r = await req('POST', '/api/me/avatar-decoration',
+        { token: bTok, body: { decoration: 'neon-frame' } });
+      check('premium avatar decoration re-set', r.status === 200);
+
+      // Premium revoke hides name sticker
+      r = await req('POST', `/api/admin/users/${bId}/premium`,
+        { token: boss.token, body: { days: 0 } });
+      check('admin revoke premium', r.status === 200);
+      r = await req('GET', '/api/users/badgeuser', { token: aiUser.token });
+      check('name sticker hidden after premium expires',
+        !r.data.user.nameSticker && r.data.user.premium === false
+        && !r.data.user.avatarDecoration);
+
+      // Group level badge: only on group, level by age/activity
+      r = await req('POST', '/api/groups',
+        { token: bTok, body: { name: 'Level Group', memberIds: [aiUser.user.id] } });
+      check('group created with level badge',
+        r.status === 201 && r.data.group.level
+        && r.data.group.level.level >= 1 && r.data.group.level.level <= 100
+        && r.data.group.level.iconUrl === `/group-level/${r.data.group.level.level}.svg`);
+      const lvlIcon = await fetch(`${base}/group-level/13.svg`);
+      const lvlText = await lvlIcon.text();
+      check('group level icon svg glow + number',
+        lvlIcon.status === 200 && lvlText.includes('linearGradient')
+        && lvlText.includes('>13</text>'));
+      r = await req('GET', '/api/me/badges', { token: bTok });
+      check('group level not in user badge catalog (cannot pin)',
+        !r.data.badges.some((b) => b.id.includes('group-level')));
     }
 
     console.log(`\n[smoke] ALL ${passed} CHECKS PASSED`);
