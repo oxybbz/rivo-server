@@ -14,6 +14,8 @@ const { Server } = require('socket.io');
 const { createDb } = require('./db');
 const { createS3Client } = require('./s3');
 const aiWork = require('./ai-work');
+const aiSticker = require('./ai-sticker');
+const { normalizeProfileLinks } = require('./social-links');
 const { Readable } = require('stream');
 
 const USERNAME_RE = /^[a-z0-9_.]{3,30}$/;
@@ -180,9 +182,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 136,
-  latestVersionName: '0.0.136',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.136/rivo.apk',
+  latestVersionCode: 138,
+  latestVersionName: '0.0.138',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.138/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
   maintenanceMode: false,
@@ -299,7 +301,7 @@ const PROFILE_DETAIL_FIELDS = {
   travel: { places: 520 },
   links: {
     website: 320, facebook: 320, instagram: 320, youtube: 320,
-    tiktok: 320, x: 320, other: 520,
+    tiktok: 320, x: 320, telegram: 320, other: 520,
   },
   contact: { email: 254, phone: 40, whatsapp: 40, telegram: 120 },
 };
@@ -347,6 +349,9 @@ function sanitizeProfileDetails(input) {
     }
   }
   if (out.contact.email && !EMAIL_RE.test(out.contact.email)) return null;
+  // Social links: usernames become canonical profile URLs; URLs must
+  // be on the platform's own domain (no look-alike links).
+  if (!normalizeProfileLinks(out)) return null;
   return out;
 }
 
@@ -359,7 +364,23 @@ function parseProfileDetails(row) {
   } catch {
     parsed = null;
   }
-  return sanitizeProfileDetails(parsed || {}) || emptyProfileDetails();
+  const clean = sanitizeProfileDetails(parsed || {});
+  if (clean) return clean;
+  // Legacy row with a now-invalid link: keep other sections, clear
+  // only the bad link fields instead of dropping everything.
+  const fallback = sanitizeProfileDetails({ ...(parsed || {}), links: {} })
+    || emptyProfileDetails();
+  const rawLinks = (parsed && parsed.links) || {};
+  for (const field of Object.keys(fallback.links)) {
+    if (field !== 'privacy' && typeof rawLinks[field] === 'string') {
+      fallback.links[field] = rawLinks[field].trim().slice(0, 520);
+    }
+  }
+  if (['public', 'friends', 'only_me'].includes(rawLinks.privacy)) {
+    fallback.links.privacy = rawLinks.privacy;
+  }
+  normalizeProfileLinks(fallback, { lenient: true });
+  return fallback;
 }
 
 function filterProfileDetails(details, { isOwner = false, isFriend = false } = {}) {
@@ -3191,6 +3212,71 @@ async function createApp(options = {}) {
       attachmentUrl: aiDataUrl(buf, mime), attachmentName: filename, attachmentType: mime,
     });
   }
+
+  function dataUrlBuffer(url) {
+    const m = String(url || '').match(/^data:([^;]+);base64,([A-Za-z0-9+/=]+)$/);
+    return m ? { mime: m[1], buffer: Buffer.from(m[2], 'base64') } : null;
+  }
+  async function aiStickerReply(aiRow, userId, latestText, attachment) {
+    const req = aiSticker.parseStickerRequest(latestText);
+    const hasMedia = attachment && /^(image|video)\//.test(attachment.type || '');
+    if (!req && !hasMedia) return false;
+    if (req && req.kind === 'sticker-pack') {
+      const { rows } = await query(
+        `SELECT attachment_url, attachment_name FROM messages
+         WHERE sender_id = $1 AND recipient_id = $2 AND attachment_name LIKE 'rivo-sticker%'
+           AND deleted_at IS NULL ORDER BY id DESC LIMIT 30`, [aiRow.id, userId]);
+      const files = rows.map((r, i) => {
+        const d = dataUrlBuffer(r.attachment_url);
+        return d ? { name: `sticker-${i + 1}.webp`, data: d.buffer } : null;
+      }).filter(Boolean);
+      if (!files.length) {
+        await sendMessage(aiRow.id, userId, 'আগে ছবি/video দিয়ে sticker বানাও, তারপর “sticker pack দাও” বললেই pack zip দেব।');
+        return true;
+      }
+      await aiSendFile(aiRow, userId, `📦 Sticker pack ready — ${files.length}টা sticker।`,
+        'rivo-sticker-pack.zip', 'application/zip', aiWork.makeZip(files));
+      return true;
+    }
+    if (!req) return false; // media without sticker ask: normal chat
+    let media = hasMedia ? attachment : null;
+    if (!media) {
+      const { rows } = await query(
+        `SELECT attachment_url, attachment_type, attachment_name FROM messages
+         WHERE sender_id = $1 AND recipient_id = $2 AND attachment_url IS NOT NULL
+           AND (attachment_type LIKE 'image/%' OR attachment_type LIKE 'video/%')
+           AND deleted_at IS NULL ORDER BY id DESC LIMIT 1`, [userId, aiRow.id]);
+      if (rows[0]) media = { url: rows[0].attachment_url, type: rows[0].attachment_type, name: rows[0].attachment_name };
+    }
+    try {
+      let sticker;
+      if (media) {
+        const d = dataUrlBuffer(media.url);
+        if (!d) throw new Error('bad media');
+        await sendMessage(aiRow.id, userId, '✨ Sticker বানাচ্ছি…');
+        sticker = (media.type || '').startsWith('video/')
+          ? await aiSticker.makeVideoSticker(d.buffer, (media.name || 'mp4').split('.').pop(), { text: req.text })
+          : await aiSticker.makeImageSticker(d.buffer, { text: req.text });
+      } else {
+        const prompt = latestText.replace(/(sticker|স্টিকার|banau|banao|make|বানাও|text\s*:[^]*$)/gi, '').trim();
+        if (!prompt) {
+          await sendMessage(aiRow.id, userId, 'ছবি বা ছোট video পাঠিয়ে লেখো “sticker বানাও” — চাইলে text: Hello দিলে লেখাও বসবে। Video হলে animated sticker হবে।');
+          return true;
+        }
+        await sendMessage(aiRow.id, userId, '✨ Sticker বানাচ্ছি…');
+        const img = await aiWork.generateAiImage(prompt, options.aiImageFetch || fetch, options.aiSleep);
+        if (!img) throw new Error('image route failed');
+        sticker = await aiSticker.makeImageSticker(img.buffer, { text: req.text });
+      }
+      await aiSendFile(aiRow, userId,
+        '✨ Sticker ready! Chat-এই পাঠালাম — save করতে চাইলে “sticker pack দাও” বলো।',
+        'rivo-sticker.webp', sticker.mime, sticker.buffer);
+    } catch (err) {
+      console.warn('[rivo] AI sticker failed:', err.message);
+      await sendMessage(aiRow.id, userId, 'দুঃখিত, এই ছবি/video থেকে sticker বানাতে পারলাম না। ছোট ছবি বা ৩ সেকেন্ডের video দিয়ে আবার try করো।');
+    }
+    return true;
+  }
   // AI-member work in DM: image/file/website/plan/research/translate/
   // summary/youtube/post-draft. Returns true when handled.
   async function aiWorkReply(aiRow, userId, member, history, latestText) {
@@ -3300,7 +3386,7 @@ async function createApp(options = {}) {
     await sendMessage(aiRow.id, userId, `${heads[intent.kind] || '✅'}\n${body}`.slice(0, 1900));
     return true;
   }
-  async function aiReplyDm(aiRow, userId, latestText) {
+  async function aiReplyDm(aiRow, userId, latestText, attachment) {
     try {
       if (!aiRateOk(userId, aiRow.id)) return;
       if (await isMutedBy(userId, aiRow.id)) return;
@@ -3319,6 +3405,7 @@ async function createApp(options = {}) {
         'UPDATE messages SET is_read = true WHERE sender_id = $1 AND recipient_id = $2 AND is_read = false',
         [userId, aiRow.id]
       );
+      if (await aiStickerReply(aiRow, userId, latestText.slice(0, 2000), attachment)) return;
       if (await aiWorkReply(aiRow, userId, member, history, latestText.slice(0, 2000))) return;
       const reply = await aiGenerate(member, history, latestText.slice(0, 2000));
       if (!reply) return;
@@ -4714,7 +4801,7 @@ async function createApp(options = {}) {
       ? parseProfileDetails(me)
       : sanitizeProfileDetails(req.body.profileDetails);
     if (!profileDetails) {
-      return fail(res, 400, 'VALIDATION', 'profileDetails is not valid');
+      return fail(res, 400, 'VALIDATION', 'Profile details are not valid — check social links (username or the platform link) and birthday');
     }
     const { rows } = await query(
       'UPDATE users SET name = $1, bio = $2, avatar_url = $3, cover_url = $4, hide_like_counts = $5, is_private = $6, profile_details = $7 WHERE id = $8 RETURNING *',
@@ -6635,8 +6722,9 @@ async function createApp(options = {}) {
         attachmentUrl,
         attachmentName: attachmentUrl ? String(req.body.attachmentName || 'file').slice(0, 120) : null,
         attachmentType: attachmentUrl ? String(req.body.attachmentType || '').slice(0, 80) : null });
-    if (recipient.is_ai && text) {
-      setImmediate(() => { aiReplyDm(recipient, req.userId, text); });
+    if (recipient.is_ai && (text || attachmentUrl)) {
+      const att = attachmentUrl ? { url: attachmentUrl, type: String(req.body.attachmentType || ''), name: String(req.body.attachmentName || 'file') } : null;
+      setImmediate(() => { aiReplyDm(recipient, req.userId, text, att); });
     }
     return res.status(201).json({ message });
   }));

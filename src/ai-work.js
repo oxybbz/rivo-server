@@ -68,6 +68,7 @@ function parseAiWorkIntent(text) {
 
 const AI_WORK_HELP = [
   'আমি Rivo-র ভিতরে এই কাজগুলো করতে পারি:',
+  '✨ Sticker: ছবি/video পাঠিয়ে “sticker বানাও” (text: Hello দিলে লেখা বসবে), “sticker pack দাও”',
   '🎨 ছবি: “একটা বিড়ালের ছবি বানাও” / !image cat',
   '🌐 Website: “portfolio website বানাও” / !website portfolio',
   '📄 File/code: “index.html file বানাও” / !file main.py',
