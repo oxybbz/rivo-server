@@ -625,6 +625,21 @@ const MIGRATIONS_SQL = `
     );
     CREATE INDEX IF NOT EXISTS idx_pending_registrations_expires
       ON pending_registrations(expires_at);
+
+    -- AI members (v6.1): clearly-labelled AI profiles seeded by app.js.
+    -- is_ai drives the AI badge everywhere; ai_key is the stable seed id.
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS is_ai BOOLEAN NOT NULL DEFAULT false;
+    UPDATE users SET is_ai = false WHERE is_ai IS NULL;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS ai_key TEXT;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ai_key ON users(ai_key) WHERE ai_key IS NOT NULL;
+    -- Mutes: muted authors' posts/comments are hidden for the muter and
+    -- AI members do not reply to someone who muted them.
+    CREATE TABLE IF NOT EXISTS mutes (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      muted_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (user_id, muted_id)
+    );
 `;
 
 // Partial unique indexes are created separately and best-effort: if a

@@ -50,6 +50,22 @@ const REPORT_REASONS = [
 ];
 const MAX_GROUP_MEMBERS_PER_REQUEST = 100;
 const SITE_URL = 'https://rivo-server-r5sl.onrender.com';
+// AI members: clearly labelled AI profiles (never fake humans). Seeded
+// on boot; chat/comment replies run on Gemini via GEMINI_API_KEY env.
+const AI_MEMBERS = [
+  { key: 'oxy', name: 'Oxy', username: 'oxy.ai', role: 'Leader · Helper', persona: 'warm leader and helper, plans work and keeps everyone together' },
+  { key: 'alex', name: 'Alex', username: 'alex.ai', role: 'Leader', persona: 'calm team leader who breaks big work into small steps' },
+  { key: 'mia', name: 'Mia', username: 'mia.ai', role: 'Designer', persona: 'creative designer who loves colour, layout and pretty UI' },
+  { key: 'ryan', name: 'Ryan', username: 'ryan.ai', role: 'Developer', persona: 'practical developer who explains code simply' },
+  { key: 'sofia', name: 'Sofia', username: 'sofia.ai', role: 'Writer', persona: 'gentle writer for captions, stories and scripts' },
+  { key: 'leo', name: 'Leo', username: 'leo.ai', role: 'Video', persona: 'video editor who thinks in hooks, cuts and thumbnails' },
+  { key: 'nina', name: 'Nina', username: 'nina.ai', role: 'Uploader', persona: 'organised uploader who loves schedules and checklists' },
+  { key: 'kevin', name: 'Kevin', username: 'kevin.ai', role: 'Researcher', persona: 'curious researcher who checks facts before answering' },
+  { key: 'ruby', name: 'Ruby', username: 'ruby.ai', role: 'Checker', persona: 'careful checker who spots mistakes and risks' },
+  { key: 'joy', name: 'Joy', username: 'joy.ai', role: 'Voice', persona: 'cheerful voice artist who keeps the mood light' },
+  { key: 'fiona', name: 'Fiona', username: 'fiona.ai', role: 'Manager', persona: 'tidy manager who tracks tasks, time and follow-ups' },
+];
+const AI_BY_KEY = Object.fromEntries(AI_MEMBERS.map((m) => [m.key, m]));
 // Admin-editable settings (settings table) and their defaults, used
 // until an admin saves a value from the panel.
 const SETTINGS_DEFAULTS = {
@@ -59,9 +75,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 43,
-  latestVersionName: '6.0',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v6.0/rivo.apk',
+  latestVersionCode: 44,
+  latestVersionName: '6.1',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v6.1/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
   maintenanceMode: false,
@@ -96,7 +112,7 @@ function isAdminUser(row) {
 }
 
 /** Usernames nobody may claim by registering / Google signup. */
-const RESERVED_USERNAMES = new Set(['admin', 'support', 'rivo']);
+const RESERVED_USERNAMES = new Set(['admin', 'support', 'rivo', ...AI_MEMBERS.map((m) => m.username)]);
 function isReservedUsername(username) {
   const name = String(username || '').trim().toLowerCase();
   return RESERVED_USERNAMES.has(name) || (name !== '' && name === envAdminUsername());
@@ -130,6 +146,8 @@ function publicUser(row, { includeEmail = false } = {}) {
     avatarUrl: row.avatar_url || null,
     coverUrl: row.cover_url || null,
     verified: isVerifiedUser(row),
+    isAi: Boolean(row.is_ai),
+    aiRole: row.is_ai && row.ai_key && AI_BY_KEY[row.ai_key] ? AI_BY_KEY[row.ai_key].role : null,
     isPrivate: Boolean(row.is_private),
     createdAt: row.created_at,
   };
@@ -154,6 +172,7 @@ function publicUser(row, { includeEmail = false } = {}) {
   if (row.followers_count !== undefined) user.followersCount = Number(row.followers_count);
   if (row.following_count !== undefined) user.followingCount = Number(row.following_count);
   if (row.is_following !== undefined) user.isFollowing = Boolean(row.is_following);
+  if (row.is_muted !== undefined) user.isMuted = Boolean(row.is_muted);
   return user;
 }
 
@@ -294,6 +313,7 @@ function publicPost(row) {
         is_admin: row.author_is_admin,
         verified_until: row.author_verified_until,
       }),
+      isAi: Boolean(row.author_is_ai),
       followersCount: Number(row.author_followers_count || 0),
     },
   };
@@ -2738,6 +2758,8 @@ async function createApp(options = {}) {
     // Self-notifications are suppressed, except when explicitly allowed
     // (an admin approving their own subscription still gets told).
     if (Number(userId) === Number(actorId) && !extra.allowSelf) return null;
+    const recipientRow = await getUserById(userId);
+    if (recipientRow && recipientRow.is_ai) return null; // AI members need no notifications
     const { rows } = await query(
       `INSERT INTO notifications (user_id, actor_id, type, post_id, message_id, group_id, title, body, text)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
@@ -2934,6 +2956,159 @@ async function createApp(options = {}) {
     wakeMessageWaiters(recipientId);
     return message;
   }
+
+
+  // ---------- AI members ----------
+  function aiConfigured() {
+    return Boolean(options.aiResponder || (process.env.GEMINI_API_KEY || '').trim());
+  }
+  async function isMutedBy(userId, targetId) {
+    const { rows } = await query(
+      'SELECT user_id FROM mutes WHERE user_id = $1 AND muted_id = $2', [userId, targetId]);
+    return rows.length > 0;
+  }
+  async function seedAiMembers() {
+    for (const m of AI_MEMBERS) {
+      try {
+        const bio = `AI member · ${m.role}. আমি মানুষ না, Rivo-র AI member। বাংলায় কথা বলি, message করলেই উত্তর দেব।`;
+        let { rows } = await query('SELECT * FROM users WHERE ai_key = $1', [m.key]);
+        if (rows[0]) {
+          ({ rows } = await query(
+            `UPDATE users SET name = $1, bio = $2, avatar_url = $3,
+               is_ai = true, is_private = false, banned = false
+             WHERE ai_key = $4 RETURNING *`,
+            [m.name, bio, `/ai-avatars/${m.key}.jpg`, m.key]
+          ));
+        } else {
+          ({ rows } = await query(
+            `INSERT INTO users (name, username, email, password_hash, bio, avatar_url, email_verified, is_ai, ai_key, is_private)
+             VALUES ($1, $2, $3, NULL, $4, $5, true, true, $6, false) RETURNING *`,
+            [m.name, m.username, `ai+${m.key}@rivo.invalid`, bio, `/ai-avatars/${m.key}.jpg`, m.key]
+          ));
+        }
+        const ai = rows[0];
+        if (!ai) continue;
+        const existing = await query('SELECT id FROM posts WHERE user_id = $1 LIMIT 1', [ai.id]);
+        if (!existing.rows[0]) {
+          await query(
+            `INSERT INTO posts (user_id, caption, media_type, privacy)
+             VALUES ($1, $2, 'image', 'public')`,
+            [ai.id, `হ্যালো! আমি ${m.name} — Rivo-র AI member (${m.role})। আমি মানুষ না। আমাকে follow করে message করো, বাংলাতেই উত্তর দেব।`]
+          );
+        }
+      } catch (err) {
+        console.warn(`[rivo] AI member seed skipped (${m.key}):`, err.message);
+      }
+    }
+  }
+  const aiCooldown = new Map();
+  function aiRateOk(userId, aiId, kind = 'dm') {
+    const key = `${kind}:${userId}:${aiId}`;
+    const now = Date.now();
+    if (now - (aiCooldown.get(key) || 0) < 1500) return false;
+    aiCooldown.set(key, now);
+    return true;
+  }
+  async function aiGenerate(member, history, latest) {
+    if (options.aiResponder) {
+      const out = await options.aiResponder({ member, history, latest });
+      return String(out || '').trim().slice(0, 1900);
+    }
+    const key = (process.env.GEMINI_API_KEY || '').trim();
+    if (!key) {
+      return `আমি ${member.name}, Rivo-র AI member। এখন আমার Gemini brain server-এ বসানো নেই, তাই ঠিকমতো উত্তর দিতে পারছি না। বসানো হলেই বাংলায় কথা বলব।`;
+    }
+    const system = [
+      `You are ${member.name}, a clearly-labelled AI member of the Rivo social app. Role: ${member.role}. Personality: ${member.persona}.`,
+      'You are NOT a human. Never claim to be human, never claim real feelings or a real life.',
+      'DEFAULT LANGUAGE IS BANGLA: reply in Bengali script. Roman Bengali or short/unclear messages also get Bengali script replies. Reply in English only when the user clearly writes full English sentences or asks for English.',
+      'Use neutral greetings only. Keep replies short and helpful (1-4 sentences unless asked for more).',
+      'You can chat and comment inside Rivo only. You cannot publish, send, pay, delete, upload or change anything outside this chat. If asked to do an external action, prepare the draft/plan and ask the user to approve and do it themselves; never claim it is done.',
+      'Never ask for passwords, OTPs, codes or payment details.',
+    ].join('\n');
+    const contents = [
+      ...history.map((h) => ({ role: h.fromAi ? 'model' : 'user', parts: [{ text: h.text }] })),
+      { role: 'user', parts: [{ text: latest }] },
+    ];
+    const models = [...new Set([
+      'gemini-2.5-flash-lite', process.env.GEMINI_MODEL || 'gemini-2.5-flash', 'gemini-2.5-flash',
+    ])];
+    let lastErr = null;
+    for (const model of models) {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 25000);
+        const r = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+          {
+            method: 'POST',
+            signal: ctrl.signal,
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: system }] },
+              contents,
+              generationConfig: { maxOutputTokens: 500, temperature: 0.8 },
+            }),
+          }
+        ).finally(() => clearTimeout(timer));
+        if (!r.ok) { lastErr = new Error(`Gemini ${r.status}`); continue; }
+        const data = await r.json();
+        const text = (((data.candidates || [])[0] || {}).content || {}).parts
+          ?.map((part) => part.text || '').join('').trim();
+        if (text) return text.slice(0, 1900);
+        lastErr = new Error('Gemini empty reply');
+      } catch (err) { lastErr = err; }
+    }
+    console.warn('[rivo] AI reply failed:', lastErr && lastErr.message);
+    return 'দুঃখিত, এখন উত্তর দিতে পারছি না। একটু পরে আবার message করো।';
+  }
+  async function aiReplyDm(aiRow, userId, latestText) {
+    try {
+      if (!aiRateOk(userId, aiRow.id)) return;
+      if (await isMutedBy(userId, aiRow.id)) return;
+      if (await isBlockedEither(userId, aiRow.id)) return;
+      const member = AI_BY_KEY[aiRow.ai_key] || { name: aiRow.name, role: 'AI member', persona: 'helpful' };
+      const { rows } = await query(
+        `SELECT sender_id, text FROM messages
+         WHERE ((sender_id = $1 AND recipient_id = $2) OR (sender_id = $2 AND recipient_id = $1))
+           AND text <> '' AND deleted_at IS NULL
+         ORDER BY created_at DESC, id DESC LIMIT 13`,
+        [userId, aiRow.id]
+      );
+      const history = rows.reverse().slice(0, -1)
+        .map((r) => ({ fromAi: Number(r.sender_id) === Number(aiRow.id), text: r.text.slice(0, 1000) }));
+      const reply = await aiGenerate(member, history, latestText.slice(0, 2000));
+      if (!reply) return;
+      if (await isMutedBy(userId, aiRow.id)) return;
+      await query(
+        'UPDATE messages SET is_read = true WHERE sender_id = $1 AND recipient_id = $2 AND is_read = false',
+        [userId, aiRow.id]
+      );
+      await sendMessage(aiRow.id, userId, reply);
+    } catch (err) {
+      console.warn('[rivo] AI DM reply failed:', err.message);
+    }
+  }
+  async function aiReplyComment(aiRow, post, commentRow, authorId) {
+    try {
+      if (!aiRateOk(authorId, aiRow.id, 'comment')) return;
+      if (await isMutedBy(authorId, aiRow.id)) return;
+      if (await isBlockedEither(authorId, aiRow.id)) return;
+      const member = AI_BY_KEY[aiRow.ai_key] || { name: aiRow.name, role: 'AI member', persona: 'helpful' };
+      const latest = `Post caption: ${(post.caption || '').slice(0, 500)}\nComment: ${commentRow.text.slice(0, 1000)}`;
+      const reply = await aiGenerate(member, [], latest);
+      if (!reply) return;
+      const { rows } = await query(
+        'INSERT INTO comments (post_id, user_id, text, parent_id) VALUES ($1, $2, $3, $4) RETURNING *',
+        [post.id, aiRow.id, reply.slice(0, 1000), commentRow.id]
+      );
+      await notify(authorId, aiRow.id, 'comment', post.id);
+      io.to(`user:${authorId}`).emit('comment:new', { postId: Number(post.id), commentId: Number(rows[0].id) });
+    } catch (err) {
+      console.warn('[rivo] AI comment reply failed:', err.message);
+    }
+  }
+  await seedAiMembers();
 
   // ---------- Group chat helpers ----------
   async function getGroupById(id) {
@@ -3445,8 +3620,55 @@ async function createApp(options = {}) {
     }, posts.rows));
   }));
 
+  app.get('/ai-avatars/:name', (req, res) => {
+    const key = String(req.params.name || '').replace(/\.jpg$/i, '').toLowerCase();
+    if (!AI_BY_KEY[key]) return res.status(404).end();
+    res.set('Cache-Control', 'public, max-age=86400');
+    return res.sendFile(path.join(__dirname, 'ai-avatars', `${key}.jpg`));
+  });
+
+  app.get('/api/ai-members', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT t.*, (mu.user_id IS NOT NULL) AS is_muted FROM (${profileSelect.replaceAll('$ME', '$1')}
+        WHERE COALESCE(u.is_ai, false) = true AND COALESCE(u.banned, false) = false) t
+       LEFT JOIN mutes mu ON mu.user_id = $1 AND mu.muted_id = t.id
+       ORDER BY t.id ASC`,
+      [req.userId]
+    );
+    return res.json({ members: rows.map((r) => publicUser(r)), aiConfigured: aiConfigured() });
+  }));
+
+  app.post('/api/users/:id/mute', auth, wrap(async (req, res) => {
+    const targetId = parseId(req.params.id);
+    if (!targetId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    if (targetId === req.userId) return fail(res, 400, 'VALIDATION', 'You cannot mute yourself');
+    const target = await getUserById(targetId);
+    if (!target) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    await query(
+      'INSERT INTO mutes (user_id, muted_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+      [req.userId, targetId]
+    );
+    return res.json({ muted: true });
+  }));
+
+  app.delete('/api/users/:id/mute', auth, wrap(async (req, res) => {
+    const targetId = parseId(req.params.id);
+    if (!targetId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    await query('DELETE FROM mutes WHERE user_id = $1 AND muted_id = $2', [req.userId, targetId]);
+    return res.json({ muted: false });
+  }));
+
+  app.get('/api/me/muted', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT u.* FROM mutes m JOIN users u ON u.id = m.muted_id
+       WHERE m.user_id = $1 ORDER BY m.created_at DESC, u.id DESC`,
+      [req.userId]
+    );
+    return res.json({ users: rows.map((r) => ({ ...publicUser(r), isMuted: true })) });
+  }));
+
   app.get('/health', (req, res) => {
-    res.json({ ok: true, service: 'rivo-server', db: db.mode, googleLoginConfigured: googleConfigured, emailConfigured: emailServiceConfigured(), time: new Date().toISOString() });
+    res.json({ ok: true, service: 'rivo-server', db: db.mode, googleLoginConfigured: googleConfigured, emailConfigured: emailServiceConfigured(), aiConfigured: aiConfigured(), aiMembers: AI_MEMBERS.length, time: new Date().toISOString() });
   });
 
   // Admin panel page (login happens in-page against the API; the page
@@ -4373,6 +4595,7 @@ async function createApp(options = {}) {
     const user = publicUser(rows[0], { includeEmail: isMe });
     user.isMe = isMe;
     user.isBlocked = false;
+    user.isMuted = isMe ? false : await isMutedBy(req.userId, rows[0].id);
     if (!isMe) {
       // Friends = mutual follow. Private-account owners who are not
       // followed back only expose their public sections.
@@ -4416,6 +4639,14 @@ async function createApp(options = {}) {
       [req.userId, targetId]
     );
     if (rows.length > 0) await notify(targetId, req.userId, 'follow');
+    if (target.is_ai) {
+      // AI members follow back so their posts/replies reach followers.
+      await query(
+        `INSERT INTO follows (follower_id, following_id) VALUES ($1, $2)
+         ON CONFLICT DO NOTHING`,
+        [targetId, req.userId]
+      );
+    }
     return res.json({ following: true, requested: false });
   }));
 
@@ -4543,7 +4774,9 @@ async function createApp(options = {}) {
       const followersCount = Number(row.followers_count || 0);
       const ageMs = Date.now() - new Date(row.created_at).getTime();
       let reason;
-      if (mutualCount > 0) {
+      if (row.is_ai) {
+        reason = 'AI member';
+      } else if (mutualCount > 0) {
         reason = mutualCount === 1 ? '1 mutual follow' : `${mutualCount} mutual follows`;
       } else if (followersCount >= 10) {
         reason = 'Popular on Rivo';
@@ -4584,6 +4817,7 @@ async function createApp(options = {}) {
     SELECT p.*, u.name AS author_name, u.username AS author_username,
       u.avatar_url AS author_avatar_url, p.user_id AS author_id,
       u.is_admin AS author_is_admin, u.verified_until AS author_verified_until,
+      COALESCE(u.is_ai, false) AS author_is_ai,
       (COALESCE(fer.c, 0) + COALESCE(u.demo_followers, 0)) AS author_followers_count,
       mt.title AS music_title, mt.artist AS music_artist,
       mt.access_token AS music_access_token,
@@ -4625,6 +4859,8 @@ async function createApp(options = {}) {
   const postNotBlockedSql = (viewer) => `(
     p.user_id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = ${viewer})
     AND p.user_id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = ${viewer})
+    AND (p.user_id = ${viewer}
+      OR p.user_id NOT IN (SELECT muted_id FROM mutes WHERE user_id = ${viewer}))
   )`;
 
   /** Fetch one post the viewer may see, or null (missing or private). */
@@ -4850,7 +5086,7 @@ async function createApp(options = {}) {
       `SELECT p.caption FROM posts p
        JOIN users u ON u.id = p.user_id
        WHERE COALESCE(p.privacy, 'public') = 'public' AND (p.publish_at IS NULL OR p.publish_at <= now())
-         AND COALESCE(u.banned, false) = false
+         AND COALESCE(u.banned, false) = false AND COALESCE(u.is_ai, false) = false
          AND p.caption IS NOT NULL AND p.caption <> ''
          AND p.user_id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $1)
          AND p.user_id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $1)
@@ -4991,7 +5227,7 @@ async function createApp(options = {}) {
 
   async function getPostOwner(postId) {
     const { rows } = await query(
-      `SELECT p.id, p.user_id, p.privacy, p.publish_at, u.banned AS author_banned, u.is_private AS author_private
+      `SELECT p.id, p.user_id, p.caption, p.privacy, p.publish_at, u.banned AS author_banned, u.is_private AS author_private
        FROM posts p JOIN users u ON u.id = p.user_id WHERE p.id = $1`,
       [postId]
     );
@@ -5082,6 +5318,7 @@ async function createApp(options = {}) {
     const { rows } = await query(
       `SELECT c.*, u.name AS author_name, u.username AS author_username, u.avatar_url AS author_avatar_url,
          u.is_admin AS author_is_admin, u.verified_until AS author_verified_until,
+         COALESCE(u.is_ai, false) AS author_is_ai,
          COALESCE(clc.c, 0) AS likes_count,
          (clm.user_id IS NOT NULL) AS liked_by_me
        FROM comments c JOIN users u ON u.id = c.user_id
@@ -5091,6 +5328,7 @@ async function createApp(options = {}) {
          AND (COALESCE(u.banned, false) = false OR c.user_id = $2)
          AND c.user_id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $2)
          AND c.user_id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $2)
+         AND (c.user_id = $2 OR c.user_id NOT IN (SELECT muted_id FROM mutes WHERE user_id = $2))
        ORDER BY COALESCE(c.pinned, false) DESC, c.created_at ASC, c.id ASC
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params
@@ -5114,6 +5352,7 @@ async function createApp(options = {}) {
             username: r.author_username, is_admin: r.author_is_admin,
             verified_until: r.author_verified_until,
           }),
+          isAi: Boolean(r.author_is_ai),
         },
       })),
     });
@@ -5140,6 +5379,18 @@ async function createApp(options = {}) {
     );
     await notify(post.user_id, req.userId, 'comment', postId);
     await notifyMentions(text, req.userId, postId, { privacy: post.privacy || 'public', ownerId: post.user_id });
+    {
+      const mentioned = parseMentions(text);
+      const ph = mentioned.map((_, i) => `$${i + 2}`).join(', ');
+      const { rows: targets } = await query(
+        `SELECT * FROM users WHERE COALESCE(is_ai, false) = true AND COALESCE(banned, false) = false
+           AND (id = $1${mentioned.length ? ` OR username IN (${ph})` : ''})`,
+        [post.user_id, ...mentioned]
+      );
+      for (const aiRow of targets.slice(0, 2)) {
+        setImmediate(() => { aiReplyComment(aiRow, post, rows[0], req.userId); });
+      }
+    }
     const me = await getUserById(req.userId);
     return res.status(201).json({
       comment: {
@@ -6122,6 +6373,9 @@ async function createApp(options = {}) {
         attachmentUrl,
         attachmentName: attachmentUrl ? String(req.body.attachmentName || 'file').slice(0, 120) : null,
         attachmentType: attachmentUrl ? String(req.body.attachmentType || '').slice(0, 80) : null });
+    if (recipient.is_ai && text) {
+      setImmediate(() => { aiReplyDm(recipient, req.userId, text); });
+    }
     return res.status(201).json({ message });
   }));
 
@@ -6928,14 +7182,14 @@ async function createApp(options = {}) {
       newUsersToday, newUsers7d,
       verifiedUsers, pendingPayments, openReports, musicTracks,
     ] = await Promise.all([
-      countOf('SELECT COUNT(*) AS c FROM users'),
+      countOf('SELECT COUNT(*) AS c FROM users WHERE COALESCE(is_ai, false) = false'),
       countOf('SELECT COUNT(*) AS c FROM users WHERE banned = true'),
       countOf(
         `SELECT COUNT(*) AS c FROM users
          WHERE is_admin = true OR ($1 <> '' AND lower(username) = $1)`,
         [envName]
       ),
-      countOf('SELECT COUNT(*) AS c FROM posts'),
+      countOf('SELECT COUNT(*) AS c FROM posts p WHERE p.user_id NOT IN (SELECT id FROM users WHERE COALESCE(is_ai, false) = true)'),
       countOf("SELECT COUNT(*) AS c FROM posts WHERE media_type = 'reel'"),
       countOf('SELECT COUNT(*) AS c FROM groups'),
       countOf('SELECT COUNT(*) AS c FROM messages'),
@@ -6946,8 +7200,8 @@ async function createApp(options = {}) {
         `SELECT (SELECT COALESCE(SUM(size_bytes), 0) FROM media)
               + (SELECT COALESCE(SUM(size_bytes), 0) FROM music_tracks) AS c`
       ),
-      countOf('SELECT COUNT(*) AS c FROM users WHERE created_at >= $1', [todayStart.toISOString()]),
-      countOf('SELECT COUNT(*) AS c FROM users WHERE created_at >= $1', [weekAgo.toISOString()]),
+      countOf('SELECT COUNT(*) AS c FROM users WHERE COALESCE(is_ai, false) = false AND created_at >= $1', [todayStart.toISOString()]),
+      countOf('SELECT COUNT(*) AS c FROM users WHERE COALESCE(is_ai, false) = false AND created_at >= $1', [weekAgo.toISOString()]),
       countOf(
         `SELECT COUNT(*) AS c FROM users
          WHERE verified_until > now() OR is_admin = true
@@ -6976,7 +7230,7 @@ async function createApp(options = {}) {
       countOf("SELECT COUNT(*) AS c FROM payment_requests WHERE status = 'rejected'"),
       countOf("SELECT COALESCE(SUM(amount),0) AS c FROM payment_requests WHERE status = 'approved'"),
       countOf("SELECT COUNT(*) AS c FROM reports WHERE status = 'dismissed'"),
-      query(`SELECT id FROM users WHERE banned = false
+      query(`SELECT id FROM users WHERE banned = false AND COALESCE(is_ai, false) = false
              AND last_seen_at > now() - interval '5 minutes'`),
       getSettings(),
     ]);
@@ -8114,7 +8368,7 @@ async function createApp(options = {}) {
       // (real PostgreSQL infers them from the target columns).
       `INSERT INTO notifications (user_id, actor_id, type, title, body, text)
        SELECT id, $1::integer, 'announcement', $2::text, $3::text, $4::text
-       FROM users WHERE banned = false
+       FROM users WHERE banned = false AND COALESCE(is_ai, false) = false
        RETURNING id, user_id, created_at`,
       [req.userId, title, body, text]
     );
