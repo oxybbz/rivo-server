@@ -59,9 +59,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 41,
-  latestVersionName: '5.8',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v5.8/rivo.apk',
+  latestVersionCode: 42,
+  latestVersionName: '5.9',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v5.9/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
   maintenanceMode: false,
@@ -1882,7 +1882,16 @@ async function createApp(options = {}) {
     throw new Error('DATABASE_URL environment variable is required in production');
   }
   const verifyGoogleToken = options.verifyGoogleToken || defaultVerifyGoogleToken;
-  const googleConfigured = Boolean(options.verifyGoogleToken || process.env.GOOGLE_CLIENT_ID);
+  // Real Google sign-in needs BOTH: GOOGLE_CLIENT_ID (web/server
+  // client id(s), the ID-token audience verified here) and
+  // GOOGLE_OAUTH_CLIENT_ID (installed-app client id the Android app
+  // uses for the browser authorization-code + PKCE flow). Tests may
+  // inject verifyGoogleToken + googleOAuthClientId.
+  const googleOAuthClientId = options.googleOAuthClientId
+    || process.env.GOOGLE_OAUTH_CLIENT_ID || '';
+  const googleConfigured = Boolean(
+    (options.verifyGoogleToken || process.env.GOOGLE_CLIENT_ID)
+    && googleOAuthClientId);
   const mailer = options.mailer || defaultMailer;
   // S3 object storage for new media/music uploads (env-configured,
   // see src/s3.js). Null when unset: uploads then stay in Postgres
@@ -2697,6 +2706,17 @@ async function createApp(options = {}) {
     return true;
   }
 
+  function messagePreview(text, extra = {}) {
+    const clean = typeof text === 'string' ? text.trim().replace(/\s+/g, ' ') : '';
+    if (clean) return clean.slice(0, 240);
+    if (extra.audioUrl) return 'Voice message';
+    if (extra.attachmentUrl) {
+      return extra.attachmentType && String(extra.attachmentType).startsWith('image/')
+        ? 'Photo' : (extra.attachmentName ? `File: ${extra.attachmentName}` : 'File');
+    }
+    return 'New message';
+  }
+
   async function sendMessage(senderId, recipientId, text, extra = {}) {
     const { rows } = await query(
       `INSERT INTO messages (sender_id, recipient_id, text, reply_to_id, audio_url, audio_duration, attachment_url, attachment_name, attachment_type)
@@ -2708,7 +2728,12 @@ async function createApp(options = {}) {
     message.sender = publicUser(sender);
     io.to(`user:${recipientId}`).emit('message:new', message);
     io.to(`user:${senderId}`).emit('message:new', message);
-    await notify(recipientId, senderId, 'message', null, message.id);
+    const preview = messagePreview(text, extra);
+    const note = await notify(recipientId, senderId, 'message', null, message.id, null,
+      { text: preview });
+    // Wake the recipient's native background poll so Android can post
+    // a notification-bar message even when the app UI is closed.
+    wakeMessageWaiters(recipientId);
     return message;
   }
 
@@ -2831,7 +2856,9 @@ async function createApp(options = {}) {
     }
     for (const member of members) {
       if (Number(member.id) !== Number(senderId)) {
-        await notify(member.id, senderId, 'group_message', null, null, group.id);
+        await notify(member.id, senderId, 'group_message', null, null, group.id,
+          { text: messagePreview(text) });
+        wakeMessageWaiters(member.id);
       }
     }
     await markGroupRead(group.id, senderId);
@@ -2930,6 +2957,14 @@ async function createApp(options = {}) {
   // ring times out, or the call is accepted/rejected elsewhere.
   // Events are in-memory like activeCalls and expire quickly; a
   // server restart mid-ring loses them just as it loses the call.
+  const pendingMessageWaiters = new Map(); // userId -> Set<waiter>
+  function wakeMessageWaiters(userId) {
+    const uid = Number(userId);
+    const waiters = pendingMessageWaiters.get(uid);
+    if (!waiters || !waiters.size) return;
+    pendingMessageWaiters.delete(uid);
+    for (const waiter of waiters) waiter.finish();
+  }
   const pendingCallEvents = new Map(); // userId -> [event]
   const pendingCallWaiters = new Map(); // userId -> Set<waiter>
   function pruneCallEvents(userId) {
@@ -3385,10 +3420,21 @@ async function createApp(options = {}) {
     return res.json({ ok: true });
   }));
 
-  // ---------- Auth: Google ID token (ready, needs GOOGLE_CLIENT_ID + native app sign-in) ----------
+  // ---------- Auth: Google sign-in ----------
+  // Public config for the app button: configured only when both env
+  // ids are set; otherwise the app shows an honest setup-needed
+  // message instead of a fake login. The OAuth client id is public.
+  app.get('/api/auth/google/config', (req, res) => res.json({
+    configured: googleConfigured,
+    clientId: googleConfigured ? googleOAuthClientId : null,
+  }));
   app.post('/api/auth/google', authLimiter, wrap(async (req, res) => {
     const idToken = typeof req.body.idToken === 'string' ? req.body.idToken : '';
     if (!idToken) return fail(res, 400, 'VALIDATION', 'idToken is required');
+    if (!googleConfigured) {
+      return fail(res, 503, 'GOOGLE_NOT_CONFIGURED',
+        'Google login is not configured on this server yet');
+    }
     let payload;
     try {
       payload = await verifyGoogleToken(idToken);
@@ -5394,6 +5440,95 @@ async function createApp(options = {}) {
       conversations.push({ partner: publicUser(partner), lastMessage: conv.lastMessage, unreadCount: conv.unreadCount });
     }
     return res.json({ conversations });
+  }));
+
+
+  // Native message-notification long-poll (closed/background app).
+  // Events are backed by unread message/group_message notification
+  // rows, so a message sent while the phone/service was offline is
+  // still delivered on the next poll; `after` is the last
+  // notification id the device handled (dedupe cursor). after=-1 is
+  // first run: recent (24h) unread only, plus latestId baseline.
+  app.get('/api/messages/pending', auth, wrap(async (req, res) => {
+    touchPresence(req.userId, true);
+    res.set('Cache-Control', 'no-store');
+    const rawAfter = req.query.after === undefined ? -1 : Number(req.query.after);
+    const after = Number.isInteger(rawAfter) && rawAfter >= -1 ? rawAfter : -1;
+    const waitSec = Math.min(25, Math.max(0, Number(req.query.wait ?? 25) || 0));
+    async function loadEvents() {
+      const params = [req.userId, Math.max(0, after)];
+      let recentSql = '';
+      if (after < 0) {
+        params.push(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString());
+        recentSql = ` AND n.created_at > $${params.length}`;
+      }
+      const { rows } = await query(
+        `SELECT n.id, n.type, n.message_id, n.group_id, n.text, n.created_at,
+                u.id AS actor_id, u.name AS actor_name, u.username AS actor_username,
+                u.avatar_url AS actor_avatar, g.name AS group_name,
+                m.text AS message_text, m.audio_url, m.attachment_url,
+                m.attachment_name, m.attachment_type
+         FROM notifications n
+         JOIN users u ON u.id = n.actor_id
+         LEFT JOIN groups g ON g.id = n.group_id
+         LEFT JOIN messages m ON m.id = n.message_id
+         WHERE n.user_id = $1 AND n.id > $2 AND n.is_read = false
+           AND n.type IN ('message', 'group_message')${recentSql}
+         ORDER BY n.id ASC LIMIT 50`,
+        params
+      );
+      const latest = await query(
+        'SELECT COALESCE(MAX(id), 0) AS id FROM notifications WHERE user_id = $1',
+        [req.userId]
+      );
+      return {
+        latestId: Number(latest.rows[0].id || 0),
+        events: rows.map((r) => ({
+          notificationId: Number(r.id),
+          type: r.type,
+          messageId: r.message_id ? Number(r.message_id) : null,
+          groupId: r.group_id ? Number(r.group_id) : null,
+          groupName: r.group_name || null,
+          preview: r.text || messagePreview(r.message_text || '', {
+            audioUrl: r.audio_url, attachmentUrl: r.attachment_url,
+            attachmentName: r.attachment_name, attachmentType: r.attachment_type,
+          }),
+          createdAt: r.created_at,
+          sender: {
+            id: Number(r.actor_id), name: r.actor_name,
+            username: r.actor_username, avatarUrl: r.actor_avatar || null,
+          },
+        })),
+      };
+    }
+    const first = await loadEvents();
+    if (first.events.length || !waitSec) {
+      return res.json({ ok: true, ...first });
+    }
+    const uid = Number(req.userId);
+    const waiter = { done: false, timer: null, finish: null };
+    waiter.finish = () => {
+      if (waiter.done) return;
+      waiter.done = true;
+      if (waiter.timer) clearTimeout(waiter.timer);
+      const set = pendingMessageWaiters.get(uid);
+      if (set) { set.delete(waiter); if (!set.size) pendingMessageWaiters.delete(uid); }
+      loadEvents()
+        .then((data) => { if (!res.writableEnded) res.json({ ok: true, ...data }); })
+        .catch(() => { if (!res.writableEnded) res.json({ ok: true, events: [], latestId: first.latestId }); });
+    };
+    waiter.timer = setTimeout(() => waiter.finish(), waitSec * 1000);
+    if (typeof waiter.timer.unref === 'function') waiter.timer.unref();
+    if (!pendingMessageWaiters.has(uid)) pendingMessageWaiters.set(uid, new Set());
+    pendingMessageWaiters.get(uid).add(waiter);
+    req.on('close', () => {
+      if (waiter.done) return;
+      waiter.done = true;
+      if (waiter.timer) clearTimeout(waiter.timer);
+      const set = pendingMessageWaiters.get(uid);
+      if (set) { set.delete(waiter); if (!set.size) pendingMessageWaiters.delete(uid); }
+    });
+    return undefined;
   }));
 
   app.get('/api/messages/unread-count', auth, wrap(async (req, res) => {
