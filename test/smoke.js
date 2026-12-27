@@ -38,6 +38,7 @@ delete process.env.TURN_USERNAME;
 delete process.env.TURN_CREDENTIAL;
 delete process.env.STUN_URL;
 delete process.env.BREVO_API_KEY;
+delete process.env.GEMINI_API_KEY;
 delete process.env.EMAIL_FROM;
 for (const k of ['S3_ENDPOINT','S3_REGION','S3_BUCKET','S3_ACCESS_KEY_ID','S3_SECRET_ACCESS_KEY']) delete process.env[k];
 // Env-admin bootstrap under test: user "bossadmin" is admin via env.
@@ -231,7 +232,7 @@ async function main() {
   const sentEmails = [];
   const mailer = async (msg) => { sentEmails.push(msg); return { sent: true }; };
 
-  const { server, db, close, maintenance } = await createApp({ verifyGoogleToken, googleOAuthClientId: 'test-oauth-client-id', mailer });
+  const { server, db, close, maintenance } = await createApp({ verifyGoogleToken, googleOAuthClientId: 'test-oauth-client-id', mailer, aiResponder: async ({member, latest}) => `আমি ${member.name}, AI member। তুমি বললে: ${latest.slice(0, 80)}` });
   await new Promise((resolve) => server.listen(0, resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   console.log(`[smoke] server at ${base}`);
@@ -2023,10 +2024,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 43, name 6.0, apkUrl GitHub release v6.0)',
-      r.status === 200 && r.data.latestVersionCode === 43
-      && r.data.latestVersionName === '6.0'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v6.0/rivo.apk'
+    check('app-version defaults (code 44, name 6.1, apkUrl GitHub release v6.1)',
+      r.status === 200 && r.data.latestVersionCode === 44
+      && r.data.latestVersionName === '6.1'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v6.1/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price $0.99 USD, not verified, no pending',
@@ -4079,6 +4080,49 @@ async function main() {
     check('v5.3 approved sees private post', r.status === 200);
     r = await req('DELETE', '/api/me', { token: v53d.token, body: { password: 'wrong-pass' } });
     check('v5.3 delete account wrong password', r.status === 403);
+
+
+    // ---- v6.1 AI members ----
+    const aiUser = await registerUser('zzaiuser');
+    r = await req('GET', '/api/ai-members', { token: aiUser.token });
+    check('v6.1 ai-members lists 11', r.status === 200 && r.data.members.length === 11 && r.data.aiConfigured === true);
+    const oxyAi = r.data.members.find((m) => m.username === 'oxy.ai');
+    const miaAi = r.data.members.find((m) => m.username === 'mia.ai');
+    check('v6.1 AI clearly labelled', Boolean(oxyAi && oxyAi.isAi === true && oxyAi.aiRole && /AI member/.test(oxyAi.bio)));
+    r = await req('GET', '/api/users/oxy.ai', { token: aiUser.token });
+    check('v6.1 AI profile', r.status === 200 && r.data.user.isAi === true && r.data.user.isMuted === false);
+    r = await req('GET', '/api/users/search?q=oxy.ai', { token: aiUser.token });
+    check('v6.1 AI searchable', r.data.users.some((u) => u.username === 'oxy.ai' && u.isAi));
+    r = await req('POST', `/api/users/${oxyAi.id}/follow`, { token: aiUser.token });
+    check('v6.1 follow AI', r.data.following === true);
+    r = await req('GET', `/api/users/${aiUser.user.id}/followers`, { token: aiUser.token });
+    check('v6.1 AI follows back', r.data.users.some((u) => u.id === oxyAi.id && u.isAi));
+    r = await req('GET', `/api/users/${oxyAi.id}/posts`, { token: aiUser.token });
+    const aiPost = r.data.posts[0];
+    check('v6.1 AI intro post with badge data', Boolean(aiPost) && aiPost.author.isAi === true);
+    r = await req('POST', '/api/messages', { token: aiUser.token, body: { recipientId: oxyAi.id, text: 'hello, tumi ke?' } });
+    check('v6.1 DM to AI accepted', r.status === 201);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    r = await req('GET', `/api/messages/${oxyAi.id}`, { token: aiUser.token });
+    check('v6.1 AI DM reply Bengali', r.data.messages.some((m) => m.senderId === oxyAi.id && /AI member/.test(m.text)));
+    check('v6.1 DM partner isAi', r.data.partner.isAi === true);
+    r = await req('POST', `/api/posts/${aiPost.id}/comments`, { token: aiUser.token, body: { text: 'darun post!' } });
+    check('v6.1 comment on AI post', r.status === 201);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    r = await req('GET', `/api/posts/${aiPost.id}/comments`, { token: aiUser.token });
+    check('v6.1 AI comment reply', r.data.comments.some((c) => c.author.id === oxyAi.id && c.author.isAi === true));
+    r = await req('POST', `/api/users/${miaAi.id}/mute`, { token: aiUser.token });
+    check('v6.1 mute AI', r.data.muted === true);
+    r = await req('GET', '/api/me/muted', { token: aiUser.token });
+    check('v6.1 muted list', r.data.users.some((u) => u.id === miaAi.id && u.isAi));
+    await req('POST', '/api/messages', { token: aiUser.token, body: { recipientId: miaAi.id, text: 'hi mia' } });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    r = await req('GET', `/api/messages/${miaAi.id}`, { token: aiUser.token });
+    check('v6.1 muted AI does not reply', !r.data.messages.some((m) => m.senderId === miaAi.id));
+    r = await req('DELETE', `/api/users/${miaAi.id}/mute`, { token: aiUser.token });
+    check('v6.1 unmute AI', r.data.muted === false);
+    r = await req('GET', '/health');
+    check('v6.1 health aiConfigured', r.data.aiConfigured === true && r.data.aiMembers === 11);
 
     console.log(`\n[smoke] ALL ${passed} CHECKS PASSED`);
   } finally {
