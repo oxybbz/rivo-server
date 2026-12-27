@@ -2127,10 +2127,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 138, name 0.0.138, apkUrl GitHub release v0.0.138)',
-      r.status === 200 && r.data.latestVersionCode === 138
-      && r.data.latestVersionName === '0.0.138'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.138/rivo.apk'
+    check('app-version defaults (code 139, name 0.0.139, apkUrl GitHub release v0.0.139)',
+      r.status === 200 && r.data.latestVersionCode === 139
+      && r.data.latestVersionName === '0.0.139'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.139/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price $0.99 USD, not verified, no pending',
@@ -4278,6 +4278,69 @@ async function main() {
     await new Promise((resolve) => setTimeout(resolve, 800));
     msgs = await aiMsgs();
     check('ai sticker pack zip', msgs.some((m) => m.attachmentName === 'rivo-sticker-pack.zip'));
+
+
+    // ---------- Achievement badges ----------
+    {
+      const bu = await registerVerified({
+        name: 'Badge User', username: 'badgeuser',
+        email: 'badgeuser@example.com', password: 'badgeuser-password-1',
+      });
+      const bTok = bu.data.token; const bId = bu.data.user.id;
+      r = await req('POST', '/api/posts', { token: bTok, body: { caption: 'first badge post', imageUrl: 'https://example.com/badge.jpg' } });
+      check('badge user first post', r.status === 201);
+      r = await req('GET', '/api/me/badges', { token: bTok });
+      const byId = Object.fromEntries((r.data.badges || []).map((b) => [b.id, b]));
+      check('badges catalog 18 with first-post claimable + progress',
+        r.status === 200 && r.data.badges.length === 18
+        && byId['first-post'].status === 'claimable'
+        && byId['group-guardian'].target === 100
+        && byId['trusted-friend'].iconUrl === '/badges/trusted-friend.png'
+        && byId.creator.status === 'locked' && byId.creator.progress === 1);
+      r = await req('GET', '/api/notifications', { token: bTok });
+      check('badge claim notification with badgeId',
+        r.data.notifications.some((n) => n.type === 'badge' && n.badgeId === 'first-post'
+          && n.badge && n.badge.name === 'First Post'));
+      r = await req('POST', '/api/badges/superstar/claim', { token: bTok });
+      check('locked badge claim 403', r.status === 403);
+      r = await req('POST', '/api/me/selected-badge', { token: bTok, body: { badgeId: 'first-post' } });
+      check('pin unclaimed badge 403', r.status === 403);
+      r = await req('POST', '/api/badges/first-post/claim', { token: bTok });
+      check('claim badge', r.status === 200 && r.data.badge.status === 'claimed');
+      r = await req('POST', '/api/me/selected-badge', { token: bTok, body: { badgeId: 'first-post' } });
+      check('pin claimed badge beside name',
+        r.status === 200 && r.data.user.selectedBadge.id === 'first-post');
+      r = await req('GET', '/api/users/badgeuser', { token: aiUser.token });
+      check('profile selectedBadge visible to others',
+        r.data.user.selectedBadge && r.data.user.selectedBadge.name === 'First Post');
+      r = await req('GET', `/api/users/${bId}/badges`, { token: aiUser.token });
+      check('public collection only claimed',
+        r.data.badges.length >= 1 && r.data.badges.every((b) => b.status === 'claimed')
+        && r.data.badges.some((b) => b.id === 'first-post'));
+      r = await req('GET', '/api/feed', { token: bTok });
+      check('feed author selectedBadge', JSON.stringify(r.data).includes('"selectedBadge"'));
+      // Admin grant group-guardian (100-day rule bypassed by admin) + revoke
+      r = await req('POST', `/api/admin/users/${bId}/badges`,
+        { token: boss.token, body: { badgeId: 'group-guardian', action: 'grant' } });
+      check('admin grant badge', r.status === 200 && r.data.ok === true);
+      r = await req('GET', '/api/notifications', { token: bTok });
+      check('admin grant claim notification',
+        r.data.notifications.some((n) => n.type === 'badge' && n.badgeId === 'group-guardian'));
+      r = await req('POST', `/api/admin/users/${bId}/badges`,
+        { token: bTok, body: { badgeId: 'superstar', action: 'grant' } });
+      check('non-admin badge grant 403', r.status === 403);
+      r = await req('POST', `/api/admin/users/${bId}/badges`,
+        { token: boss.token, body: { badgeId: 'group-guardian', action: 'revoke' } });
+      check('admin revoke badge', r.status === 200 && r.data.ok === true);
+      const iconRes = await fetch(`${base}/badges/group-guardian.png`);
+      check('shield badge png served', iconRes.status === 200
+        && /image\/png/.test(iconRes.headers.get('content-type') || ''));
+      const svgRes = await fetch(`${base}/badges/reel-star.svg`);
+      const svgText = await svgRes.text();
+      check('svg badge served colorful', svgRes.status === 200 && svgText.includes('linearGradient'));
+      r = await req('POST', '/api/me/selected-badge', { token: bTok, body: { badgeId: null } });
+      check('unpin badge', r.status === 200 && r.data.user.selectedBadge === null);
+    }
 
     console.log(`\n[smoke] ALL ${passed} CHECKS PASSED`);
   } finally {
