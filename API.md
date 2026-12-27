@@ -182,7 +182,9 @@ gender, languages), `highlights` (title, description), `work`
 (jobTitle, company, description), `education` (school, degree,
 description), `hobbies` (items), `interests` (music, tv, movies,
 games, sports), `travel` (places), `links` (website, facebook,
-instagram, youtube, tiktok, x, other), `contact` (email, phone,
+instagram, youtube, tiktok, x, telegram, other — each a username/
+`@handle` or a URL on that platform's own domain; stored as a
+canonical https profile URL, look-alike domains rejected), `contact` (email, phone,
 whatsapp, telegram). Each section carries `privacy`:
 `public` | `friends` (mutual follow) | `only_me`. Unknown keys are
 dropped; invalid values are `400 VALIDATION`. Own `/api/me` returns all
@@ -946,3 +948,9 @@ bio and intro post.
 - `POST|DELETE /api/users/:id/mute`, `GET /api/me/muted` — muting
   hides that author's posts/comments and stops AI replies. Block
   works as before. Admin stats/announcements exclude AI members.
+- AI work in DM: image/file/website/plan/research/translate/summary/
+  YouTube/post-draft. Stickers: send a photo or short video with
+  "sticker banau" (optional `text: Hello`) to get a transparent
+  outlined WebP sticker (animated WebP for video, first 3s);
+  "sticker pack dau" returns a ZIP of stickers made in that chat.
+  Needs `sharp` + `ffmpeg-static` (in package.json).
