@@ -55,6 +55,7 @@ const { createApp, googleTokenAudiences, emailConfig, defaultMailer,
   sanitizeProfileDetails, filterProfileDetails,
   cleanGeminiKey, normalizeAiContents, geminiAiReply } = require('../src/app');
 const aiWork = require('../src/ai-work');
+const aiSticker = require('../src/ai-sticker');
 const { applyMigrations } = require('../src/db');
 const { createS3Client } = require('../src/s3');
 
@@ -104,6 +105,15 @@ async function main() {
     && aiWork.parseAiWorkIntent('!summarize long text here').kind === 'summarize'
     && aiWork.parseAiWorkIntent('youtube title dau').kind === 'youtube'
     && aiWork.parseAiWorkIntent('post caption banau').kind === 'post');
+  check('ai sticker parse', aiSticker.parseStickerRequest('ata dea sticker banau text: Hi').text === 'Hi'
+    && aiSticker.parseStickerRequest('sticker pack dau').kind === 'sticker-pack'
+    && aiSticker.parseStickerRequest('hello') === null);
+  {
+    const fs2 = require('fs'); const path2 = require('path');
+    const st = await aiSticker.makeImageSticker(
+      fs2.readFileSync(path2.join(__dirname, '..', 'src', 'ai-avatars', 'mia.jpg')), { text: 'Hi' });
+    check('ai sticker image webp', st.mime === 'image/webp' && st.buffer.length > 1000);
+  }
   check('ai work normal chat untouched', aiWork.parseAiWorkIntent('website er color bolo') === null);
   check('ai work zip signature', aiWork.makeZip([{ name: 'index.html', data: '<h1>x</h1>' }]).slice(0, 2).toString() === 'PK');
 
@@ -557,6 +567,28 @@ async function main() {
       sanitizeProfileDetails({ intro: { privacy: 'everyone' } }) === null
       && sanitizeProfileDetails({ intro: { pinnedDetails: 'x', evil: 'y' } })
         .intro.evil === undefined);
+    const social = sanitizeProfileDetails({ links: {
+      privacy: 'public', instagram: '@bwt_ovi', facebook: 'excited.ovi',
+      youtube: '@ReynBD', tiktok: 'tiktok.com/@some.user', x: '@name_1',
+      telegram: '@channel_name', website: 'example.com/me',
+    } });
+    check('social usernames normalize to canonical profile URLs',
+      social.links.instagram === 'https://www.instagram.com/bwt_ovi/'
+      && social.links.facebook === 'https://www.facebook.com/excited.ovi'
+      && social.links.youtube === 'https://www.youtube.com/@ReynBD'
+      && social.links.tiktok === 'https://tiktok.com/@some.user'
+      && social.links.x === 'https://x.com/name_1'
+      && social.links.telegram === 'https://t.me/channel_name'
+      && social.links.website === 'https://example.com/me');
+    check('look-alike / unsafe social links rejected',
+      sanitizeProfileDetails({ links: { facebook: 'https://facebook.com.evil.com/x' } }) === null
+      && sanitizeProfileDetails({ links: { instagram: 'https://evil.com/x' } }) === null
+      && sanitizeProfileDetails({ links: { website: 'javascript:alert(1)' } }) === null
+      && sanitizeProfileDetails({ links: { instagram: 'bad name' } }) === null);
+    check('links privacy only-me hidden from stranger',
+      !filterProfileDetails(sanitizeProfileDetails({
+        links: { privacy: 'only_me', instagram: '@bwt_ovi' },
+      }), {}).links);
     check('filterProfileDetails hides only-me/friends for stranger',
       Object.keys(filterProfileDetails(sanitizeProfileDetails({
         personal: { privacy: 'friends', location: 'Khulna' },
@@ -2095,10 +2127,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 136, name 0.0.136, apkUrl GitHub release v0.0.136)',
-      r.status === 200 && r.data.latestVersionCode === 136
-      && r.data.latestVersionName === '0.0.136'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.136/rivo.apk'
+    check('app-version defaults (code 138, name 0.0.138, apkUrl GitHub release v0.0.138)',
+      r.status === 200 && r.data.latestVersionCode === 138
+      && r.data.latestVersionName === '0.0.138'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.138/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price $0.99 USD, not verified, no pending',
@@ -4227,6 +4259,25 @@ async function main() {
     await new Promise((resolve) => setTimeout(resolve, 600));
     msgs = await aiMsgs();
     check('ai work approved post published', msgs.some((m) => /post publish/.test(m.text)));
+
+    await aiWait();
+    {
+      const fs2 = require('fs'); const path2 = require('path');
+      const photo = fs2.readFileSync(path2.join(__dirname, '..', 'src', 'ai-avatars', 'leo.jpg'));
+      await req('POST', '/api/messages', { token: aiUser.token, body: { recipientId: oxyAi.id,
+        text: 'ata dea sticker banau text: Wow',
+        attachmentUrl: `data:image/jpeg;base64,${photo.toString('base64')}`,
+        attachmentName: 'photo.jpg', attachmentType: 'image/jpeg' } });
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      msgs = await aiMsgs();
+      check('ai sticker DM photo -> webp sticker', msgs.some((m) => m.senderId === oxyAi.id
+        && m.attachmentName === 'rivo-sticker.webp' && m.attachmentType === 'image/webp'));
+    }
+    await aiWait();
+    await req('POST', '/api/messages', { token: aiUser.token, body: { recipientId: oxyAi.id, text: 'sticker pack dau' } });
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    msgs = await aiMsgs();
+    check('ai sticker pack zip', msgs.some((m) => m.attachmentName === 'rivo-sticker-pack.zip'));
 
     console.log(`\n[smoke] ALL ${passed} CHECKS PASSED`);
   } finally {
