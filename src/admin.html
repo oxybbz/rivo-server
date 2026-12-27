@@ -1581,7 +1581,7 @@ function loadUsers() {
         + '<button class="small" data-act="demo-add" data-add="1000" data-id="' + u.id + '">+1000</button></div></td>'
         + '<td class="muted">' + esc(fmtDate(u.createdAt)) + '</td>'
         + '<td><div class="actions">' + banBtn + adminBtn
-        + '<button class="small" data-act="tick" data-id="' + u.id + '" data-name="' + esc(u.username) + '">Blue tick</button>'
+        + '<button class="small" data-act="tick" data-id="' + u.id + '" data-name="' + esc(u.username) + '">Premium</button>'
         + '<button class="small" data-act="badge" data-id="' + u.id + '" data-name="' + esc(u.username) + '">Badge</button>'
         + '<button class="small" data-act="force-logout" data-id="' + u.id + '" data-name="' + esc(u.username) + '"'
         + (isMe ? ' disabled title="You cannot force-logout yourself"' : protectedAdmin ? protectTitle : '') + '>Force logout</button>'
@@ -1695,16 +1695,16 @@ $('usersBody').addEventListener('click', function (e) {
         });
     }).catch(function (err) { setRowButtonsDisabled(btn, false); toast(err.message, true); });
   } else if (act === 'tick') {
-    var daysRaw = window.prompt('Blue tick days for @' + name + ' (adds on top; 0 = revoke):', '30');
+    var daysRaw = window.prompt('Premium (blue tick + name sticker) days for @' + name + ' (adds on top; 0 = revoke):', '30');
     if (daysRaw === null) return;
     var days = parseInt(daysRaw, 10);
     if (!Number.isInteger(days) || days < 0 || days > 3650) { toast('Days must be 0-3650', true); return; }
     setRowButtonsDisabled(btn, true);
-    api('POST', '/api/admin/users/' + id + '/verified', { days: days })
-      .then(function () { toast(days ? 'Blue tick given for ' + days + ' days' : 'Blue tick revoked'); loadUsers(); refreshBadges(); })
+    api('POST', '/api/admin/users/' + id + '/premium', { days: days })
+      .then(function () { toast(days ? 'Premium given for ' + days + ' days' : 'Premium revoked'); loadUsers(); refreshBadges(); })
       .catch(function (err) { setRowButtonsDisabled(btn, false); toast(err.message, true); });
   } else if (act === 'badge') {
-    var badgeId = window.prompt('Badge id for @' + name + ' (group-guardian, trusted-friend, first-post, creator, pro-creator, reel-star, rising-star, superstar, early-member, helpful, commenter, loved, storyteller, social-butterfly, group-founder, chatty, loyal, verified-star). Add " revoke" at the end to revoke:', 'group-guardian');
+    var badgeId = window.prompt('Badge id for @' + name + ' (achievement: group-guardian, trusted-friend, crown-royal, pink-crystal, eagle, tools, connector, link-badge, connected, ninja, brain, pixel-crown, diamond, gears, swords, crystal-star, royal-star, flame, warrior-sword, lightning, bolt, shield-star, phoenix, wave, sun-badge, vortex, ghost-blob, blue-diamond, earth, vip, first-post, creator, pro-creator, reel-star, rising-star, superstar, early-member, helpful, commenter, loved, storyteller, social-butterfly, group-founder, chatty, loyal, verified-star. Staff: owner-crown, super-admin, admin-badge, manager, national-manager, cs-admin, agent, oxzai-skull, staff-1..staff-6). Add " revoke" at the end to revoke:', 'group-guardian');
     if (badgeId === null) return;
     badgeId = badgeId.trim().toLowerCase();
     var revoke = / revoke$/.test(badgeId);

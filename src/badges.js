@@ -118,6 +118,258 @@ const BADGES = [
     description: 'Have an active blue tick',
     rule: { stat: 'verified', target: 1 },
   },
+  {
+    id: 'crown-royal', name: 'Crown Royal', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Reach 500 followers',
+    rule: { stat: 'followers', target: 500 },
+  },
+  {
+    id: 'pink-crystal', name: 'Crystal Creator', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Publish 25 posts',
+    rule: { stat: 'posts', target: 25 },
+  },
+  {
+    id: 'eagle', name: 'Eagle', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Upload 10 reels',
+    rule: { stat: 'reels', target: 10 },
+  },
+  {
+    id: 'tools', name: 'Helper Pro', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Write 100 comments',
+    rule: { stat: 'comments', target: 100 },
+  },
+  {
+    id: 'connector', name: 'Connector', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Follow 100 people',
+    rule: { stat: 'following', target: 100 },
+  },
+  {
+    id: 'link-badge', name: 'Social Star', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Have 5 mutual friends',
+    rule: { stat: 'mutualFriends', target: 5 },
+  },
+  {
+    id: 'connected', name: 'Connected', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Have 25 mutual friends',
+    rule: { stat: 'mutualFriends', target: 25 },
+  },
+  {
+    id: 'ninja', name: 'Chat Ninja', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Send 500 messages',
+    rule: { stat: 'messagesSent', target: 500 },
+  },
+  {
+    id: 'brain', name: 'Smart Creator', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Share 25 stories',
+    rule: { stat: 'stories', target: 25 },
+  },
+  {
+    id: 'pixel-crown', name: 'Royal Member', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Be on Rivo for 365 days',
+    rule: { stat: 'accountDays', target: 365 },
+  },
+  {
+    id: 'diamond', name: 'Diamond', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Receive 500 likes on your posts',
+    rule: { stat: 'likesReceived', target: 500 },
+  },
+  {
+    id: 'gears', name: 'Group Builder', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Create 3 groups',
+    rule: { stat: 'groupsCreated', target: 3 },
+  },
+  {
+    id: 'swords', name: 'Challenger', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Write 25 comments',
+    rule: { stat: 'comments', target: 25 },
+  },
+  {
+    id: 'crystal-star', name: 'Crystal Star', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Reach 250 followers',
+    rule: { stat: 'followers', target: 250 },
+  },
+  {
+    id: 'royal-star', name: 'Royal Star', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Reach 5,000 followers',
+    rule: { stat: 'followers', target: 5000 },
+  },
+  {
+    id: 'flame', name: 'Flame', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Receive 1,000 likes on your posts',
+    rule: { stat: 'likesReceived', target: 1000 },
+  },
+  {
+    id: 'warrior-sword', name: 'Warrior', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Write 250 comments',
+    rule: { stat: 'comments', target: 250 },
+  },
+  {
+    id: 'lightning', name: 'Lightning', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Send 1,000 messages',
+    rule: { stat: 'messagesSent', target: 1000 },
+  },
+  {
+    id: 'bolt', name: 'Bolt', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Upload 25 reels',
+    rule: { stat: 'reels', target: 25 },
+  },
+  {
+    id: 'shield-star', name: 'Shield Star', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Own a group that is 365 days old',
+    rule: { stat: 'groupOwnerDays', target: 365 },
+  },
+  {
+    id: 'phoenix', name: 'Phoenix', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Publish 100 posts',
+    rule: { stat: 'posts', target: 100 },
+  },
+  {
+    id: 'wave', name: 'Wave', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Share 50 stories',
+    rule: { stat: 'stories', target: 50 },
+  },
+  {
+    id: 'sun-badge', name: 'Sun', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Reach 2,500 followers',
+    rule: { stat: 'followers', target: 2500 },
+  },
+  {
+    id: 'vortex', name: 'Vortex', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Follow 250 people',
+    rule: { stat: 'following', target: 250 },
+  },
+  {
+    id: 'ghost-blob', name: 'Ghost', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'One of the first 50 Rivo members',
+    rule: { stat: 'early50', target: 1 },
+  },
+  {
+    id: 'blue-diamond', name: 'Blue Diamond', icon: 'png', premium: true,
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Have an active Premium blue tick',
+    rule: { stat: 'verified', target: 1 },
+  },
+  {
+    id: 'earth', name: 'Global Member', icon: 'png',
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Follow 500 people',
+    rule: { stat: 'following', target: 500 },
+  },
+  {
+    id: 'vip', name: 'VIP', icon: 'png', premium: true,
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Rivo Premium member',
+    rule: { stat: 'verified', target: 1 },
+  },
+  {
+    id: 'owner-crown', name: 'Owner', icon: 'png', staff: true,
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Rivo owner',
+    rule: null,
+  },
+  {
+    id: 'super-admin', name: 'Super Admin', icon: 'png', staff: true,
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Rivo super admin team',
+    rule: null,
+  },
+  {
+    id: 'admin-badge', name: 'Admin', icon: 'png', staff: true,
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Rivo admin team',
+    rule: null,
+  },
+  {
+    id: 'manager', name: 'Manager', icon: 'png', staff: true,
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Rivo manager team',
+    rule: null,
+  },
+  {
+    id: 'national-manager', name: 'National Manager', icon: 'png', staff: true,
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Rivo national manager team',
+    rule: null,
+  },
+  {
+    id: 'cs-admin', name: 'Support Admin', icon: 'png', staff: true,
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Rivo support admin team',
+    rule: null,
+  },
+  {
+    id: 'agent', name: 'Agent', icon: 'png', staff: true,
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Rivo agent team',
+    rule: null,
+  },
+  {
+    id: 'oxzai-skull', name: 'OXZAi Member', icon: 'png', staff: true,
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'OXZAi team member',
+    rule: null,
+  },
+  {
+    id: 'staff-1', name: 'Staff Level 1', icon: 'png', staff: true,
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Rivo staff level 1',
+    rule: null,
+  },
+  {
+    id: 'staff-2', name: 'Staff Level 2', icon: 'png', staff: true,
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Rivo staff level 2',
+    rule: null,
+  },
+  {
+    id: 'staff-3', name: 'Staff Level 3', icon: 'png', staff: true,
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Rivo staff level 3',
+    rule: null,
+  },
+  {
+    id: 'staff-4', name: 'Staff Level 4', icon: 'png', staff: true,
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Rivo staff level 4',
+    rule: null,
+  },
+  {
+    id: 'staff-5', name: 'Staff Level 5', icon: 'png', staff: true,
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Rivo staff level 5',
+    rule: null,
+  },
+  {
+    id: 'staff-6', name: 'Staff Level 6', icon: 'png', staff: true,
+    colors: ['#a855f7', '#ec4899', '#f59e0b'],
+    description: 'Rivo staff level 6',
+    rule: null,
+  },
 ];
 
 const BADGE_BY_ID = Object.fromEntries(BADGES.map((b) => [b.id, b]));
@@ -136,6 +388,8 @@ function publicBadge(badge, row, stats) {
     description: badge.description,
     iconUrl: badgeIconUrl(badge),
     colors: badge.colors,
+    staff: Boolean(badge.staff),
+    premium: Boolean(badge.premium),
     status: row ? row.status : 'locked', // locked | claimable | claimed
     earnedAt: row ? row.earned_at : null,
     claimedAt: row ? row.claimed_at : null,
@@ -186,4 +440,136 @@ function badgeSvg(badge) {
     + `<path d="${d}"/></g></svg>`;
 }
 
-module.exports = { BADGES, BADGE_BY_ID, badgeIconUrl, publicBadge, badgeSvg };
+
+// ---------- Premium name stickers (Telegram-style) ----------
+// Premium = active blue-tick plan (or admin). A premium user puts ONE
+// animated sticker/emoji beside their name: a premium-pack emoji, one
+// of their claimed badges (animated), or their own sticker.
+const PREMIUM_STICKERS = [
+  { emoji: '🔥', anim: 'bounce' }, { emoji: '⭐', anim: 'spin' },
+  { emoji: '💎', anim: 'pulse' }, { emoji: '👑', anim: 'swing' },
+  { emoji: '⚡', anim: 'bounce' }, { emoji: '❤️', anim: 'pulse' },
+  { emoji: '😎', anim: 'swing' }, { emoji: '🚀', anim: 'bounce' },
+  { emoji: '🌙', anim: 'swing' }, { emoji: '✨', anim: 'spin' },
+  { emoji: '🦅', anim: 'bounce' }, { emoji: '🐉', anim: 'swing' },
+  { emoji: '💀', anim: 'pulse' }, { emoji: '🎧', anim: 'bounce' },
+  { emoji: '🏆', anim: 'swing' }, { emoji: '🌈', anim: 'pulse' },
+  { emoji: '🍀', anim: 'spin' }, { emoji: '🎵', anim: 'bounce' },
+  { emoji: '⚽', anim: 'spin' }, { emoji: '🦋', anim: 'swing' },
+];
+const PREMIUM_STICKER_BY_EMOJI = Object.fromEntries(
+  PREMIUM_STICKERS.map((s) => [s.emoji, s]));
+
+// value: 'emoji:<emoji>' | 'badge:<id>' | 'custom:<url>'
+function nameStickerShape(value) {
+  if (!value || typeof value !== 'string') return null;
+  if (value.startsWith('emoji:')) {
+    const st = PREMIUM_STICKER_BY_EMOJI[value.slice(6)];
+    return st ? { type: 'emoji', emoji: st.emoji, anim: st.anim } : null;
+  }
+  if (value.startsWith('badge:')) {
+    const badge = BADGE_BY_ID[value.slice(6)];
+    return badge ? { type: 'badge', badgeId: badge.id, name: badge.name,
+      iconUrl: badgeIconUrl(badge), anim: 'pulse' } : null;
+  }
+  if (value.startsWith('custom:')) {
+    const url = value.slice(7);
+    return /^\/[A-Za-z0-9/_.\-]+$/.test(url)
+      ? { type: 'custom', iconUrl: url, anim: 'bounce' } : null;
+  }
+  return null;
+}
+
+// ---------- Group level badge ----------
+// Shown ONLY on the group (list + group header). Nobody can claim,
+// pin or use it beside their name — it is not in the badge catalog.
+// Level 1-100 from group age + activity (messages + members).
+const GROUP_LEVEL_TIERS = [
+  { min: 100, name: 'Legend', colors: ['#f87171', '#dc2626', '#7f1d1d'] },
+  { min: 90, name: 'Flame', colors: ['#fb923c', '#ea580c', '#9a3412'] },
+  { min: 80, name: 'Magenta', colors: ['#f472b6', '#d946ef', '#86198f'] },
+  { min: 70, name: 'Sky', colors: ['#7dd3fc', '#0284c7', '#1e3a8a'] },
+  { min: 60, name: 'Emerald', colors: ['#4ade80', '#16a34a', '#14532d'] },
+  { min: 50, name: 'Purple', colors: ['#c084fc', '#9333ea', '#581c87'] },
+  { min: 40, name: 'Gold', colors: ['#fde68a', '#f59e0b', '#92400e'] },
+  { min: 30, name: 'Teal', colors: ['#5eead4', '#14b8a6', '#134e4a'] },
+  { min: 20, name: 'Blue', colors: ['#93c5fd', '#3b82f6', '#1e40af'] },
+  { min: 10, name: 'Pink', colors: ['#f9a8d4', '#ec4899', '#9d174d'] },
+  { min: 1, name: 'Bronze', colors: ['#d6a05a', '#b45309', '#78350f'] },
+];
+
+function groupLevel({ ageDays = 0, messages = 0, members = 0 } = {}) {
+  const points = Math.max(0, ageDays) * 2
+    + Math.floor(Math.max(0, messages) / 10)
+    + Math.max(0, members) * 5;
+  // 20 points per level: a 100-day group with 10 members is level 13;
+  // level 100 needs 1,980 points (old + active + many members).
+  let level = 1 + Math.floor(points / 20);
+  level = Math.min(100, Math.max(1, level));
+  const tier = GROUP_LEVEL_TIERS.find((t) => level >= t.min);
+  const nextPoints = level >= 100 ? null : level * 20;
+  return {
+    level, tier: tier.name, colors: tier.colors, points,
+    ageDays: Math.max(0, Math.floor(ageDays)),
+    messages: Math.max(0, Math.floor(messages)),
+    members: Math.max(0, Math.floor(members)),
+    nextLevelPoints: nextPoints,
+    progress: nextPoints ? Math.min(1, points / nextPoints) : 1,
+    iconUrl: `/group-level/${level}.svg`,
+  };
+}
+
+// Original glow pill icon (shield + level number), tier colours.
+function groupLevelSvg(level) {
+  const n = Math.min(100, Math.max(1, Math.floor(Number(level) || 1)));
+  const tier = GROUP_LEVEL_TIERS.find((t) => n >= t.min);
+  const [c1, c2, c3] = tier.colors;
+  const fontSize = n >= 100 ? 118 : 140;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 256">`
+    + `<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">`
+    + `<stop offset="0" stop-color="${c1}"/><stop offset=".55" stop-color="${c2}"/>`
+    + `<stop offset="1" stop-color="${c3}"/></linearGradient>`
+    + `<radialGradient id="h" cx=".3" cy=".15" r=".95">`
+    + `<stop offset="0" stop-color="#ffffff" stop-opacity=".65"/>`
+    + `<stop offset=".55" stop-color="#ffffff" stop-opacity="0"/></radialGradient>`
+    + `<filter id="blur" x="-30%" y="-60%" width="160%" height="220%">`
+    + `<feGaussianBlur stdDeviation="16"/></filter></defs>`
+    + `<rect x="26" y="48" width="460" height="160" rx="80" fill="url(#g)" filter="url(#blur)" opacity=".85"/>`
+    + `<rect x="26" y="48" width="460" height="160" rx="80" fill="url(#g)"/>`
+    + `<rect x="26" y="48" width="460" height="160" rx="80" fill="url(#h)"/>`
+    + `<rect x="33" y="55" width="446" height="146" rx="73" fill="none" stroke="#ffffff" stroke-opacity=".7" stroke-width="5"/>`
+    + `<path d="M128 74 L178 94 V132 C178 164 158 182 128 194 C98 182 78 164 78 132 V94 Z" fill="#ffffff" opacity=".95"/>`
+    + `<path d="M128 92 l8 17 19 2 -14 13 4 19 -17 -9 -17 9 4 -19 -14 -13 19 -2z" fill="${c2}"/>`
+    + `<text x="322" y="172" text-anchor="middle" font-family="Arial, sans-serif" `
+    + `font-size="${fontSize}" font-weight="800" fill="#ffffff" `
+    + `stroke="rgba(0,0,0,.25)" stroke-width="3">${n}</text></svg>`;
+}
+
+module.exports = { BADGES, BADGE_BY_ID, badgeIconUrl, publicBadge, badgeSvg,
+  PREMIUM_STICKERS, PREMIUM_STICKER_BY_EMOJI, nameStickerShape,
+  GROUP_LEVEL_TIERS, groupLevel, groupLevelSvg };
+
+
+// ---------- Avatar decorations (Premium, original) ----------
+// Hanging character / frames / effects drawn as original SVG+CSS in
+// the app. No copied Discord or character assets. Premium unlock;
+// expired premium hides the decoration.
+const AVATAR_DECORATIONS = [
+  { id: 'hanging-ghost', name: 'Hanging Ghost', kind: 'hanging', colors: ['#a5f3fc', '#818cf8', '#ec4899'] },
+  { id: 'hanging-blob', name: 'Hanging Blob', kind: 'hanging', colors: ['#fbcfe8', '#f472b6', '#a855f7'] },
+  { id: 'neon-frame', name: 'Neon Frame', kind: 'frame', colors: ['#22d3ee', '#a855f7', '#ec4899'] },
+  { id: 'fire-frame', name: 'Fire Frame', kind: 'frame', colors: ['#facc15', '#f97316', '#ef4444'] },
+  { id: 'gold-frame', name: 'Gold Frame', kind: 'frame', colors: ['#fde68a', '#f59e0b', '#b45309'] },
+  { id: 'ice-frame', name: 'Ice Frame', kind: 'frame', colors: ['#a5f3fc', '#38bdf8', '#2563eb'] },
+  { id: 'crown-top', name: 'Crown', kind: 'top', colors: ['#fde68a', '#f59e0b', '#dc2626'] },
+  { id: 'cat-ears', name: 'Cat Ears', kind: 'top', colors: ['#fbcfe8', '#ec4899', '#8b5cf6'] },
+  { id: 'wings', name: 'Wings', kind: 'sides', colors: ['#e0f2fe', '#38bdf8', '#818cf8'] },
+  { id: 'sparkles', name: 'Sparkles', kind: 'sparkle', colors: ['#facc15', '#ec4899', '#a855f7'] },
+  { id: 'sakura', name: 'Sakura', kind: 'sparkle', colors: ['#fbcfe8', '#f472b6', '#fb7185'] },
+  { id: 'galaxy', name: 'Galaxy', kind: 'frame', colors: ['#818cf8', '#6366f1', '#0ea5e9'] },
+];
+const AVATAR_DECORATION_BY_ID = Object.fromEntries(
+  AVATAR_DECORATIONS.map((d) => [d.id, d]));
+
+module.exports.AVATAR_DECORATIONS = AVATAR_DECORATIONS;
+module.exports.AVATAR_DECORATION_BY_ID = AVATAR_DECORATION_BY_ID;

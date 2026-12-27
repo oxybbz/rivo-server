@@ -16,7 +16,10 @@ const { createS3Client } = require('./s3');
 const aiWork = require('./ai-work');
 const aiSticker = require('./ai-sticker');
 const { normalizeProfileLinks } = require('./social-links');
-const { BADGES, BADGE_BY_ID, badgeIconUrl, publicBadge, badgeSvg } = require('./badges');
+const { BADGES, BADGE_BY_ID, badgeIconUrl, publicBadge, badgeSvg,
+  PREMIUM_STICKERS, PREMIUM_STICKER_BY_EMOJI, nameStickerShape,
+  groupLevel, groupLevelSvg, AVATAR_DECORATIONS,
+  AVATAR_DECORATION_BY_ID } = require('./badges');
 const { Readable } = require('stream');
 
 const USERNAME_RE = /^[a-z0-9_.]{3,30}$/;
@@ -183,9 +186,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 139,
-  latestVersionName: '0.0.139',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.139/rivo.apk',
+  latestVersionCode: 140,
+  latestVersionName: '0.0.140',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.140/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
   maintenanceMode: false,
@@ -244,6 +247,21 @@ function isVerifiedUser(row) {
   return new Date(row.verified_until).getTime() > Date.now();
 }
 
+// Premium = active blue-tick plan (verified_until) or admin/owner.
+function isPremiumUser(row) { return isVerifiedUser(row); }
+
+// Telegram-style animated sticker beside the name: premium only.
+// When premium expires the sticker hides everywhere automatically.
+function nameStickerFor(row) {
+  if (!row || !isPremiumUser(row)) return null;
+  return nameStickerShape(row.name_sticker);
+}
+
+function avatarDecorationFor(row) {
+  if (!row || !isPremiumUser(row)) return null;
+  return AVATAR_DECORATION_BY_ID[row.avatar_decoration] || null;
+}
+
 function selectedBadgeShape(badgeId) {
   const badge = badgeId && BADGE_BY_ID[badgeId];
   return badge ? { id: badge.id, name: badge.name, iconUrl: badgeIconUrl(badge) } : null;
@@ -259,6 +277,9 @@ function publicUser(row, { includeEmail = false } = {}) {
     avatarUrl: row.avatar_url || null,
     coverUrl: row.cover_url || null,
     verified: isVerifiedUser(row),
+    premium: isPremiumUser(row),
+    nameSticker: nameStickerFor(row),
+    avatarDecoration: avatarDecorationFor(row),
     isAi: Boolean(row.is_ai),
     aiRole: row.is_ai && row.ai_key && AI_BY_KEY[row.ai_key] ? AI_BY_KEY[row.ai_key].role : null,
     isPrivate: Boolean(row.is_private),
@@ -447,6 +468,17 @@ function publicPost(row) {
         verified_until: row.author_verified_until,
       }),
       isAi: Boolean(row.author_is_ai),
+      premium: isPremiumUser({
+        username: row.author_username,
+        is_admin: row.author_is_admin,
+        verified_until: row.author_verified_until,
+      }),
+      nameSticker: nameStickerFor({
+        username: row.author_username,
+        is_admin: row.author_is_admin,
+        verified_until: row.author_verified_until,
+        name_sticker: row.author_name_sticker,
+      }),
       selectedBadge: selectedBadgeShape(row.author_selected_badge),
       followersCount: Number(row.author_followers_count || 0),
     },
@@ -3468,8 +3500,22 @@ async function createApp(options = {}) {
       memberCount: memberRows.length,
       members: memberRows.map((r) => publicUser(r)),
       createdAt: row.created_at,
+      // Group level badge: only on the group, nobody can claim/pin it.
+      level: extra.level || groupLevel({
+        ageDays: row.created_at
+          ? (Date.now() - new Date(row.created_at).getTime()) / 86400e3 : 0,
+        messages: extra.messageCount || 0,
+        members: memberRows.length,
+      }),
       ...extra,
     };
+  }
+
+  async function groupWithLevel(row, memberRows, extra = {}) {
+    const { rows } = await query(
+      'SELECT COUNT(*) AS c FROM group_messages WHERE group_id = $1', [row.id]);
+    return publicGroup(row, memberRows,
+      { ...extra, messageCount: Number(rows[0].c) });
   }
 
   /**
@@ -4019,6 +4065,7 @@ async function createApp(options = {}) {
       following, comments, likesReceived, stories, groupsCreated,
       groupOwnerDays, mutualFriends, messagesSent,
       accountDays, earlyMember: Number(id) <= 100 ? 1 : 0,
+      early50: Number(id) <= 50 ? 1 : 0,
       verified: isVerifiedUser(userRow) ? 1 : 0,
     };
   }
@@ -4091,6 +4138,9 @@ async function createApp(options = {}) {
     return res.json({
       badges: await badgeListFor(me, { withStats: true }),
       selectedBadge: me.selected_badge || null,
+      premium: isPremiumUser(me),
+      nameSticker: nameStickerFor(me),
+      nameStickerValue: me.name_sticker || null,
     });
   }));
 
@@ -4150,6 +4200,108 @@ async function createApp(options = {}) {
     return res.json({ ok: true, user: publicUser(rows[0], { includeEmail: true }) });
   }));
 
+  // ---------- Premium name sticker (Telegram-style) ----------
+  // Premium users put an animated sticker/emoji beside their name:
+  // premium-pack emoji, a claimed badge, or their own sticker.
+  // Non-premium: locked (403 PREMIUM_REQUIRED) + upsell data.
+  app.get('/api/me/premium-stickers', auth, wrap(async (req, res) => {
+    const me = await getUserById(req.userId);
+    const settings = await getSettings();
+    const { rows: own } = await query(
+      `SELECT DISTINCT attachment_url FROM messages
+       WHERE attachment_name LIKE 'rivo-sticker%'
+         AND attachment_url IS NOT NULL
+         AND (sender_id = $1 OR recipient_id = $1)
+       ORDER BY attachment_url DESC LIMIT 30`, [req.userId]);
+    const claimed = (await badgeListFor(me)).filter((b) => b.status === 'claimed');
+    return res.json({
+      premium: isPremiumUser(me),
+      premiumUntil: me.verified_until
+        ? new Date(me.verified_until).toISOString() : null,
+      plans: [
+        { months: 1, days: 30, price: settings.subscriptionPrice },
+        { months: 2, days: 60, price: settings.subscriptionPrice2Months },
+        { months: 12, days: 365, price: settings.subscriptionPrice12Months },
+      ],
+      currency: 'USD',
+      stickers: PREMIUM_STICKERS,
+      badges: claimed,
+      ownStickers: own.map((r) => r.attachment_url),
+      nameSticker: nameStickerFor(me),
+      nameStickerValue: me.name_sticker || null,
+      avatarDecorations: AVATAR_DECORATIONS,
+      avatarDecoration: avatarDecorationFor(me),
+    });
+  }));
+
+  app.post('/api/me/avatar-decoration', auth, wrap(async (req, res) => {
+    const me = await getUserById(req.userId);
+    const id = req.body && req.body.decoration !== undefined
+      ? req.body.decoration : null;
+    if (id !== null) {
+      if (!isPremiumUser(me)) {
+        return fail(res, 403, 'PREMIUM_REQUIRED',
+          'Avatar decoration is a Premium feature. Get the blue tick to unlock it.');
+      }
+      if (!AVATAR_DECORATION_BY_ID[String(id)]) {
+        return fail(res, 400, 'VALIDATION', 'Unknown avatar decoration');
+      }
+    }
+    const { rows } = await query(
+      'UPDATE users SET avatar_decoration = $1 WHERE id = $2 RETURNING *',
+      [id, req.userId]);
+    return res.json({ ok: true, user: publicUser(rows[0], { includeEmail: true }) });
+  }));
+
+  app.post('/api/me/name-sticker', auth, wrap(async (req, res) => {
+    const me = await getUserById(req.userId);
+    const value = req.body && req.body.sticker !== undefined
+      ? req.body.sticker : null;
+    if (value !== null) {
+      if (!isPremiumUser(me)) {
+        return fail(res, 403, 'PREMIUM_REQUIRED',
+          'Name sticker is a Premium feature. Get the blue tick to unlock it.');
+      }
+      if (typeof value !== 'string' || !nameStickerShape(value)) {
+        return fail(res, 400, 'VALIDATION', 'Unknown sticker');
+      }
+      if (value.startsWith('badge:')) {
+        const { rows } = await query(
+          `SELECT * FROM user_badges WHERE user_id = $1 AND badge_id = $2
+           AND status = 'claimed'`, [req.userId, value.slice(6)]);
+        if (!rows.length) {
+          return fail(res, 403, 'BADGE_NOT_CLAIMED',
+            'Claim this badge first, then put it beside your name');
+        }
+      }
+      if (value.startsWith('custom:')) {
+        const url = value.slice(7);
+        const { rows } = await query(
+          `SELECT id FROM messages WHERE attachment_url = $1
+           AND attachment_name LIKE 'rivo-sticker%'
+           AND (sender_id = $2 OR recipient_id = $2) LIMIT 1`,
+          [url, req.userId]);
+        if (!rows.length) {
+          return fail(res, 403, 'NOT_YOUR_STICKER',
+            'That sticker is not in your chats');
+        }
+      }
+    }
+    const { rows } = await query(
+      'UPDATE users SET name_sticker = $1 WHERE id = $2 RETURNING *',
+      [value, req.userId]);
+    return res.json({ ok: true, user: publicUser(rows[0], { includeEmail: true }) });
+  }));
+
+  // Group level icon (original glow shield, tier colours). Display
+  // only on groups — not a user badge, cannot be claimed or pinned.
+  app.get('/group-level/:name', (req, res) => {
+    const m = String(req.params.name || '').match(/^(\d{1,3})\.svg$/);
+    if (!m) return res.status(404).end();
+    res.set('Cache-Control', 'public, max-age=86400');
+    return res.type('image/svg+xml').send(groupLevelSvg(Number(m[1])));
+  });
+
   // Admin grant/revoke any badge (grant = claimable + notification).
   app.post('/api/admin/users/:id/badges', auth, requireAdmin, wrap(async (req, res) => {
     const badge = BADGE_BY_ID[String((req.body || {}).badgeId || '')];
@@ -4165,6 +4317,9 @@ async function createApp(options = {}) {
         [target.id, badge.id]);
       if (target.selected_badge === badge.id) {
         await query('UPDATE users SET selected_badge = NULL WHERE id = $1', [target.id]);
+      }
+      if (target.name_sticker === `badge:${badge.id}`) {
+        await query('UPDATE users SET name_sticker = NULL WHERE id = $1', [target.id]);
       }
       return res.json({ ok: true, action, badgeId: badge.id });
     }
@@ -5369,7 +5524,7 @@ async function createApp(options = {}) {
     SELECT p.*, u.name AS author_name, u.username AS author_username,
       u.avatar_url AS author_avatar_url, p.user_id AS author_id,
       u.is_admin AS author_is_admin, u.verified_until AS author_verified_until,
-      COALESCE(u.is_ai, false) AS author_is_ai, u.selected_badge AS author_selected_badge,
+      COALESCE(u.is_ai, false) AS author_is_ai, u.selected_badge AS author_selected_badge, u.name_sticker AS author_name_sticker,
       (COALESCE(fer.c, 0) + COALESCE(u.demo_followers, 0)) AS author_followers_count,
       mt.title AS music_title, mt.artist AS music_artist,
       mt.access_token AS music_access_token,
@@ -5871,7 +6026,7 @@ async function createApp(options = {}) {
     const { rows } = await query(
       `SELECT c.*, u.name AS author_name, u.username AS author_username, u.avatar_url AS author_avatar_url,
          u.is_admin AS author_is_admin, u.verified_until AS author_verified_until,
-         COALESCE(u.is_ai, false) AS author_is_ai, u.selected_badge AS author_selected_badge,
+         COALESCE(u.is_ai, false) AS author_is_ai, u.selected_badge AS author_selected_badge, u.name_sticker AS author_name_sticker,
          COALESCE(clc.c, 0) AS likes_count,
          (clm.user_id IS NOT NULL) AS liked_by_me
        FROM comments c JOIN users u ON u.id = c.user_id
@@ -5906,6 +6061,12 @@ async function createApp(options = {}) {
             verified_until: r.author_verified_until,
           }),
           isAi: Boolean(r.author_is_ai),
+          nameSticker: nameStickerFor({
+            username: r.author_username,
+            is_admin: r.author_is_admin,
+            verified_until: r.author_verified_until,
+            name_sticker: r.author_name_sticker,
+          }),
           selectedBadge: selectedBadgeShape(r.author_selected_badge),
         },
       })),
@@ -7031,7 +7192,7 @@ async function createApp(options = {}) {
     const group = rows[0];
     await addGroupMembers(group.id, [req.userId, ...parsed.ids]);
     const members = await getGroupMembers(group.id);
-    return res.status(201).json({ group: publicGroup(group, members) });
+    return res.status(201).json({ group: await groupWithLevel(group, members) });
   }));
 
   app.get('/api/groups', auth, wrap(async (req, res) => {
@@ -7054,7 +7215,7 @@ async function createApp(options = {}) {
         lastMessage = publicGroupMessage(last.rows[0], sender);
       }
       const unreadCount = await groupUnreadCount(req.userId, group.id);
-      groups.push(publicGroup(group, members, { lastMessage, unreadCount }));
+      groups.push(await groupWithLevel(group, members, { lastMessage, unreadCount }));
     }
     // Most recent activity first (last message, else group creation).
     groups.sort((a, b) => {
@@ -7069,7 +7230,7 @@ async function createApp(options = {}) {
     const found = await requireGroupMember(req, res);
     if (!found) return undefined;
     const members = await getGroupMembers(found.group.id);
-    return res.json({ group: publicGroup(found.group, members) });
+    return res.json({ group: await groupWithLevel(found.group, members) });
   }));
 
   app.get('/api/groups/:id/messages', auth, wrap(async (req, res) => {
@@ -7154,7 +7315,7 @@ async function createApp(options = {}) {
     }
     await addGroupMembers(found.group.id, parsed.ids);
     const members = await getGroupMembers(found.group.id);
-    return res.json({ group: publicGroup(found.group, members) });
+    return res.json({ group: await groupWithLevel(found.group, members) });
   }));
 
   app.delete('/api/groups/:id/members/me', auth, wrap(async (req, res) => {
@@ -7439,6 +7600,8 @@ async function createApp(options = {}) {
         usdtNetwork: settings.usdtNetwork || 'TRC20',
       },
       verified: isVerifiedUser(req.user),
+      premium: isPremiumUser(req.user),
+      nameSticker: nameStickerFor(req.user),
       verifiedUntil: req.user.verified_until
         ? new Date(req.user.verified_until).toISOString()
         : null,
@@ -8642,6 +8805,34 @@ async function createApp(options = {}) {
       });
     }
     return res.json({ ok: true, user: adminUserShape(rows[0]), verifiedUntil });
+  }));
+
+  // Admin grant/revoke Premium (same blue-tick plan clock): days > 0
+  // stacks, days = 0 revokes (name sticker hides automatically).
+  app.post('/api/admin/users/:id/premium', auth, requireAdmin, wrap(async (req, res) => {
+    const days = req.body ? req.body.days : undefined;
+    if (!Number.isInteger(days) || days < 0 || days > 3650) {
+      return fail(res, 400, 'VALIDATION', 'days must be an integer between 0 and 3650 (0 = revoke)');
+    }
+    const target = await adminTargetUser(req, res);
+    if (!target) return undefined;
+    let premiumUntil = null;
+    if (days > 0) {
+      const current = target.verified_until ? new Date(target.verified_until).getTime() : 0;
+      premiumUntil = new Date(Math.max(Date.now(), current) + days * 86400e3).toISOString();
+    }
+    const { rows } = await query(
+      'UPDATE users SET verified_until = $1 WHERE id = $2 RETURNING *',
+      [premiumUntil, target.id]);
+    if (days > 0) {
+      await notify(target.id, req.userId, 'subscription', null, null, null, {
+        allowSelf: true,
+        title: 'Premium activated',
+        body: `Your Rivo Premium (blue tick + name sticker) is active for ${days} days.`,
+        text: `Premium activated\nYour Rivo Premium (blue tick + name sticker) is active for ${days} days.`,
+      });
+    }
+    return res.json({ ok: true, user: adminUserShape(rows[0]), premiumUntil });
   }));
 
   // Force logout everywhere: tokens + sessions revoked, sockets cut.

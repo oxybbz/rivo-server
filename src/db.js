@@ -657,6 +657,10 @@ const MIGRATIONS_SQL = `
     );
     CREATE INDEX IF NOT EXISTS idx_user_badges_user ON user_badges(user_id, status);
     ALTER TABLE users ADD COLUMN IF NOT EXISTS selected_badge TEXT;
+    -- Premium (blue-tick plan) animated sticker beside the name.
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS name_sticker TEXT;
+    -- Premium avatar decoration id (original frame/hanging effect).
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_decoration TEXT;
     ALTER TABLE notifications ADD COLUMN IF NOT EXISTS badge_id TEXT;
 `;
 
