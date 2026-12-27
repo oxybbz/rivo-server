@@ -50,7 +50,8 @@ process.env.FORGOT_RATE_LIMIT_MAX = '50';
 const assert = require('assert');
 const jwt = require('jsonwebtoken');
 const { io: ioClient } = require('socket.io-client');
-const { createApp, googleTokenAudiences } = require('../src/app');
+const { createApp, googleTokenAudiences, emailConfig, defaultMailer,
+  sanitizeProfileDetails, filterProfileDetails } = require('../src/app');
 const { applyMigrations } = require('../src/db');
 const { createS3Client } = require('../src/s3');
 
@@ -67,6 +68,10 @@ async function main() {
     'fake-token-new': {
       sub: 'google-sub-123', email: 'carol@example.com', email_verified: true,
       name: 'Carol Google', picture: 'https://example.com/carol.png',
+    },
+    'fake-token-pending': {
+      sub: 'google-sub-pending', email: 'googleclear@example.com', email_verified: true,
+      name: 'Google Clear', picture: null,
     },
     'fake-token-link': {
       sub: 'google-sub-456', email: 'alice@example.com', email_verified: true,
@@ -210,6 +215,15 @@ async function main() {
       && Number(oldAds.rows[0].impressions) === 0
       && Number(oldAds.rows[0].clicks) === 0
       && oldAds.rows[0].starts_at === null && oldAds.rows[0].ends_at === null);
+    await oldQuery(
+      `INSERT INTO pending_registrations
+         (email, name, username, password_hash, code_hash, code_expires_at, expires_at)
+       VALUES ('new@example.com', 'New User', 'newuser', 'hash', 'codehash', now(), now())`
+    );
+    const oldPending = await oldQuery('SELECT * FROM pending_registrations');
+    check('old-schema migration creates pending_registrations + profile_details default',
+      oldPending.rows.length === 1 && oldPending.rows[0].username === 'newuser'
+      && migrated.rows[0].profile_details === '{}');
     await oldPool.end();
   }
 
@@ -236,29 +250,267 @@ async function main() {
     return { status: res.status, data };
   }
 
+  const latestEmailCode = (email, tag) => {
+    const mail = [...sentEmails].reverse()
+      .find((m) => m.to === email && (!tag || m.tag === tag));
+    return mail && mail.code;
+  };
+  // Password signup is two-step now: register emails a code, verify
+  // creates the active account. Returns the verify response.
+  async function registerVerified(body, headers) {
+    const reg = await req('POST', '/api/auth/register', { body, headers });
+    assert.strictEqual(reg.status, 202, `register pending ${body.username}: ${JSON.stringify(reg.data)}`);
+    assert.strictEqual(reg.data.emailVerificationRequired, true);
+    assert.ok(!reg.data.token && !reg.data.user, 'no token before verification');
+    const code = latestEmailCode(body.email, 'signup-verification');
+    assert.ok(/^\d{6}$/.test(code || ''), `signup code emailed for ${body.username}`);
+    const verified = await req('POST', '/api/auth/register/verify', {
+      body: { email: body.email, code }, headers,
+    });
+    assert.strictEqual(verified.status, 201, `verify ${body.username}: ${JSON.stringify(verified.data)}`);
+    return verified;
+  }
+
   try {
     // Health
     let r = await req('GET', '/health');
     check('health ok', r.status === 200 && r.data.ok === true);
+    check('health reports emailConfigured boolean (no secret)',
+      typeof r.data.emailConfigured === 'boolean');
+
+    // Brevo config: aliases + quoted env values; defaultMailer
+    // payload, tag/header and one transient retry (mocked fetch).
+    check('emailConfig accepts sender aliases and strips quotes',
+      emailConfig({ BREVO_API_KEY: '"test-key"', BREVO_SENDER_EMAIL: '"Rivo <noreply@example.com>"' }).configured === true
+      && emailConfig({ BREVO_API_KEY: 'test-key', SENDER_EMAIL: 'noreply@example.com' }).configured === true
+      && emailConfig({}).configured === false);
+    {
+      const oldFetch = global.fetch;
+      const oldKey = process.env.BREVO_API_KEY;
+      const oldFrom = process.env.EMAIL_FROM;
+      process.env.BREVO_API_KEY = 'test-brevo-key';
+      process.env.EMAIL_FROM = '"Rivo <noreply@example.com>"';
+      const brevoCalls = [];
+      global.fetch = async (url, opts) => {
+        brevoCalls.push({ url, opts });
+        if (brevoCalls.length === 1) {
+          return { ok: false, status: 500, json: async () => ({ code: 'server_error' }) };
+        }
+        return { ok: true, status: 201, json: async () => ({ messageId: '1' }) };
+      };
+      try {
+        const sent = await defaultMailer({
+          to: 'user@example.com', toName: 'User', subject: 'Code',
+          text: 'code 123456', html: '<p>123456</p>', code: '123456',
+          tag: 'signup-verification',
+        });
+        const payload = JSON.parse(brevoCalls[1].opts.body);
+        check('defaultMailer retries transient Brevo 5xx once',
+          sent.sent === true && brevoCalls.length === 2);
+        check('defaultMailer Brevo payload sender/to/tag/headers',
+          payload.sender.email === 'noreply@example.com'
+          && payload.to[0].email === 'user@example.com'
+          && payload.tags.includes('signup-verification')
+          && Boolean(payload.headers['X-Entity-Ref-Id'])
+          && brevoCalls[1].opts.headers['api-key'] === 'test-brevo-key');
+      } finally {
+        global.fetch = oldFetch;
+        if (oldKey === undefined) delete process.env.BREVO_API_KEY;
+        else process.env.BREVO_API_KEY = oldKey;
+        if (oldFrom === undefined) delete process.env.EMAIL_FROM;
+        else process.env.EMAIL_FROM = oldFrom;
+      }
+    }
 
     // Register Alice + Bob
-    r = await req('POST', '/api/auth/register', {
-      body: { name: 'Alice A', username: 'alice', email: 'alice@example.com', password: 'alice-password-1' },
-    });
-    check('register alice 201 + token', r.status === 201 && Boolean(r.data.token));
+    r = await registerVerified(
+      { name: 'Alice A', username: 'alice', email: 'alice@example.com', password: 'alice-password-1' }
+    );
+    check('register+verify alice 201 + token + emailVerified',
+      r.status === 201 && Boolean(r.data.token) && r.data.user.emailVerified === true);
     check('password never returned', !JSON.stringify(r.data).includes('password'));
     const alice = { token: r.data.token, user: r.data.user };
 
-    r = await req('POST', '/api/auth/register', {
-      body: { name: 'Bob B', username: 'bob', email: 'bob@example.com', password: 'bob-password-1' },
-    });
-    check('register bob 201', r.status === 201);
+    r = await registerVerified(
+      { name: 'Bob B', username: 'bob', email: 'bob@example.com', password: 'bob-password-1' }
+    );
+    check('register+verify bob 201', r.status === 201);
     const bob = { token: r.data.token, user: r.data.user };
 
     r = await req('POST', '/api/auth/register', {
       body: { name: 'Copy', username: 'alice', email: 'copy@example.com', password: 'copy-password-1' },
     });
     check('duplicate username rejected 409', r.status === 409);
+
+    // Signup email verification: pending account is not active,
+    // not searchable, cannot log in; code confirms and activates.
+    r = await req('POST', '/api/auth/register', {
+      body: { name: 'Pending P', username: 'pendinguser', email: 'pending@example.com', password: 'pending-password-1' },
+    });
+    check('register returns 202 verification required, no token/user',
+      r.status === 202 && r.data.emailVerificationRequired === true
+      && r.data.emailSent === true && r.data.resendAfterSeconds === 60
+      && r.data.codeExpiresInSeconds === 600 && !r.data.token && !r.data.user);
+    const pendingCode1 = latestEmailCode('pending@example.com', 'signup-verification');
+    check('signup code emailed via mailer', /^\d{6}$/.test(pendingCode1 || ''));
+    r = await req('GET', '/api/users/search?q=pendinguser', { token: alice.token });
+    check('pending signup not searchable', r.status === 200 && r.data.users.length === 0);
+    r = await req('GET', '/api/users/pendinguser', { token: alice.token });
+    check('pending signup has no profile 404', r.status === 404);
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'pending@example.com', password: 'wrong-password' },
+    });
+    check('pending login wrong password generic 401', r.status === 401);
+    const mailsBeforePendingLogin = sentEmails.length;
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'pending@example.com', password: 'pending-password-1' },
+    });
+    check('pending login asks verification, cooldown blocks new mail',
+      r.status === 200 && r.data.emailVerificationRequired === true
+      && r.data.emailSent === false && r.data.resendAfterSeconds > 0
+      && !r.data.token && sentEmails.length === mailsBeforePendingLogin);
+    r = await req('POST', '/api/auth/register/resend', {
+      body: { email: 'pending@example.com', password: 'wrong-password' },
+    });
+    check('resend wrong password 401', r.status === 401);
+    r = await req('POST', '/api/auth/register/resend', {
+      body: { email: 'pending@example.com', password: 'pending-password-1' },
+    });
+    check('resend inside 60s cooldown sends nothing',
+      r.status === 200 && r.data.emailSent === false && r.data.resendAfterSeconds > 0);
+    const wrongSignupCode = pendingCode1 === '000000' ? '111111' : '000000';
+    r = await req('POST', '/api/auth/register/verify', {
+      body: { email: 'pending@example.com', code: wrongSignupCode },
+    });
+    check('wrong signup code rejected', r.status === 400 && r.data.code === 'INVALID_CODE');
+    await db.query(
+      "UPDATE pending_registrations SET code_expires_at = now() - interval '1 minute' WHERE email = $1",
+      ['pending@example.com']
+    );
+    r = await req('POST', '/api/auth/register/verify', {
+      body: { email: 'pending@example.com', code: pendingCode1 },
+    });
+    check('expired signup code rejected', r.status === 400 && r.data.code === 'EXPIRED_CODE');
+    await db.query(
+      "UPDATE pending_registrations SET code_sent_at = now() - interval '61 seconds' WHERE email = $1",
+      ['pending@example.com']
+    );
+    r = await req('POST', '/api/auth/register/resend', {
+      body: { email: 'pending@example.com', password: 'pending-password-1' },
+    });
+    check('resend after cooldown emails fresh code',
+      r.status === 200 && r.data.emailSent === true && r.data.resendAfterSeconds === 60);
+    const pendingCode2 = latestEmailCode('pending@example.com', 'signup-verification');
+    r = await req('POST', '/api/auth/register/verify', {
+      body: { email: 'pending@example.com', code: pendingCode2 },
+    });
+    check('correct code activates account with token + emailVerified',
+      r.status === 201 && Boolean(r.data.token)
+      && r.data.user.username === 'pendinguser' && r.data.user.emailVerified === true);
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'pending@example.com', password: 'pending-password-1' },
+    });
+    check('verified account can log in', r.status === 200 && Boolean(r.data.token));
+
+    // Grandfathered existing account: email_verified=false still logs in.
+    const grandfather = await registerVerified({
+      name: 'Grand Father', username: 'grandfather',
+      email: 'grandfather@example.com', password: 'grandfather-password-1',
+    });
+    await db.query('UPDATE users SET email_verified = false WHERE id = $1',
+      [grandfather.data.user.id]);
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'grandfather@example.com', password: 'grandfather-password-1' },
+    });
+    check('existing unverified account grandfathered (login ok)',
+      r.status === 200 && Boolean(r.data.token) && r.data.user.emailVerified === false);
+
+    // Google signup clears a pending password signup for same email
+    // and is verified automatically (no code).
+    r = await req('POST', '/api/auth/register', {
+      body: { name: 'Google Clear', username: 'googleclear', email: 'googleclear@example.com', password: 'googleclear-password-1' },
+    });
+    check('pending signup before Google 202', r.status === 202);
+    r = await req('POST', '/api/auth/google', { body: { idToken: 'fake-token-pending' } });
+    check('Google account verified automatically, no code needed',
+      r.status === 201 && Boolean(r.data.token) && r.data.user.emailVerified === true);
+    const pendingLeft = await db.query(
+      'SELECT email FROM pending_registrations WHERE email = $1',
+      ['googleclear@example.com']
+    );
+    check('Google signup clears pending registration', pendingLeft.rows.length === 0);
+
+    // Profile details: saved on server, privacy enforced per section.
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'pending@example.com', password: 'pending-password-1' },
+    });
+    const pendingToken = r.data.token;
+    r = await req('POST', '/api/auth/login', {
+      body: { email: 'grandfather@example.com', password: 'grandfather-password-1' },
+    });
+    const grandfatherToken = r.data.token;
+    const pendingUserId = (await req('GET', '/api/me', { token: pendingToken })).data.user.id;
+    const grandfatherId = (await req('GET', '/api/me', { token: grandfatherToken })).data.user.id;
+    r = await req('PATCH', '/api/me', {
+      token: pendingToken,
+      body: {
+        profileDetails: {
+          intro: { privacy: 'public', pinnedDetails: 'Pinned hello' },
+          personal: {
+            privacy: 'friends', location: 'Khulna', hometown: 'Bagerhat',
+            birthday: '2006-01-02', relationship: 'Single', family: 'Small family',
+            gender: 'Male', languages: 'Bangla, English',
+          },
+          highlights: { privacy: 'public', title: 'Best moments', description: 'Trips' },
+          work: { privacy: 'public', jobTitle: 'Creator', company: 'Rivo', description: 'Builds apps' },
+          education: { privacy: 'public', school: 'Inter College', degree: 'Inter 1st', description: '' },
+          hobbies: { privacy: 'public', items: 'Editing, drawing' },
+          interests: {
+            privacy: 'public', music: 'Lo-fi', tv: 'Anime series',
+            movies: 'Animation', games: 'Racing', sports: 'Football',
+          },
+          travel: { privacy: 'public', places: 'Cox Bazar' },
+          links: { privacy: 'public', website: 'example.com', instagram: '@pending' },
+          contact: { privacy: 'only_me', email: 'pending@example.com', phone: '+8801000000000' },
+          hacker: { privacy: 'public', pinnedDetails: 'drop me' },
+        },
+      },
+    });
+    check('profile details save + unknown section dropped',
+      r.status === 200 && r.data.user.profileDetails.intro.pinnedDetails === 'Pinned hello'
+      && r.data.user.profileDetails.personal.location === 'Khulna'
+      && r.data.user.profileDetails.contact.phone === '+8801000000000'
+      && !('hacker' in r.data.user.profileDetails));
+    r = await req('GET', '/api/users/pendinguser', { token: grandfatherToken });
+    check('stranger sees public sections only',
+      r.status === 200
+      && r.data.user.profileDetails.intro.pinnedDetails === 'Pinned hello'
+      && r.data.user.profileDetails.work.company === 'Rivo'
+      && r.data.user.profileDetails.interests.music === 'Lo-fi'
+      && !r.data.user.profileDetails.personal
+      && !r.data.user.profileDetails.contact);
+    await req('POST', `/api/users/${grandfatherId}/follow`, { token: pendingToken });
+    await req('POST', `/api/users/${pendingUserId}/follow`, { token: grandfatherToken });
+    r = await req('GET', '/api/users/pendinguser', { token: grandfatherToken });
+    check('mutual friend sees friends section, never only-me contact',
+      r.status === 200
+      && r.data.user.profileDetails.personal.location === 'Khulna'
+      && r.data.user.profileDetails.personal.birthday === '2006-01-02'
+      && !r.data.user.profileDetails.contact);
+    r = await req('PATCH', '/api/me', {
+      token: pendingToken,
+      body: { profileDetails: { personal: { privacy: 'public', birthday: '2999-01-01' } } },
+    });
+    check('invalid future birthday rejected', r.status === 400);
+    check('sanitizeProfileDetails drops unknown + validates privacy',
+      sanitizeProfileDetails({ intro: { privacy: 'everyone' } }) === null
+      && sanitizeProfileDetails({ intro: { pinnedDetails: 'x', evil: 'y' } })
+        .intro.evil === undefined);
+    check('filterProfileDetails hides only-me/friends for stranger',
+      Object.keys(filterProfileDetails(sanitizeProfileDetails({
+        personal: { privacy: 'friends', location: 'Khulna' },
+        contact: { privacy: 'only_me', phone: '123' },
+      }), {})).length === 0);
 
     // Login: wrong then right
     r = await req('POST', '/api/auth/login', { body: { email: 'alice@example.com', password: 'wrong-password' } });
@@ -393,10 +645,10 @@ async function main() {
       && r.data.iceServers.some((s) => JSON.stringify(s.urls).includes('stun:')));
 
     // Third user Dave, initially offline (no socket)
-    r = await req('POST', '/api/auth/register', {
-      body: { name: 'Dave D', username: 'dave', email: 'dave@example.com', password: 'dave-password-1' },
-    });
-    check('register dave 201', r.status === 201);
+    r = await registerVerified(
+      { name: 'Dave D', username: 'dave', email: 'dave@example.com', password: 'dave-password-1' }
+    );
+    check('register+verify dave 201', r.status === 201);
     const dave = { token: r.data.token, user: r.data.user };
 
     // Validation: self-call and bad kind are refused, nothing relayed
@@ -648,6 +900,9 @@ async function main() {
     r = await req('GET', '/api/me', { token: carolToken });
     check('google user JWT works on /api/me', r.status === 200 && r.data.user.email === 'carol@example.com');
     const aliceOldToken = alice.token;
+    // Simulate a pre-v6.0 grandfathered account whose email was
+    // never verified: Google linking must invalidate its password.
+    await db.query('UPDATE users SET email_verified = false WHERE username = $1', ['alice']);
     r = await req('POST', '/api/auth/google', { body: { idToken: 'fake-token-link' } });
     check('google links to existing alice account', r.status === 200 && r.data.user.username === 'alice' && r.data.isNewUser === false);
     check('google link to unverified password account invalidates password',
@@ -682,13 +937,11 @@ async function main() {
     // ---------- v2.2: group chat (3 members + 1 outsider) ----------
     const groupUsers = {};
     for (const name of ['gina', 'hank', 'iris', 'jack']) {
-      r = await req('POST', '/api/auth/register', {
-        body: {
-          name: `${name} G`, username: name,
-          email: `${name}@example.com`, password: `${name}-password-1`,
-        },
+      r = await registerVerified({
+        name: `${name} G`, username: name,
+        email: `${name}@example.com`, password: `${name}-password-1`,
       });
-      check(`register ${name} 201 (coverUrl null default)`,
+      check(`register+verify ${name} 201 (coverUrl null default)`,
         r.status === 201 && r.data.user.coverUrl === null);
       groupUsers[name] = { token: r.data.token, user: r.data.user };
     }
@@ -1017,13 +1270,10 @@ async function main() {
 
     // ---------- Admin: env admin, 403s, stats ----------
     async function registerUser(username) {
-      const res = await req('POST', '/api/auth/register', {
-        body: {
-          name: `${username} R`, username,
-          email: `${username}@example.com`, password: `${username}-password-1`,
-        },
+      const res = await registerVerified({
+        name: `${username} R`, username,
+        email: `${username}@example.com`, password: `${username}-password-1`,
       });
-      assert.strictEqual(res.status, 201, `register ${username}`);
       return { token: res.data.token, user: res.data.user, password: `${username}-password-1` };
     }
     const socketShouldFail = (token) => new Promise((resolve) => {
@@ -1082,12 +1332,12 @@ async function main() {
     r = await req('GET', '/api/admin/stats', { token: boss.token });
     const stats = r.data.stats;
     check('env admin can read stats with correct counts',
-      r.status === 200 && stats.users === 11 && stats.posts === 3 && stats.reels === 2
+      r.status === 200 && stats.users === 14 && stats.posts === 3 && stats.reels === 2
       && stats.groups === 1 && stats.messages === 2 && stats.groupMessages === 4
       && stats.totalMessages === 6 && stats.activeStories === 2
       && stats.mediaFiles === 2 && stats.mediaBytes >= videoBuffer.length
       && stats.admins === 1 && stats.bannedUsers === 0
-      && stats.newUsers7d === 11 && stats.newUsersToday >= 3);
+      && stats.newUsers7d === 14 && stats.newUsersToday >= 3);
 
     r = await req('GET', '/api/admin/users?q=victim', { token: boss.token });
     check('admin users search finds victim with counts/flags',
@@ -1247,8 +1497,8 @@ async function main() {
       token: boss.token,
       body: { title: 'Rivo update', body: 'New features are live for everyone.' },
     });
-    check('announcement sent to all non-banned users (10 of 11)',
-      r.status === 200 && r.data.recipientCount === 10);
+    check('announcement sent to all non-banned users (13 of 14)',
+      r.status === 200 && r.data.recipientCount === 13);
     r = await req('GET', '/api/notifications', { token: victim.token });
     const announcement = r.data.notifications.find((n) => n.type === 'announcement');
     check('victim notification has announcement title/body/text',
@@ -1773,10 +2023,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 42, name 5.9, apkUrl GitHub release v5.9)',
-      r.status === 200 && r.data.latestVersionCode === 42
-      && r.data.latestVersionName === '5.9'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v5.9/rivo.apk'
+    check('app-version defaults (code 43, name 6.0, apkUrl GitHub release v6.0)',
+      r.status === 200 && r.data.latestVersionCode === 43
+      && r.data.latestVersionName === '6.0'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v6.0/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price $0.99 USD, not verified, no pending',
@@ -2159,11 +2409,9 @@ async function main() {
       && pageHtml.includes('.phone.side { display:none; }')
       && (raw.headers.get('content-security-policy') || '').includes("font-src 'self'"));
 
-    const eveRes = await req('POST', '/api/auth/register', {
-      body: {
-        name: '<b>Eve</b>', username: 'evev25',
-        email: 'evev25@example.com', password: 'evev25-password-1',
-      },
+    const eveRes = await registerVerified({
+      name: '<b>Eve</b>', username: 'evev25',
+      email: 'evev25@example.com', password: 'evev25-password-1',
     });
     const eve = { token: eveRes.data.token, user: eveRes.data.user };
     await req('PATCH', '/api/me', {
@@ -2250,13 +2498,10 @@ async function main() {
     const alertEmails = () => sentEmails.filter(
       (m) => m.subject === 'New sign-in to your Rivo account'
     );
-    const saraRes = await req('POST', '/api/auth/register', {
-      headers: { 'X-Device-Name': 'Sara Phone' },
-      body: {
-        name: 'Sara S', username: 'sara',
-        email: 'sara@example.com', password: 'sara-password-1',
-      },
-    });
+    const saraRes = await registerVerified({
+      name: 'Sara S', username: 'sara',
+      email: 'sara@example.com', password: 'sara-password-1',
+    }, { 'X-Device-Name': 'Sara Phone' });
     const sara = { token: saraRes.data.token, user: saraRes.data.user, password: 'sara-password-1' };
     check('register creates a session (no login alert)',
       saraRes.status === 201 && alertEmails().length === 0);
@@ -3302,11 +3547,17 @@ async function main() {
         });
         return { status: res.status, data: await res.json().catch(() => ({})) };
       };
-      const ringA = await ringReq('POST', '/api/auth/register', {
+      await ringReq('POST', '/api/auth/register', {
         name: 'Ring A', username: 'ringa', email: 'ringa@example.com', password: 'ringa-password-1',
       });
-      const ringB = await ringReq('POST', '/api/auth/register', {
+      await ringReq('POST', '/api/auth/register', {
         name: 'Ring B', username: 'ringb', email: 'ringb@example.com', password: 'ringb-password-1',
+      });
+      const ringA = await ringReq('POST', '/api/auth/register/verify', {
+        email: 'ringa@example.com', code: latestEmailCode('ringa@example.com', 'signup-verification'),
+      });
+      const ringB = await ringReq('POST', '/api/auth/register/verify', {
+        email: 'ringb@example.com', code: latestEmailCode('ringb@example.com', 'signup-verification'),
       });
       const ringSockA = ioClient(ringBase, {
         auth: { token: ringA.data.token }, transports: ['websocket'],
@@ -3395,10 +3646,16 @@ async function main() {
         });
         return { status: res.status, data: await res.json().catch(() => ({})) };
       };
-      const s3User = await s3Req('POST', '/api/auth/register', {
+      await s3Req('POST', '/api/auth/register', {
         body: {
           name: 'S3 User', username: 's3user',
           email: 's3user@example.com', password: 's3user-password-1',
+        },
+      });
+      const s3User = await s3Req('POST', '/api/auth/register/verify', {
+        body: {
+          email: 's3user@example.com',
+          code: latestEmailCode('s3user@example.com', 'signup-verification'),
         },
       });
       const s3Token = s3User.data.token;
