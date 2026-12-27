@@ -52,7 +52,9 @@ const assert = require('assert');
 const jwt = require('jsonwebtoken');
 const { io: ioClient } = require('socket.io-client');
 const { createApp, googleTokenAudiences, emailConfig, defaultMailer,
-  sanitizeProfileDetails, filterProfileDetails } = require('../src/app');
+  sanitizeProfileDetails, filterProfileDetails,
+  cleanGeminiKey, normalizeAiContents, geminiAiReply } = require('../src/app');
+const aiWork = require('../src/ai-work');
 const { applyMigrations } = require('../src/db');
 const { createS3Client } = require('../src/s3');
 
@@ -64,6 +66,47 @@ function check(name, condition) {
 }
 
 async function main() {
+  // ---- AI reply fix + work unit tests ----
+  check('gemini key clean quotes/bearer', cleanGeminiKey(' "Bearer abc def" ') === 'abcdef');
+  const norm = normalizeAiContents(
+    [{ fromAi: true, text: 'old' }, { fromAi: false, text: 'hi' }, { fromAi: false, text: 'again' }], 'latest');
+  check('ai contents start user + merge same role',
+    norm[0].role === 'user' && norm.length === 1 && /hi\nagain\nlatest/.test(norm[0].parts[0].text));
+  {
+    const calls = [];
+    const fakeFetch = async (url, opts) => {
+      calls.push({ url, body: JSON.parse(opts.body) });
+      if (calls.length === 1) return { ok: true, status: 200, json: async () => ({ candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [] } }] }) };
+      return { ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text: 'হ্যালো! আমি Kevin।' }] } }] }) };
+    };
+    const out = await geminiAiReply({ key: 'test-key', system: 'sys', history: [], latest: 'Hi', fetchImpl: fakeFetch, sleep: async () => {} });
+    check('gemini empty MAX_TOKENS retries simple + thinking off',
+      out.includes('Kevin') && calls[0].body.generationConfig.thinkingConfig.thinkingBudget === 0
+      && calls[1].body.contents.length === 1);
+  }
+  {
+    let n = 0; const logs = [];
+    const fakeFetch = async () => {
+      n += 1;
+      if (n === 1) return { ok: false, status: 429, json: async () => ({ error: { status: 'RESOURCE_EXHAUSTED', message: 'quota test-key' } }) };
+      return { ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text: 'ok reply' }] } }] }) };
+    };
+    const out = await geminiAiReply({ key: 'test-key', system: 's', history: [], latest: 'hi', fetchImpl: fakeFetch, sleep: async () => {}, logger: { warn: (...a) => logs.push(a.join(' ')) } });
+    check('gemini 429 retry succeeds', out === 'ok reply' && n === 2);
+  }
+  check('ai work intent image Bangla', aiWork.parseAiWorkIntent('একটা বিড়ালের ছবি বানাও').kind === 'image');
+  check('ai work intent website roman', aiWork.parseAiWorkIntent('portfolio website banau').kind === 'website');
+  check('ai work intent file', aiWork.parseAiWorkIntent('main.py file banau').kind === 'file');
+  check('ai work intent plan/research/translate/summary/youtube/post',
+    aiWork.parseAiWorkIntent('launch plan banau').kind === 'plan'
+    && aiWork.parseAiWorkIntent('AI trend research koro').kind === 'research'
+    && aiWork.parseAiWorkIntent('!translate hello').kind === 'translate'
+    && aiWork.parseAiWorkIntent('!summarize long text here').kind === 'summarize'
+    && aiWork.parseAiWorkIntent('youtube title dau').kind === 'youtube'
+    && aiWork.parseAiWorkIntent('post caption banau').kind === 'post');
+  check('ai work normal chat untouched', aiWork.parseAiWorkIntent('website er color bolo') === null);
+  check('ai work zip signature', aiWork.makeZip([{ name: 'index.html', data: '<h1>x</h1>' }]).slice(0, 2).toString() === 'PK');
+
   // Fake Google verifier: maps fake tokens to Google payloads.
   const fakeGooglePayloads = {
     'fake-token-new': {
@@ -232,7 +275,14 @@ async function main() {
   const sentEmails = [];
   const mailer = async (msg) => { sentEmails.push(msg); return { sent: true }; };
 
-  const { server, db, close, maintenance } = await createApp({ verifyGoogleToken, googleOAuthClientId: 'test-oauth-client-id', mailer, aiResponder: async ({member, latest}) => `আমি ${member.name}, AI member। তুমি বললে: ${latest.slice(0, 80)}` });
+  const { server, db, close, maintenance } = await createApp({ verifyGoogleToken, googleOAuthClientId: 'test-oauth-client-id', mailer, aiResponder: async ({member, latest}) => /complete .* file|Single self-contained HTML/.test(latest)
+      ? '<!DOCTYPE html><html><body><h1>Rivo Test</h1></body></html>'
+      : `আমি ${member.name}, AI member। তুমি বললে: ${latest.slice(0, 80)}`,
+    aiImageFetch: async () => ({ ok: true, status: 200,
+      headers: { get: () => 'image/jpeg' },
+      arrayBuffer: async () => Buffer.alloc(6000, 7) }),
+    aiSearchFetch: async () => ({ ok: true, status: 200, text: async () =>
+      '<a class="result__a" href="https://example.com/ai">AI Trend</a><a class="result__snippet">New AI tools</a>' }) });
   await new Promise((resolve) => server.listen(0, resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   console.log(`[smoke] server at ${base}`);
@@ -4123,6 +4173,39 @@ async function main() {
     check('v6.2 unmute AI', r.data.muted === false);
     r = await req('GET', '/health');
     check('v6.2 health aiConfigured', r.data.aiConfigured === true && r.data.aiMembers === 11);
+    // ---- AI work in DM ----
+    const aiWait = () => new Promise((resolve) => setTimeout(resolve, 1700));
+    const aiMsgs = async () => {
+      r = await req('GET', `/api/messages/${oxyAi.id}`, { token: aiUser.token });
+      return r.data.messages;
+    };
+    await aiWait();
+    await req('POST', '/api/messages', { token: aiUser.token, body: { recipientId: oxyAi.id, text: 'একটা বিড়ালের ছবি বানাও' } });
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    let msgs = await aiMsgs();
+    check('ai work image attachment', msgs.some((m) => m.senderId === oxyAi.id
+      && m.attachmentType === 'image/jpeg' && /^data:image\/jpeg;base64,/.test(m.attachmentUrl || '')));
+    await aiWait();
+    await req('POST', '/api/messages', { token: aiUser.token, body: { recipientId: oxyAi.id, text: 'portfolio website banau' } });
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    msgs = await aiMsgs();
+    check('ai work website html+zip attachments', msgs.some((m) => m.attachmentName === 'index.html')
+      && msgs.some((m) => m.attachmentName === 'website.zip' && m.attachmentType === 'application/zip'));
+    await aiWait();
+    await req('POST', '/api/messages', { token: aiUser.token, body: { recipientId: oxyAi.id, text: '!research AI trend' } });
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    msgs = await aiMsgs();
+    check('ai work research sources', msgs.some((m) => /Research:/.test(m.text) && /example\.com\/ai/.test(m.text)));
+    await aiWait();
+    await req('POST', '/api/messages', { token: aiUser.token, body: { recipientId: oxyAi.id, text: 'post caption banau Rivo launch' } });
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    msgs = await aiMsgs();
+    check('ai work post draft approval prompt', msgs.some((m) => /Post draft:/.test(m.text) && /approve/.test(m.text)));
+    await aiWait();
+    await req('POST', '/api/messages', { token: aiUser.token, body: { recipientId: oxyAi.id, text: 'approve' } });
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    msgs = await aiMsgs();
+    check('ai work approved post published', msgs.some((m) => /post publish/.test(m.text)));
 
     console.log(`\n[smoke] ALL ${passed} CHECKS PASSED`);
   } finally {
