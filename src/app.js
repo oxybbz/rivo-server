@@ -582,12 +582,24 @@ function parseDeviceLabel(req) {
   return browser ? `${browser} browser` : 'Unknown device';
 }
 
-/** Default Google ID-token verifier (real Google library). Tests may inject a fake. */
-async function defaultVerifyGoogleToken(idToken) {
-  const clientIds = (process.env.GOOGLE_CLIENT_ID || '')
-    .split(',')
+/**
+ * Accepted Google ID-token audiences. The Android app runs the
+ * authorization-code + PKCE flow with the installed-app client
+ * (GOOGLE_OAUTH_CLIENT_ID), so its ID tokens carry THAT client id as
+ * `aud` — not the web client (GOOGLE_CLIENT_ID). Accept both (each
+ * may be a comma-separated list), deduped.
+ */
+function googleTokenAudiences(env = process.env) {
+  const ids = [env.GOOGLE_CLIENT_ID, env.GOOGLE_OAUTH_CLIENT_ID]
+    .flatMap((v) => String(v || '').split(','))
     .map((s) => s.trim())
     .filter(Boolean);
+  return [...new Set(ids)];
+}
+
+/** Default Google ID-token verifier (real Google library). Tests may inject a fake. */
+async function defaultVerifyGoogleToken(idToken) {
+  const clientIds = googleTokenAudiences();
   if (clientIds.length === 0) {
     const err = new Error('Google login is not configured on this server');
     err.code = 'GOOGLE_NOT_CONFIGURED';
@@ -1882,16 +1894,16 @@ async function createApp(options = {}) {
     throw new Error('DATABASE_URL environment variable is required in production');
   }
   const verifyGoogleToken = options.verifyGoogleToken || defaultVerifyGoogleToken;
-  // Real Google sign-in needs BOTH: GOOGLE_CLIENT_ID (web/server
-  // client id(s), the ID-token audience verified here) and
-  // GOOGLE_OAUTH_CLIENT_ID (installed-app client id the Android app
-  // uses for the browser authorization-code + PKCE flow). Tests may
-  // inject verifyGoogleToken + googleOAuthClientId.
+  // Real Google sign-in: GOOGLE_OAUTH_CLIENT_ID is the installed-app
+  // client id the Android app uses for the browser authorization-code
+  // + PKCE flow, and its ID tokens carry that id as audience.
+  // GOOGLE_CLIENT_ID (web client) is also accepted as an audience.
+  // Tests may inject verifyGoogleToken + googleOAuthClientId.
   const googleOAuthClientId = options.googleOAuthClientId
     || process.env.GOOGLE_OAUTH_CLIENT_ID || '';
   const googleConfigured = Boolean(
-    (options.verifyGoogleToken || process.env.GOOGLE_CLIENT_ID)
-    && googleOAuthClientId);
+    googleOAuthClientId
+    && (options.verifyGoogleToken || googleTokenAudiences().length > 0));
   const mailer = options.mailer || defaultMailer;
   // S3 object storage for new media/music uploads (env-configured,
   // see src/s3.js). Null when unset: uploads then stay in Postgres
@@ -3421,8 +3433,8 @@ async function createApp(options = {}) {
   }));
 
   // ---------- Auth: Google sign-in ----------
-  // Public config for the app button: configured only when both env
-  // ids are set; otherwise the app shows an honest setup-needed
+  // Public config for the app button: configured only when the
+  // installed-app client id is set; otherwise the app shows an honest setup-needed
   // message instead of a fake login. The OAuth client id is public.
   app.get('/api/auth/google/config', (req, res) => res.json({
     configured: googleConfigured,
@@ -3442,6 +3454,9 @@ async function createApp(options = {}) {
       if (err && err.code === 'GOOGLE_NOT_CONFIGURED') {
         return fail(res, 503, 'GOOGLE_NOT_CONFIGURED', 'Google login is not configured on this server yet');
       }
+      // Log the reason only (e.g. audience mismatch) — never the token.
+      console.warn('[rivo] Google ID token verify failed:',
+        String((err && err.message) || err || 'unknown').slice(0, 200));
       return fail(res, 401, 'BAD_GOOGLE_TOKEN', 'Google ID token could not be verified');
     }
     const googleSub = payload && payload.sub ? String(payload.sub) : '';
@@ -8171,4 +8186,4 @@ async function createApp(options = {}) {
   };
 }
 
-module.exports = { createApp };
+module.exports = { createApp, googleTokenAudiences };
