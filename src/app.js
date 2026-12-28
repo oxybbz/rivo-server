@@ -188,7 +188,10 @@ const SETTINGS_DEFAULTS = {
   usdtNetwork: 'TRC20',
   latestVersionCode: 143,
   latestVersionName: '0.0.143',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.143/rivo.apk',
+  // Own redirect endpoint: resolves whichever release asset name was
+  // actually uploaded (rivo.apk or rivo-<version>.apk), so an asset
+  // naming mismatch can never break in-app update downloads again.
+  apkUrl: 'https://rivo-server-r5sl.onrender.com/api/update.apk',
   releaseNotes: '',
   forceUpdate: false,
   maintenanceMode: false,
@@ -2524,6 +2527,7 @@ async function createApp(options = {}) {
     return pathname.startsWith('/api/admin')
       || pathname === '/api/auth/login'
       || pathname === '/api/app-version'
+      || pathname === '/api/update.apk'
       || pathname === '/api/health';
   }
 
@@ -3094,6 +3098,12 @@ async function createApp(options = {}) {
       if (typeof stored[key] === 'string') settings[key] = stored[key];
     }
     if (stored.forceUpdate !== undefined) settings.forceUpdate = stored.forceUpdate === 'true';
+    // Heal a stored direct GitHub-release apkUrl (asset name may not
+    // match, e.g. rivo.apk vs rivo-0.0.143.apk -> 404 in the app):
+    // route it through /api/update.apk, which resolves the real asset.
+    if (/^https:\/\/github\.com\/oxybbz\/rivo-server\/releases\/download\//.test(settings.apkUrl || '')) {
+      settings.apkUrl = SETTINGS_DEFAULTS.apkUrl;
+    }
     if (stored.maintenanceMode !== undefined) settings.maintenanceMode = stored.maintenanceMode === 'true';
     if (typeof stored.maintenanceMessage === 'string' && stored.maintenanceMessage) {
       settings.maintenanceMessage = stored.maintenanceMessage;
@@ -7751,6 +7761,27 @@ async function createApp(options = {}) {
       releaseNotes: settings.releaseNotes,
       forceUpdate: settings.forceUpdate,
     });
+  }));
+
+  // Update APK redirect: try both release asset names for the current
+  // version and redirect to whichever exists. Prevents the 2026-12-28
+  // "Download failed" (server pointed at rivo.apk, release asset was
+  // rivo-0.0.143.apk) from ever recurring, whatever name is uploaded.
+  app.get('/api/update.apk', wrap(async (req, res) => {
+    const settings = await getSettings();
+    const name = String(settings.latestVersionName || '').trim();
+    const candidates = [];
+    if (name) {
+      candidates.push(`https://github.com/oxybbz/rivo-server/releases/download/v${name}/rivo.apk`);
+      candidates.push(`https://github.com/oxybbz/rivo-server/releases/download/v${name}/rivo-${name}.apk`);
+    }
+    for (const url of candidates) {
+      try {
+        const head = await fetch(url, { method: 'HEAD', redirect: 'follow' });
+        if (head.ok) return res.redirect(302, url);
+      } catch { /* try next candidate */ }
+    }
+    return fail(res, 502, 'APK_NOT_FOUND', 'Update APK is not published yet');
   }));
 
   app.get('/api/subscription', auth, wrap(async (req, res) => {
