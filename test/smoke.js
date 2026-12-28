@@ -2127,10 +2127,10 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 141, name 0.0.141, apkUrl GitHub release v0.0.141)',
-      r.status === 200 && r.data.latestVersionCode === 141
-      && r.data.latestVersionName === '0.0.141'
-      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.141/rivo.apk'
+    check('app-version defaults (code 142, name 0.0.142, apkUrl GitHub release v0.0.142)',
+      r.status === 200 && r.data.latestVersionCode === 142
+      && r.data.latestVersionName === '0.0.142'
+      && r.data.apkUrl === 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.142/rivo.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price $0.99 USD, not verified, no pending',
@@ -3503,6 +3503,7 @@ async function main() {
     // Pagination + mark-read caps.
     const zzMsgA = await registerUser('zzmsga');
     const zzMsgB = await registerUser('zzmsgb');
+    await req('POST', `/api/users/${zzMsgB.user.id}/follow`, { token: zzMsgA.token });
     for (const text of ['zz one', 'zz two', 'zz three']) {
       await req('POST', '/api/messages', {
         token: zzMsgA.token, body: { recipientId: zzMsgB.user.id, text },
@@ -4407,6 +4408,89 @@ async function main() {
       check('name sticker hidden after premium expires',
         !r.data.user.nameSticker && r.data.user.premium === false
         && !r.data.user.avatarDecoration);
+
+      // Owner/admin take + remove badge from a user
+      r = await req('POST', `/api/admin/users/${bId}/badges`,
+        { token: bTok, body: { badgeId: 'manager', action: 'take' } });
+      check('non-admin take badge 403', r.status === 403);
+      r = await req('POST', `/api/admin/users/${bId}/badges`,
+        { token: boss.token, body: { badgeId: 'manager', action: 'take' } });
+      check('owner take badge to own profile claimed',
+        r.status === 200 && r.data.badge.status === 'claimed');
+      r = await req('GET', `/api/users/${bId}/badges`, { token: boss.token });
+      check('taken badge gone from user profile',
+        !r.data.badges.some((b) => b.id === 'manager'));
+      r = await req('GET', '/api/me/badges', { token: boss.token });
+      check('taken badge in owner collection',
+        r.data.badges.some((b) => b.id === 'manager' && b.status === 'claimed'));
+      r = await req('GET', '/api/me/badges', { token: bTok });
+      check('taken badge not auto re-granted by rule check',
+        r.data.badges.find((b) => b.id === 'manager').status === 'locked');
+      r = await req('POST', `/api/admin/users/${bId}/badges`,
+        { token: boss.token, body: { badgeId: 'first-post', action: 'remove' } });
+      check('owner remove badge from user', r.status === 200 && r.data.ok === true);
+      r = await req('GET', '/api/users/badgeuser', { token: aiUser.token });
+      check('removed badge unpinned from name', !r.data.user.selectedBadge);
+      r = await req('POST', `/api/admin/users/${bId}/badges`,
+        { token: boss.token, body: { badgeId: 'manager', action: 'grant' } });
+      check('admin grant back after take', r.status === 200 && r.data.alreadyHad === false);
+
+      // Badge show/hide customize (all + per badge type)
+      r = await req('PATCH', '/api/me/badge-visibility',
+        { token: bTok, body: { hiddenBadges: ['nope'] } });
+      check('hide unknown badge 400', r.status === 400);
+      r = await req('POST', '/api/badges/manager/claim', { token: bTok });
+      check('claim granted-back manager badge', r.status === 200);
+      r = await req('PATCH', '/api/me/badge-visibility',
+        { token: bTok, body: { showBadges: true, hiddenBadges: ['manager'] } });
+      check('hide one badge type', r.status === 200 && r.data.hiddenBadges.includes('manager'));
+      r = await req('GET', `/api/users/${bId}/badges`, { token: aiUser.token });
+      check('hidden badge not shown to others',
+        !r.data.badges.some((b) => b.id === 'manager'));
+      r = await req('GET', `/api/users/${bId}/badges`, { token: boss.token });
+      check('owner still sees hidden badge (can remove/take)',
+        r.data.badges.some((b) => b.id === 'manager' && b.hidden === true));
+      r = await req('POST', '/api/me/selected-badge',
+        { token: bTok, body: { badgeId: 'manager' } });
+      check('pin hidden badge 403', r.status === 403 && r.data.code === 'BADGE_HIDDEN');
+      r = await req('PATCH', '/api/me/badge-visibility',
+        { token: bTok, body: { showBadges: false, hiddenBadges: [] } });
+      check('hide all badges', r.status === 200 && r.data.showBadges === false);
+      r = await req('GET', `/api/users/${bId}/badges`, { token: aiUser.token });
+      check('all badges hidden from others', r.data.badges.length === 0);
+      r = await req('PATCH', '/api/me/badge-visibility',
+        { token: bTok, body: { showBadges: true, hiddenBadges: [] } });
+      check('show all badges again', r.status === 200 && r.data.showBadges === true);
+
+      // Message request for non-friends
+      {
+        const stranger = await registerVerified({
+          name: 'Stranger', username: 'stranger1',
+          email: 'stranger1@example.com', password: 'stranger-password-1',
+        });
+        r = await req('POST', '/api/messages', { token: stranger.data.token,
+          body: { recipientId: bId, text: 'hello from stranger' } });
+        check('non-friend message is request', r.status === 201 && r.data.isRequest === true);
+        r = await req('GET', '/api/conversations', { token: bTok });
+        check('request in Requests not main chats',
+          (r.data.requests || []).some((c) => c.partner.username === 'stranger1')
+          && !(r.data.conversations || []).some((c) => c.partner.username === 'stranger1'));
+        r = await req('GET', '/api/messages/unread-count', { token: bTok });
+        const unreadBefore = r.data.unreadCount;
+        r = await req('GET', `/api/messages/${stranger.data.user.id}`, { token: bTok });
+        check('request chat shows pending_in, no Seen mark',
+          r.data.requestStatus === 'pending_in'
+          && r.data.messages.every((m) => !m.isRead));
+        r = await req('POST', `/api/message-requests/${stranger.data.user.id}/accept`,
+          { token: bTok });
+        check('accept message request', r.status === 200);
+        r = await req('GET', '/api/conversations', { token: bTok });
+        check('accepted request moves to main chats',
+          (r.data.conversations || []).some((c) => c.partner.username === 'stranger1'));
+        r = await req('POST', '/api/messages', { token: stranger.data.token,
+          body: { recipientId: bId, text: 'now direct' } });
+        check('after accept messages direct', r.status === 201 && r.data.isRequest === false);
+      }
 
       // Group level badge: only on group, level by age/activity
       r = await req('POST', '/api/groups',
