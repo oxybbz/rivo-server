@@ -397,6 +397,38 @@
     border: 1px solid var(--border); background: var(--input-bg); }
   textarea { min-height: 130px; resize: vertical; }
 
+  /* Profile sticker maker */
+  .sticker-maker { display:grid; grid-template-columns:minmax(0,1fr) 220px; gap:18px; align-items:start; }
+  @media (max-width:760px){ .sticker-maker{grid-template-columns:minmax(0,1fr)} }
+  .sticker-preview-box { text-align:center; padding:22px 10px 14px; border:1px dashed var(--border);
+    border-radius:var(--radius-sm); background:var(--input-bg); }
+  .sticker-preview { position:relative; width:112px; height:112px; margin:18px auto 12px; }
+  .sticker-preview .sample-av { width:112px; height:112px; border-radius:50%; display:grid; place-items:center;
+    background:linear-gradient(130deg,#3f3f46,#18181b); color:#fff; font-size:42px; font-weight:900;
+    border:3px solid var(--border); }
+  .sticker-overlay { position:absolute; object-fit:contain; pointer-events:none; z-index:3;
+    filter:drop-shadow(0 0 6px rgba(168,85,247,.65)); }
+  .sticker-overlay.anim-bob{animation:psBob 1.6s ease-in-out infinite}
+  .sticker-overlay.anim-swing{animation:psSwing 2.2s ease-in-out infinite;transform-origin:50% 0}
+  .sticker-overlay.anim-twinkle,.sticker-overlay.anim-pulse{animation:psPulse 1.4s ease-in-out infinite}
+  .sticker-overlay.anim-spin{animation:psSpin 7s linear infinite}
+  .sticker-overlay.anim-blink{animation:psBlink 2.8s ease-in-out infinite;transform-origin:50% 55%}
+  .sticker-overlay .decoEye{transform-box:fill-box;transform-origin:center}
+  .sticker-overlay.anim-blink .decoEye{animation:psBlink 2.8s ease-in-out infinite}
+  @keyframes psBob{0%,100%{transform:translateY(0)}50%{transform:translateY(-5px)}}
+  @keyframes psSwing{0%,100%{transform:rotate(-9deg)}50%{transform:rotate(9deg)}}
+  @keyframes psPulse{0%,100%{transform:scale(1)}50%{transform:scale(1.14)}}
+  @keyframes psSpin{from{transform:rotate(0)}to{transform:rotate(360deg)}}
+  @keyframes psBlink{0%,88%,100%{transform:scaleY(1)}92%,96%{transform:scaleY(.08)}}
+  .sticker-colors { display:flex; gap:10px; align-items:center; }
+  .sticker-colors input[type="color"] { width:54px; height:42px; padding:3px; }
+  .sticker-list { display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:12px; }
+  .sticker-card { border:1px solid var(--border-soft); background:var(--row-bg);
+    border-radius:var(--radius-sm); padding:14px; text-align:center; }
+  .sticker-card .sticker-preview { width:76px; height:76px; margin:14px auto 8px; }
+  .sticker-card .sample-av { width:76px; height:76px; font-size:30px; }
+  .sticker-card .actions { justify-content:center; margin-top:10px; }
+
   /* Themes panel */
   .theme-row { margin-top: 20px; }
   .theme-label { font-size: 14px; font-weight: 800; margin-bottom: 10px; }
@@ -604,6 +636,10 @@
       <button type="button" data-tab="ads">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/><path d="M7 15.5h6M7 12.5h3"/></svg>
         <span class="nav-label">Ads</span>
+      </button>
+      <button type="button" data-tab="stickers">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="7"/><path d="M12 2v3M5 5l2 2M19 5l-2 2"/><circle cx="9.5" cy="12" r=".6" fill="currentColor"/><circle cx="14.5" cy="12" r=".6" fill="currentColor"/><path d="M9.5 16c1.5 1.2 3.5 1.2 5 0"/></svg>
+        <span class="nav-label">Profile stickers</span>
       </button>
       <button type="button" data-tab="comments">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5z"/></svg>
@@ -853,6 +889,84 @@
         </div>
         <div id="adsEmpty" class="empty hidden">No ads yet. Create the first ad above.</div>
         <div class="pager"><button id="adsMore" type="button" class="hidden">Load more</button><span class="muted" id="adsPageInfo"></span></div>
+      </div>
+    </section>
+
+
+    <section id="tab-stickers" class="hidden">
+      <div class="card" style="margin-bottom:16px">
+        <h2 id="stickerFormTitle" style="font-size:20px;font-weight:800;margin-bottom:6px">Make profile sticker</h2>
+        <p class="muted" style="margin-bottom:14px">Make a sticker users can put on their profile pic (Edit profile → Premium profile stickers). Upload a transparent PNG/WebP/GIF, or any photo — <b>auto background remove</b> is on. Animated GIF/WebP keeps its animation. Or pick a drawn style and colors, no upload needed.</p>
+        <div class="sticker-maker">
+          <div class="settings-grid">
+            <div><label for="stickerName">Sticker name</label><input id="stickerName" type="text" maxlength="60" placeholder="e.g. Pink Ghost"></div>
+            <div><label for="stickerKind">Style</label>
+              <select id="stickerKind">
+                <option value="image">Uploaded image / GIF</option>
+                <option value="hanging">Drawn: Hanging ghost</option>
+                <option value="frame">Drawn: Frame ring</option>
+                <option value="top">Drawn: Crown top</option>
+                <option value="sides">Drawn: Wings</option>
+                <option value="sparkle">Drawn: Sparkles</option>
+              </select></div>
+            <div><label for="stickerFile">Sticker image (max 2 MB)</label><input id="stickerFile" type="file" accept="image/png,image/jpeg,image/webp,image/gif"></div>
+            <div><label for="stickerImageUrl">Image URL (if no file)</label><input id="stickerImageUrl" type="url" placeholder="https://..."></div>
+            <div><label class="ad-check" for="stickerBgRemove" style="margin-top:8px"><input id="stickerBgRemove" type="checkbox" checked> Auto remove background</label>
+              <div class="muted" id="stickerBgNote" style="font-size:12.5px;margin-top:4px">Plain background becomes transparent and empty edges are trimmed. GIF animation is kept as-is.</div></div>
+            <div><label for="stickerPosition">Position on profile pic</label>
+              <select id="stickerPosition">
+                <option value="top">Top</option>
+                <option value="frame">Frame (full circle)</option>
+                <option value="top-left">Top left</option>
+                <option value="top-right">Top right</option>
+                <option value="bottom-left">Bottom left</option>
+                <option value="bottom-right">Bottom right</option>
+                <option value="center">Center</option>
+              </select></div>
+            <div><label for="stickerSize">Size <span id="stickerSizeVal">100%</span></label>
+              <input id="stickerSize" type="range" min="35" max="160" step="1" value="100"></div>
+            <div><label for="stickerAnimation">Animation</label>
+              <select id="stickerAnimation">
+                <option value="bob">Bob up-down</option>
+                <option value="blink">Blink eyes</option>
+                <option value="swing">Swing</option>
+                <option value="twinkle">Twinkle</option>
+                <option value="pulse">Pulse</option>
+                <option value="spin">Spin</option>
+                <option value="none">No animation</option>
+              </select></div>
+            <div><label>Colors (drawn style)</label>
+              <div class="sticker-colors">
+                <input id="stickerColor1" type="color" value="#22d3ee" aria-label="Color 1">
+                <input id="stickerColor2" type="color" value="#a855f7" aria-label="Color 2">
+                <input id="stickerColor3" type="color" value="#ec4899" aria-label="Color 3">
+              </div></div>
+            <div><label for="stickerSort">Order (small first)</label><input id="stickerSort" type="number" min="-1000" max="1000" step="1" value="0"></div>
+            <div><label class="ad-check" for="stickerPremium" style="margin-top:8px"><input id="stickerPremium" type="checkbox" checked> Premium only</label></div>
+            <div><label class="ad-check" for="stickerActive" style="margin-top:8px"><input id="stickerActive" type="checkbox" checked> Active (users can choose it)</label></div>
+          </div>
+          <div class="sticker-preview-box">
+            <b>Live preview</b>
+            <div class="sticker-preview" id="stickerPreview"><div class="sample-av">R</div></div>
+            <div class="muted" id="stickerPreviewName">Your sticker</div>
+          </div>
+        </div>
+        <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+          <button id="stickerSave" class="primary" type="button">Create sticker</button>
+          <button id="stickerCancel" type="button" class="hidden">Cancel edit</button>
+          <span class="muted" id="stickerResult"></span>
+        </div>
+      </div>
+      <div class="card" style="margin-bottom:16px">
+        <div class="toolbar"><b style="flex:1">Your stickers</b>
+          <button id="stickersRefresh" type="button">Refresh</button></div>
+        <div class="sticker-list" id="stickerList"></div>
+        <div id="stickersEmpty" class="empty hidden">No custom stickers yet. Make the first one above.</div>
+      </div>
+      <div class="card">
+        <b>Built-in stickers</b>
+        <p class="muted" style="margin:6px 0 12px">These 12 come with Rivo and cannot be edited or deleted.</p>
+        <div class="sticker-list" id="builtinStickerList"></div>
       </div>
     </section>
 
@@ -1338,6 +1452,7 @@ var PAGE_TITLES = {
   reports: ['Reports', 'Review open reports and act on reported users and posts.'],
   music: ['Music', 'Licensed tracks available in the app library.'],
   ads: ['Ads', 'Create and manage ads shown in the app, labelled "Ad".'],
+  stickers: ['Profile stickers', 'Make stickers users put on their profile pic.'],
   settings: ['Settings', 'Panel theme, blue-tick price, payment numbers and app version.'],
   comments: ['Comments', 'Search and remove comments.'],
   audit: ['Audit log', 'Every admin action, recorded.'],
@@ -1357,7 +1472,7 @@ $('tabs').addEventListener('click', function (e) {
   Array.prototype.forEach.call($('tabs').children, function (b) {
     b.classList.toggle('active', b === btn);
   });
-  ['dashboard', 'users', 'posts', 'groups', 'payments', 'reports', 'music', 'ads', 'comments', 'audit', 'settings', 'announce'].forEach(function (name) {
+  ['dashboard', 'users', 'posts', 'groups', 'payments', 'reports', 'music', 'ads', 'stickers', 'comments', 'audit', 'settings', 'announce'].forEach(function (name) {
     $('tab-' + name).classList.toggle('hidden', name !== tab);
   });
   updatePageHead(tab);
@@ -1369,6 +1484,7 @@ $('tabs').addEventListener('click', function (e) {
   if (tab === 'reports') loadReports();
   if (tab === 'music') loadMusic();
   if (tab === 'ads') loadAds();
+  if (tab === 'stickers') loadProfileStickers();
   if (tab === 'comments') loadComments();
   if (tab === 'audit') loadAudit();
   if (tab === 'settings') loadSettings();
@@ -2459,6 +2575,358 @@ $('adSave').addEventListener('click', function () {
   }).catch(function (err) { toast(err.message, true); })
     .then(function () { $('adSave').disabled = false; });
 });
+
+
+/* Profile sticker maker */
+var stickersById = {};
+var stickerEditingId = null;
+var stickerPreviewUrl = '';
+var stickerProcessed = null; /* {mime, dataBase64, url} after bg remove */
+function stickerSafeUrl(url) {
+  if (typeof url !== 'string' || url.length > MAX_IMG_URL_LEN) return '';
+  if (/^https:\/\//.test(url) || /^data:image\//.test(url)
+    || /^\/api\/media\/\d+\?t=[A-Za-z0-9_-]+$/.test(url)
+    || /^blob:/.test(url)) return url;
+  return '';
+}
+function stickerOverlayStyle(st) {
+  var sz = Math.min(160, Math.max(35, Number(st.size) || 100));
+  var pos = st.position || 'top';
+  var style = 'width:' + sz + '%;height:' + sz + '%;';
+  if (pos === 'frame' || pos === 'center') {
+    style += 'left:50%;top:50%;margin-left:' + (-sz / 2) + '%;margin-top:' + (-sz / 2) + '%;';
+  } else if (pos === 'top-left') style += 'left:-18%;top:-24%;';
+  else if (pos === 'top-right') style += 'right:-18%;top:-24%;';
+  else if (pos === 'bottom-left') style += 'left:-18%;bottom:-18%;';
+  else if (pos === 'bottom-right') style += 'right:-18%;bottom:-18%;';
+  else style += 'left:50%;top:-30%;margin-left:' + (-sz / 2) + '%;';
+  return style;
+}
+function stickerDrawnSvg(st) {
+  var c = (st.colors && st.colors.length === 3) ? st.colors : ['#22d3ee', '#a855f7', '#ec4899'];
+  var gid = 'ps-' + String(st.id || 'preview').replace(/[^a-z0-9-]/gi, '');
+  var defs = '<defs><linearGradient id="' + gid + '" x1="0" y1="0" x2="1" y2="1">'
+    + '<stop offset="0" stop-color="' + c[0] + '"/><stop offset=".55" stop-color="' + c[1] + '"/>'
+    + '<stop offset="1" stop-color="' + c[2] + '"/></linearGradient></defs>';
+  var F = 'fill="url(#' + gid + ')"';
+  var body = '';
+  if (st.kind === 'frame') {
+    body = '<circle cx="50" cy="50" r="35" fill="none" stroke="url(#' + gid + ')" stroke-width="4.5" stroke-dasharray="14 7" stroke-linecap="round"/>'
+      + '<circle cx="50" cy="15" r="4" ' + F + '/><circle cx="85" cy="50" r="3" ' + F + '/><circle cx="15" cy="50" r="3" ' + F + '/>';
+  } else if (st.kind === 'hanging') {
+    body = '<path d="M34 30 Q34 8 50 8 Q66 8 66 30 L66 40 L60 34 L54 40 L50 35 L45 40 L40 34 L34 40 Z" ' + F + '/>'
+      + '<circle class="decoEye" cx="43" cy="24" r="3.2" fill="#1e1b4b"/><circle class="decoEye" cx="57" cy="24" r="3.2" fill="#1e1b4b"/>'
+      + '<ellipse cx="38" cy="29" rx="3.4" ry="2" fill="#f9a8d4"/><ellipse cx="62" cy="29" rx="3.4" ry="2" fill="#f9a8d4"/>';
+  } else if (st.kind === 'top') {
+    body = '<path d="M28 26 L34 10 L45 20 L50 6 L55 20 L66 10 L72 26 Q50 32 28 26 Z" ' + F + '/>'
+      + '<circle cx="50" cy="21" r="3" fill="#fff"/>';
+  } else if (st.kind === 'sides') {
+    body = '<path d="M18 44 Q2 34 4 18 Q16 24 20 34 Q10 32 8 24 Q18 34 22 42 Z" ' + F + '/>'
+      + '<path d="M82 44 Q98 34 96 18 Q84 24 80 34 Q90 32 92 24 Q82 34 78 42 Z" ' + F + '/>';
+  } else {
+    var star = function (x, y, r) {
+      return '<path d="M' + x + ' ' + (y - r) + ' L' + (x + r * .28) + ' ' + (y - r * .28)
+        + ' L' + (x + r) + ' ' + y + ' L' + (x + r * .28) + ' ' + (y + r * .28)
+        + ' L' + x + ' ' + (y + r) + ' L' + (x - r * .28) + ' ' + (y + r * .28)
+        + ' L' + (x - r) + ' ' + y + ' L' + (x - r * .28) + ' ' + (y - r * .28) + ' Z" ' + F + '/>';
+    };
+    body = star(18, 22, 8) + star(84, 18, 6) + star(88, 72, 7) + star(12, 76, 5) + star(50, 8, 5)
+      + '<circle cx="50" cy="50" r="35" fill="none" stroke="url(#' + gid + ')" stroke-width="2" opacity=".6"/>';
+  }
+  var anim = st.animation && st.animation !== 'none' ? ' anim-' + st.animation : '';
+  return '<svg class="sticker-overlay' + anim + '" viewBox="0 0 100 100" aria-hidden="true" style="'
+    + stickerOverlayStyle(st) + '">' + defs + body + '</svg>';
+}
+function stickerPreviewHtml(st, letter) {
+  var img = stickerSafeUrl(st.imageUrl || '');
+  var anim = st.animation && st.animation !== 'none' ? ' anim-' + st.animation : '';
+  var overlay = img
+    ? '<img class="sticker-overlay' + anim + '" src="' + esc(img) + '" alt="" style="'
+      + stickerOverlayStyle(st) + '">'
+    : stickerDrawnSvg(st);
+  return '<div class="sample-av">' + esc(letter || 'R') + '</div>' + overlay;
+}
+function stickerFormValues() {
+  return {
+    name: $('stickerName').value.trim(),
+    kind: $('stickerKind').value,
+    imageUrl: stickerPreviewUrl || $('stickerImageUrl').value.trim() || null,
+    position: $('stickerPosition').value,
+    size: Number($('stickerSize').value) || 100,
+    animation: $('stickerAnimation').value,
+    colors: [$('stickerColor1').value, $('stickerColor2').value, $('stickerColor3').value],
+    premiumOnly: $('stickerPremium').checked,
+    active: $('stickerActive').checked,
+    sortOrder: Number($('stickerSort').value) || 0
+  };
+}
+function renderStickerPreview() {
+  var st = stickerFormValues();
+  $('stickerSizeVal').textContent = st.size + '%';
+  $('stickerPreview').innerHTML = stickerPreviewHtml(st, 'R');
+  $('stickerPreviewName').textContent = st.name || 'Your sticker';
+}
+/* Auto background remove: sample the four corners, flood the plain
+   background color to transparent with a soft edge, trim empty
+   borders. Runs on a canvas in the admin's browser; the processed
+   transparent PNG is what gets uploaded. Animated GIF/WebP is kept
+   untouched so its animation survives. */
+function removeStickerBackground(file) {
+  return new Promise(function (resolve, reject) {
+    var url = URL.createObjectURL(file);
+    var img = new Image();
+    img.onload = function () {
+      try {
+        var maxSide = 1024;
+        var scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+        var w = Math.max(1, Math.round(img.naturalWidth * scale));
+        var h = Math.max(1, Math.round(img.naturalHeight * scale));
+        var canvas = document.createElement('canvas');
+        canvas.width = w; canvas.height = h;
+        var ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        var data = ctx.getImageData(0, 0, w, h);
+        var px = data.data;
+        var corners = [[0, 0], [w - 1, 0], [0, h - 1], [w - 1, h - 1]];
+        var bg = [0, 0, 0], counted = 0;
+        corners.forEach(function (pt) {
+          var i = (pt[1] * w + pt[0]) * 4;
+          if (px[i + 3] > 20) { bg[0] += px[i]; bg[1] += px[i + 1]; bg[2] += px[i + 2]; counted += 1; }
+        });
+        if (counted) {
+          bg = bg.map(function (v) { return v / counted; });
+          for (var p = 0; p < px.length; p += 4) {
+            if (px[p + 3] === 0) continue;
+            var dr = px[p] - bg[0], dg = px[p + 1] - bg[1], db = px[p + 2] - bg[2];
+            var dist = Math.sqrt(dr * dr + dg * dg + db * db);
+            if (dist < 42) px[p + 3] = 0;
+            else if (dist < 92) px[p + 3] = Math.round(px[p + 3] * (dist - 42) / 50);
+          }
+          ctx.putImageData(data, 0, 0);
+        }
+        /* Trim fully transparent borders. */
+        var minX = w, minY = h, maxX = -1, maxY = -1;
+        for (var y = 0; y < h; y += 1) {
+          for (var x = 0; x < w; x += 1) {
+            if (px[(y * w + x) * 4 + 3] > 8) {
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+          }
+        }
+        var out = canvas;
+        if (maxX >= minX && maxY >= minY
+          && (minX > 0 || minY > 0 || maxX < w - 1 || maxY < h - 1)) {
+          out = document.createElement('canvas');
+          out.width = maxX - minX + 1;
+          out.height = maxY - minY + 1;
+          out.getContext('2d').drawImage(canvas, minX, minY, out.width, out.height, 0, 0, out.width, out.height);
+        }
+        var dataUrl = out.toDataURL('image/png');
+        URL.revokeObjectURL(url);
+        resolve({ mime: 'image/png', dataBase64: dataUrl.split(',')[1] || '', url: dataUrl });
+      } catch (err) { URL.revokeObjectURL(url); reject(err); }
+    };
+    img.onerror = function () { URL.revokeObjectURL(url); reject(new Error('Could not read that image')); };
+    img.src = url;
+  });
+}
+function readStickerFileRaw(file) {
+  return new Promise(function (resolve, reject) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      resolve({ mime: file.type || 'image/png',
+        dataBase64: String(reader.result).split(',')[1] || '',
+        url: String(reader.result) });
+    };
+    reader.onerror = function () { reject(new Error('Could not read that file')); };
+    reader.readAsDataURL(file);
+  });
+}
+function processStickerFile() {
+  var file = $('stickerFile').files[0];
+  stickerProcessed = null;
+  if (!file) { stickerPreviewUrl = ''; renderStickerPreview(); return Promise.resolve(); }
+  if (file.size > 2 * 1024 * 1024) {
+    toast('Image is too large (max 2 MB)', true);
+    $('stickerFile').value = '';
+    return Promise.resolve();
+  }
+  var animated = file.type === 'image/gif' || file.type === 'image/webp';
+  var job = ($('stickerBgRemove').checked && !animated)
+    ? removeStickerBackground(file) : readStickerFileRaw(file);
+  return job.then(function (processed) {
+    stickerProcessed = processed;
+    stickerPreviewUrl = processed.url;
+    $('stickerBgNote').textContent = animated
+      ? 'Animated file: animation kept as-is (background remove is skipped so frames stay animated).'
+      : ($('stickerBgRemove').checked
+        ? 'Background removed automatically — check the preview, then create.'
+        : 'Background kept. Turn on auto remove for a transparent sticker.');
+    renderStickerPreview();
+  }).catch(function (err) { toast(err.message, true); });
+}
+['stickerName', 'stickerKind', 'stickerImageUrl', 'stickerPosition',
+ 'stickerSize', 'stickerAnimation', 'stickerColor1', 'stickerColor2',
+ 'stickerColor3'].forEach(function (id) {
+  $(id).addEventListener('input', renderStickerPreview);
+  $(id).addEventListener('change', renderStickerPreview);
+});
+$('stickerFile').addEventListener('change', processStickerFile);
+$('stickerBgRemove').addEventListener('change', processStickerFile);
+function resetStickerForm() {
+  stickerEditingId = null;
+  stickerPreviewUrl = '';
+  stickerProcessed = null;
+  $('stickerFormTitle').textContent = 'Make profile sticker';
+  $('stickerSave').textContent = 'Create sticker';
+  $('stickerCancel').classList.add('hidden');
+  $('stickerName').value = '';
+  $('stickerKind').value = 'image';
+  $('stickerFile').value = '';
+  $('stickerImageUrl').value = '';
+  $('stickerBgRemove').checked = true;
+  $('stickerPosition').value = 'top';
+  $('stickerSize').value = '100';
+  $('stickerAnimation').value = 'bob';
+  $('stickerColor1').value = '#22d3ee';
+  $('stickerColor2').value = '#a855f7';
+  $('stickerColor3').value = '#ec4899';
+  $('stickerSort').value = '0';
+  $('stickerPremium').checked = true;
+  $('stickerActive').checked = true;
+  renderStickerPreview();
+}
+$('stickerCancel').addEventListener('click', resetStickerForm);
+function stickerCardHtml(st, builtin) {
+  var meta = [st.kind, st.premiumOnly === false ? 'Free' : 'Premium',
+    st.active === false ? 'Hidden' : 'Active',
+    st.position, (st.size || 100) + '%', st.animation || 'none'].join(' · ');
+  return '<div class="sticker-card"><div class="sticker-preview">'
+    + stickerPreviewHtml(st, 'R') + '</div><b>' + esc(st.name) + '</b>'
+    + '<div class="muted" style="font-size:12.5px;margin-top:4px">' + esc(meta) + '</div>'
+    + (builtin ? '' : '<div class="actions">'
+      + '<button type="button" class="small" data-sticker-edit="' + esc(st.id) + '">Edit</button>'
+      + '<button type="button" class="small" data-sticker-toggle="' + esc(st.id) + '">'
+      + (st.active === false ? 'Show' : 'Hide') + '</button>'
+      + '<button type="button" class="small danger" data-sticker-delete="' + esc(st.id) + '">Delete</button></div>')
+    + '</div>';
+}
+function loadProfileStickers() {
+  var seq = nextSeq('stickers');
+  return api('GET', '/api/admin/profile-stickers').then(function (data) {
+    if (!seqCurrent('stickers', seq)) return;
+    stickersById = {};
+    (data.customStickers || []).forEach(function (st) { stickersById[st.id] = st; });
+    $('stickerList').innerHTML = (data.customStickers || [])
+      .map(function (st) { return stickerCardHtml(st, false); }).join('');
+    $('stickersEmpty').classList.toggle('hidden', (data.customStickers || []).length > 0);
+    $('builtinStickerList').innerHTML = (data.builtinStickers || [])
+      .map(function (st) { return stickerCardHtml(st, true); }).join('');
+  }).catch(function (err) { if (err.status !== 401) toast(err.message, true); });
+}
+$('stickersRefresh').addEventListener('click', loadProfileStickers);
+$('stickerList').addEventListener('click', function (e) {
+  var editBtn = e.target.closest('button[data-sticker-edit]');
+  var toggleBtn = e.target.closest('button[data-sticker-toggle]');
+  var deleteBtn = e.target.closest('button[data-sticker-delete]');
+  if (editBtn) {
+    var st = stickersById[editBtn.getAttribute('data-sticker-edit')];
+    if (!st) return;
+    stickerEditingId = st.id;
+    stickerPreviewUrl = '';
+    stickerProcessed = null;
+    $('stickerFormTitle').textContent = 'Edit profile sticker';
+    $('stickerSave').textContent = 'Save sticker';
+    $('stickerCancel').classList.remove('hidden');
+    $('stickerName').value = st.name || '';
+    $('stickerKind').value = st.kind || 'image';
+    $('stickerFile').value = '';
+    $('stickerImageUrl').value = st.imageUrl || '';
+    $('stickerPosition').value = st.position || 'top';
+    $('stickerSize').value = String(st.size || 100);
+    $('stickerAnimation').value = st.animation || 'bob';
+    var cols = (st.colors && st.colors.length === 3) ? st.colors : ['#22d3ee', '#a855f7', '#ec4899'];
+    $('stickerColor1').value = cols[0];
+    $('stickerColor2').value = cols[1];
+    $('stickerColor3').value = cols[2];
+    $('stickerSort').value = String(st.sortOrder || 0);
+    $('stickerPremium').checked = st.premiumOnly !== false;
+    $('stickerActive').checked = st.active !== false;
+    renderStickerPreview();
+    $('tab-stickers').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } else if (toggleBtn) {
+    var tst = stickersById[toggleBtn.getAttribute('data-sticker-toggle')];
+    if (!tst) return;
+    toggleBtn.disabled = true;
+    api('PATCH', '/api/admin/profile-stickers/' + encodeURIComponent(tst.id),
+      { active: tst.active === false })
+      .then(function () {
+        toast(tst.active === false ? 'Sticker shown to users' : 'Sticker hidden');
+        loadProfileStickers();
+      }).catch(function (err) { toggleBtn.disabled = false; toast(err.message, true); });
+  } else if (deleteBtn) {
+    var dst = stickersById[deleteBtn.getAttribute('data-sticker-delete')];
+    if (!dst) return;
+    confirmModal('Delete this sticker?',
+      '"' + dst.name + '" will be removed. Users wearing it will lose it.', 'Delete sticker')
+      .then(function (yes) {
+        if (!yes) return undefined;
+        deleteBtn.disabled = true;
+        return api('DELETE', '/api/admin/profile-stickers/' + encodeURIComponent(dst.id))
+          .then(function () {
+            toast('Sticker deleted');
+            if (stickerEditingId === dst.id) resetStickerForm();
+            loadProfileStickers();
+          });
+      }).catch(function (err) { deleteBtn.disabled = false; toast(err.message, true); });
+  }
+});
+$('stickerSave').addEventListener('click', function () {
+  var values = stickerFormValues();
+  var file = $('stickerFile').files[0];
+  if (!values.name) { toast('Sticker name is required', true); return; }
+  if (values.kind === 'image' && !file && !values.imageUrl) {
+    toast('Upload a sticker image or paste an image URL', true); return;
+  }
+  if (values.imageUrl && !file && !stickerSafeUrl(values.imageUrl)) {
+    toast('Image URL must be a valid https URL', true); return;
+  }
+  var payload = {
+    name: values.name, kind: values.kind,
+    imageUrl: file ? null : (values.imageUrl || null),
+    position: values.position, size: values.size,
+    animation: values.animation, colors: values.colors,
+    premiumOnly: values.premiumOnly, active: values.active,
+    sortOrder: values.sortOrder
+  };
+  $('stickerSave').disabled = true;
+  var upload = Promise.resolve();
+  if (file) {
+    upload = (stickerProcessed ? Promise.resolve(stickerProcessed)
+      : processStickerFile().then(function () { return stickerProcessed; }))
+      .then(function (processed) {
+        if (!processed) throw new Error('Could not process that image');
+        return api('POST', '/api/media', {
+          kind: 'image', mimeType: processed.mime, dataBase64: processed.dataBase64
+        });
+      }).then(function (data) { payload.imageUrl = data.url; });
+  }
+  upload.then(function () {
+    return stickerEditingId
+      ? api('PATCH', '/api/admin/profile-stickers/' + encodeURIComponent(stickerEditingId), payload)
+      : api('POST', '/api/admin/profile-stickers', payload);
+  }).then(function () {
+    toast(stickerEditingId ? 'Sticker updated — live in the app' : 'Sticker created — live in the app');
+    $('stickerResult').textContent = 'Saved ' + new Date().toLocaleTimeString();
+    resetStickerForm();
+    loadProfileStickers();
+  }).catch(function (err) { toast(err.message, true); })
+    .then(function () { $('stickerSave').disabled = false; });
+});
+renderStickerPreview();
 
 /* Settings */
 var SETTING_FIELDS = [

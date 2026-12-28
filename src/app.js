@@ -186,8 +186,8 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 145,
-  latestVersionName: '0.0.145',
+  latestVersionCode: 146,
+  latestVersionName: '0.0.146',
   // Own redirect endpoint: resolves whichever release asset name was
   // actually uploaded (rivo.apk or rivo-<version>.apk), so an asset
   // naming mismatch can never break in-app update downloads again.
@@ -260,9 +260,104 @@ function nameStickerFor(row) {
   return nameStickerShape(row.name_sticker);
 }
 
+// Admin-made profile stickers (0.0.146). The catalog is cached in
+// memory so publicUser() stays synchronous; it is loaded on boot and
+// refreshed after every admin create/edit/delete.
+let customProfileStickers = [];
+let customProfileStickerById = {};
+function profileStickerShape(row) {
+  if (!row) return null;
+  let colors = ['#22d3ee', '#a855f7', '#ec4899'];
+  try {
+    const parsed = typeof row.colors === 'string' ? JSON.parse(row.colors) : row.colors;
+    if (Array.isArray(parsed) && parsed.length === 3
+      && parsed.every((c) => /^#[0-9a-fA-F]{6}$/.test(String(c)))) colors = parsed;
+  } catch { /* keep defaults */ }
+  return {
+    id: String(row.id), name: row.name, kind: row.kind || 'sparkle',
+    colors, imageUrl: row.image_url || null,
+    position: row.position || 'top',
+    size: Math.min(160, Math.max(35, Number(row.size) || 100)),
+    animation: row.animation || 'bob',
+    premiumOnly: row.premium_only !== false,
+    active: row.active !== false,
+    sortOrder: Number(row.sort_order || 0),
+    custom: true,
+    createdAt: row.created_at || null, updatedAt: row.updated_at || null,
+  };
+}
+function builtinProfileStickers() {
+  return AVATAR_DECORATIONS.map((d) => ({
+    ...d, imageUrl: null, position: d.kind === 'frame' ? 'frame' : 'top',
+    size: 100, animation: d.kind === 'frame' ? 'spin' : 'bob',
+    premiumOnly: true, active: true, sortOrder: 0, custom: false,
+  }));
+}
+function allProfileStickers({ activeOnly = true } = {}) {
+  const custom = customProfileStickers
+    .filter((d) => !activeOnly || d.active)
+    .sort((a, b) => a.sortOrder - b.sortOrder || String(a.name).localeCompare(String(b.name)));
+  return [...builtinProfileStickers(), ...custom];
+}
+function profileStickerById(id) {
+  return builtinProfileStickers().find((d) => d.id === id)
+    || customProfileStickerById[id] || null;
+}
 function avatarDecorationFor(row) {
-  if (!row || !isPremiumUser(row)) return null;
-  return AVATAR_DECORATION_BY_ID[row.avatar_decoration] || null;
+  if (!row || !row.avatar_decoration) return null;
+  const deco = profileStickerById(row.avatar_decoration);
+  if (!deco || deco.active === false) return null;
+  if (deco.premiumOnly !== false && !isPremiumUser(row)) return null;
+  return deco;
+}
+const PROFILE_STICKER_KINDS = ['frame', 'hanging', 'top', 'sides', 'sparkle', 'image'];
+const PROFILE_STICKER_POSITIONS = ['frame', 'top', 'top-left', 'top-right',
+  'bottom-left', 'bottom-right', 'center'];
+const PROFILE_STICKER_ANIMATIONS = ['none', 'bob', 'swing', 'twinkle', 'spin', 'pulse', 'blink'];
+function parseProfileStickerInput(body, existing = null) {
+  const input = body && typeof body === 'object' ? body : {};
+  const pick = (key, fallback) => (input[key] === undefined ? fallback : input[key]);
+  const nameRaw = pick('name', existing ? existing.name : '');
+  const name = typeof nameRaw === 'string' ? nameRaw.trim() : '';
+  if (name.length < 1 || name.length > 60) return { error: 'name must be 1-60 characters' };
+  const kind = String(pick('kind', existing ? existing.kind : 'image') || '');
+  if (!PROFILE_STICKER_KINDS.includes(kind)) return { error: 'kind is not valid' };
+  const position = String(pick('position', existing ? existing.position : 'top') || '');
+  if (!PROFILE_STICKER_POSITIONS.includes(position)) return { error: 'position is not valid' };
+  const animation = String(pick('animation', existing ? existing.animation : 'bob') || '');
+  if (!PROFILE_STICKER_ANIMATIONS.includes(animation)) return { error: 'animation is not valid' };
+  const size = Number(pick('size', existing ? existing.size : 100));
+  if (!Number.isInteger(size) || size < 35 || size > 160) {
+    return { error: 'size must be a whole number from 35 to 160' };
+  }
+  let colors = pick('colors', existing ? existing.colors : ['#22d3ee', '#a855f7', '#ec4899']);
+  if (typeof colors === 'string') {
+    try { colors = JSON.parse(colors); } catch { colors = null; }
+  }
+  if (!Array.isArray(colors) || colors.length !== 3
+    || !colors.every((c) => /^#[0-9a-fA-F]{6}$/.test(String(c)))) {
+    return { error: 'colors must be three hex colors' };
+  }
+  const imageRaw = pick('imageUrl', existing ? existing.image_url : null);
+  let imageUrl = null;
+  if (imageRaw !== null && imageRaw !== undefined && imageRaw !== '') {
+    imageUrl = typeof imageRaw === 'string' ? imageRaw.trim() : null;
+    if (!imageUrl || !isValidAdImageValue(imageUrl)) {
+      return { error: 'imageUrl must be an https URL, an uploaded /api/media/... path, or a small base64 data image' };
+    }
+  }
+  if (kind === 'image' && !imageUrl) return { error: 'Upload a sticker image, or choose a drawn style' };
+  const premiumOnly = pick('premiumOnly', existing ? existing.premium_only !== false : true);
+  const active = pick('active', existing ? existing.active !== false : true);
+  if (typeof premiumOnly !== 'boolean' || typeof active !== 'boolean') {
+    return { error: 'premiumOnly and active must be true or false' };
+  }
+  const sortOrder = Number(pick('sortOrder', existing ? existing.sort_order : 0));
+  if (!Number.isInteger(sortOrder) || sortOrder < -1000 || sortOrder > 1000) {
+    return { error: 'sortOrder must be a whole number from -1000 to 1000' };
+  }
+  return { values: { name, kind, colors, imageUrl, position, size,
+    animation, premiumOnly, active, sortOrder } };
 }
 
 function selectedBadgeShape(badgeId) {
@@ -2331,6 +2426,15 @@ async function createApp(options = {}) {
 
   const db = await createDb();
   const { query } = db;
+  async function refreshProfileStickers() {
+    const { rows } = await query(
+      'SELECT * FROM profile_stickers ORDER BY sort_order ASC, created_at ASC, id ASC');
+    customProfileStickers = rows.map(profileStickerShape).filter(Boolean);
+    customProfileStickerById = Object.fromEntries(
+      customProfileStickers.map((d) => [d.id, d]));
+    return customProfileStickers;
+  }
+  await refreshProfileStickers();
 
   /**
    * Try to store upload bytes in S3. Returns the object key, or null
@@ -4377,7 +4481,8 @@ async function createApp(options = {}) {
       ownStickers: own.map((r) => r.attachment_url),
       nameSticker: nameStickerFor(me),
       nameStickerValue: me.name_sticker || null,
-      avatarDecorations: AVATAR_DECORATIONS,
+      avatarDecorations: allProfileStickers(),
+      profileStickers: allProfileStickers(),
       avatarDecoration: avatarDecorationFor(me),
     });
   }));
@@ -4387,12 +4492,13 @@ async function createApp(options = {}) {
     const id = req.body && req.body.decoration !== undefined
       ? req.body.decoration : null;
     if (id !== null) {
-      if (!isPremiumUser(me)) {
-        return fail(res, 403, 'PREMIUM_REQUIRED',
-          'Avatar decoration is a Premium feature. Get the blue tick to unlock it.');
+      const deco = profileStickerById(String(id));
+      if (!deco || deco.active === false) {
+        return fail(res, 400, 'VALIDATION', 'Unknown profile sticker');
       }
-      if (!AVATAR_DECORATION_BY_ID[String(id)]) {
-        return fail(res, 400, 'VALIDATION', 'Unknown avatar decoration');
+      if (deco.premiumOnly !== false && !isPremiumUser(me)) {
+        return fail(res, 403, 'PREMIUM_REQUIRED',
+          'This profile sticker is a Premium feature. Get the blue tick to unlock it.');
       }
     }
     const { rows } = await query(
@@ -8109,7 +8215,7 @@ async function createApp(options = {}) {
         && req.user && isAdminUser(req.user);
       if (!loggable) return originalJson(body);
       const fullPath = String(req.originalUrl || req.path || '').split('?')[0];
-      const m = /^\/api\/admin\/(users|posts|groups|payments|reports|music|ads|comments)(?:\/(\d+))?(?:\/([a-z-]+))?/.exec(fullPath);
+      const m = /^\/api\/admin\/(users|posts|groups|payments|reports|music|ads|comments|profile-stickers)(?:\/(\d+))?(?:\/([a-z-]+))?/.exec(fullPath);
       const action = m
         ? `${m[1]}.${m[3] || (req.method === 'DELETE' ? 'delete' : req.method.toLowerCase())}`
         : fullPath.replace('/api/admin/', '').replace(/\//g, '.');
@@ -9083,6 +9189,81 @@ async function createApp(options = {}) {
     const { rows } = await query('DELETE FROM ads WHERE id = $1 RETURNING id', [adId]);
     if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Ad not found');
     return res.json({ ok: true, deletedAdId: adId });
+  }));
+
+  // ---------- Admin: profile sticker maker ----------
+  // Owner/admin creates the stickers users can put on their profile
+  // pic: uploaded transparent image (png/webp/gif) or a drawn style
+  // (frame/hanging/top/sides/sparkle) with three colors, position,
+  // size and animation. Active stickers appear in Edit profile >
+  // Premium profile stickers immediately (catalog cache refresh).
+  app.get('/api/admin/profile-stickers', auth, requireAdmin, wrap(async (req, res) => {
+    await refreshProfileStickers();
+    return res.json({ ok: true,
+      stickers: allProfileStickers({ activeOnly: false }),
+      customStickers: customProfileStickers,
+      builtinStickers: builtinProfileStickers() });
+  }));
+
+  app.post('/api/admin/profile-stickers', auth, requireAdmin, wrap(async (req, res) => {
+    const parsed = parseProfileStickerInput(req.body);
+    if (parsed.error) return fail(res, 400, 'VALIDATION', parsed.error);
+    const v = parsed.values;
+    const imageError = await validateAdImageRef(v.imageUrl);
+    if (imageError) return fail(res, 400, 'VALIDATION', imageError);
+    const slug = v.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '').slice(0, 36) || 'sticker';
+    const id = `custom-${slug}-${crypto.randomBytes(4).toString('hex')}`;
+    const { rows } = await query(
+      `INSERT INTO profile_stickers
+         (id, name, kind, colors, image_url, position, size, animation,
+          premium_only, active, sort_order, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+       RETURNING *`,
+      [id, v.name, v.kind, JSON.stringify(v.colors), v.imageUrl,
+        v.position, v.size, v.animation, v.premiumOnly, v.active,
+        v.sortOrder, req.userId]);
+    await refreshProfileStickers();
+    return res.status(201).json({ ok: true, sticker: profileStickerShape(rows[0]) });
+  }));
+
+  app.patch('/api/admin/profile-stickers/:id', auth, requireAdmin, wrap(async (req, res) => {
+    const id = String(req.params.id || '');
+    if (AVATAR_DECORATION_BY_ID[id]) {
+      return fail(res, 400, 'VALIDATION', 'Built-in stickers cannot be edited');
+    }
+    const existing = await query('SELECT * FROM profile_stickers WHERE id = $1', [id]);
+    if (!existing.rows[0]) return fail(res, 404, 'NOT_FOUND', 'Profile sticker not found');
+    const parsed = parseProfileStickerInput(req.body, existing.rows[0]);
+    if (parsed.error) return fail(res, 400, 'VALIDATION', parsed.error);
+    const v = parsed.values;
+    const imageError = await validateAdImageRef(v.imageUrl);
+    if (imageError) return fail(res, 400, 'VALIDATION', imageError);
+    const { rows } = await query(
+      `UPDATE profile_stickers SET name = $1, kind = $2, colors = $3,
+         image_url = $4, position = $5, size = $6, animation = $7,
+         premium_only = $8, active = $9, sort_order = $10,
+         updated_at = now()
+       WHERE id = $11 RETURNING *`,
+      [v.name, v.kind, JSON.stringify(v.colors), v.imageUrl, v.position,
+        v.size, v.animation, v.premiumOnly, v.active, v.sortOrder, id]);
+    await refreshProfileStickers();
+    return res.json({ ok: true, sticker: profileStickerShape(rows[0]) });
+  }));
+
+  app.delete('/api/admin/profile-stickers/:id', auth, requireAdmin, wrap(async (req, res) => {
+    const id = String(req.params.id || '');
+    if (AVATAR_DECORATION_BY_ID[id]) {
+      return fail(res, 400, 'VALIDATION', 'Built-in stickers cannot be deleted');
+    }
+    const { rows } = await query(
+      'DELETE FROM profile_stickers WHERE id = $1 RETURNING id', [id]);
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Profile sticker not found');
+    // Users wearing it fall back to no sticker (cache no longer has it);
+    // clear the stored id too so it cannot reappear.
+    await query('UPDATE users SET avatar_decoration = NULL WHERE avatar_decoration = $1', [id]);
+    await refreshProfileStickers();
+    return res.json({ ok: true, deletedStickerId: id });
   }));
 
   // ---------- Admin: analytics / online / extra actions ----------

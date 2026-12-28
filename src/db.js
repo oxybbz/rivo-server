@@ -683,6 +683,28 @@ const MIGRATIONS_SQL = `
     -- Premium avatar decoration id (original frame/hanging effect).
     ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_decoration TEXT;
     ALTER TABLE notifications ADD COLUMN IF NOT EXISTS badge_id TEXT;
+    -- Admin-made profile stickers (0.0.146): owner creates them in
+    -- the admin panel (uploaded transparent image or drawn style +
+    -- colors), users wear one on their profile pic via
+    -- users.avatar_decoration. Built-in stickers stay in badges.js.
+    CREATE TABLE IF NOT EXISTS profile_stickers (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'image',
+      colors TEXT NOT NULL DEFAULT '["#22d3ee","#a855f7","#ec4899"]',
+      image_url TEXT,
+      position TEXT NOT NULL DEFAULT 'top',
+      size INTEGER NOT NULL DEFAULT 100,
+      animation TEXT NOT NULL DEFAULT 'bob',
+      premium_only BOOLEAN NOT NULL DEFAULT true,
+      active BOOLEAN NOT NULL DEFAULT true,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS idx_profile_stickers_active
+      ON profile_stickers(active, sort_order, created_at);
 `;
 
 // Partial unique indexes are created separately and best-effort: if a
