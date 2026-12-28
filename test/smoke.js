@@ -4469,6 +4469,15 @@ async function main() {
         { token: bTok, body: { showBadges: true, hiddenBadges: [] } });
       check('show all badges again', r.status === 200 && r.data.showBadges === true);
 
+      // Easy-era rule badge is stripped when profile is viewed
+      await db.query(`INSERT INTO user_badges (user_id, badge_id, status, source, claimed_at)
+        VALUES ($1, 'creator', 'claimed', 'rule', now())
+        ON CONFLICT (user_id, badge_id) DO UPDATE SET status='claimed', source='rule'`, [bId]);
+      await db.query('UPDATE users SET selected_badge=$1 WHERE id=$2', ['creator', bId]);
+      r = await req('GET', `/api/users/${bId}/badges`, { token: aiUser.token });
+      check('easy-era badge removed from profile + pin cleared',
+        !r.data.badges.some((b) => b.id === 'creator') && !r.data.selectedBadge);
+
       // Message request for non-friends
       {
         const stranger = await registerVerified({
