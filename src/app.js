@@ -4084,11 +4084,11 @@ async function createApp(options = {}) {
     const accountDays = userRow.created_at
       ? Math.floor((Date.now() - new Date(userRow.created_at).getTime()) / 86400e3) : 0;
     return {
-      posts, reels, followers: followers + Number(userRow.demo_followers || 0),
+      posts, reels, followers, // demo followers never count toward badges
       following, comments, likesReceived, stories, groupsCreated,
       groupOwnerDays, mutualFriends, messagesSent,
-      accountDays, earlyMember: Number(id) <= 100 ? 1 : 0,
-      early50: Number(id) <= 50 ? 1 : 0,
+      accountDays, earlyMember: Number(id) <= 10 ? 1 : 0,
+      early50: Number(id) <= 5 ? 1 : 0,
       verified: isVerifiedUser(userRow) ? 1 : 0,
     };
   }
@@ -4119,8 +4119,27 @@ async function createApp(options = {}) {
     if (!user || user.is_ai || user.banned) return [];
     const stats = await badgeStats(user);
     const { rows: have } = await query(
-      'SELECT badge_id FROM user_badges WHERE user_id = $1', [userId]);
-    const haveIds = new Set(have.map((r) => r.badge_id));
+      'SELECT badge_id, status, source FROM user_badges WHERE user_id = $1', [userId]);
+    // Hard targets: a rule-earned badge whose (raised) target is no
+    // longer met is removed, so easy-era badges do not stay.
+    // Admin-granted / taken / staff badges are untouched.
+    for (const row of have) {
+      const badge = BADGE_BY_ID[row.badge_id];
+      if (!badge || !badge.rule || row.source !== 'rule') continue;
+      if (!['claimable', 'claimed'].includes(row.status)) continue;
+      if (Number(stats[badge.rule.stat] || 0) >= badge.rule.target) continue;
+      await query('DELETE FROM user_badges WHERE user_id = $1 AND badge_id = $2',
+        [userId, badge.id]);
+      if (user.selected_badge === badge.id) {
+        await query('UPDATE users SET selected_badge = NULL WHERE id = $1', [userId]);
+      }
+      if (user.name_sticker === `badge:${badge.id}`) {
+        await query('UPDATE users SET name_sticker = NULL WHERE id = $1', [userId]);
+      }
+      row.status = 'removed';
+    }
+    const haveIds = new Set(have.filter((r) => r.status !== 'removed')
+      .map((r) => r.badge_id));
     const earned = [];
     for (const badge of BADGES) {
       if (haveIds.has(badge.id) || !badge.rule) continue;
