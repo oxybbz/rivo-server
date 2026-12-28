@@ -186,8 +186,8 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 143,
-  latestVersionName: '0.0.143',
+  latestVersionCode: 144,
+  latestVersionName: '0.0.144',
   // Own redirect endpoint: resolves whichever release asset name was
   // actually uploaded (rivo.apk or rivo-<version>.apk), so an asset
   // naming mismatch can never break in-app update downloads again.
@@ -437,6 +437,39 @@ function filterProfileDetails(details, { isOwner = false, isFriend = false } = {
   return out;
 }
 
+
+function extractHashtags(caption){
+  const out=[];const seen=new Set();
+  for(const m of String(caption||'').matchAll(/#([\p{L}\p{M}\p{N}_]{1,40})/gu)){
+    const tag=m[1].toLowerCase();
+    if(!seen.has(tag)){seen.add(tag);out.push(tag);}
+  }
+  return out;
+}
+function parseVideoEdit(raw){
+  if(raw===undefined||raw===null)return {value:null};
+  if(typeof raw!=='object'||Array.isArray(raw))return {error:'videoEdit is not valid'};
+  const num=(v,min,max)=>{const n=Number(v);return Number.isFinite(n)?Math.min(max,Math.max(min,Math.round(n*10)/10)):null;};
+  const trimStart=num(raw.trimStart,0,3600)??0;
+  let trimEnd=raw.trimEnd===null||raw.trimEnd===undefined?null:num(raw.trimEnd,0,3600);
+  if(trimEnd!==null&&trimEnd<=trimStart)return {error:'Trim end must be after trim start'};
+  if(trimEnd!==null&&trimEnd-trimStart<0.5)return {error:'Trimmed video must be at least 0.5 seconds'};
+  const speed=[0.5,0.75,1,1.25,1.5,2].includes(Number(raw.speed))?Number(raw.speed):1;
+  const filter=['none','vivid','warm','cool','mono'].includes(raw.filter)?raw.filter:'none';
+  const text=typeof raw.text==='string'?raw.text.trim().slice(0,80):'';
+  const textColor=/^#[0-9a-fA-F]{6}$/.test(raw.textColor||'')?raw.textColor:'#ffffff';
+  let sticker=null;
+  if(raw.sticker&&['heart','star','bolt','flame','sparkle','check'].includes(raw.sticker.icon)){
+    sticker={icon:raw.sticker.icon,color:/^#[0-9a-fA-F]{6}$/.test(raw.sticker.color||'')?raw.sticker.color:'#f43f5e'};
+  }
+  const value={trimStart,trimEnd,speed,filter,text,textColor,sticker,
+    muted:raw.muted===true,volume:num(raw.volume,0,1)??1,
+    coverTime:raw.coverTime===null||raw.coverTime===undefined?null:num(raw.coverTime,0,3600),
+    ratio:['original','9:16','1:1','4:5','16:9'].includes(raw.ratio)?raw.ratio:'original'};
+  const isDefault=!trimStart&&trimEnd===null&&speed===1&&filter==='none'&&!text&&!sticker&&!value.muted&&value.volume===1&&value.coverTime===null&&value.ratio==='original';
+  return {value:isDefault?null:value};
+}
+
 function publicPost(row) {
   return {
     id: Number(row.id),
@@ -445,6 +478,8 @@ function publicPost(row) {
     mediaType: row.media_type,
     videoUrl: row.video_url || null,
     mediaId: row.media_id ? Number(row.media_id) : null,
+    videoEdit: row.video_edit || null,
+    hashtags: extractHashtags(row.caption || '').slice(0,30),
     privacy: PRIVACY_VALUES.includes(row.privacy) ? row.privacy : 'public',
     music: row.music_id && row.music_title !== undefined && row.music_title !== null
       ? {
@@ -471,6 +506,7 @@ function publicPost(row) {
     commentsCount: Number(row.comments_count || 0),
     likedByMe: Boolean(row.liked_by_me),
     savedByMe: Boolean(row.saved_by_me),
+    favouritedByMe: Boolean(row.favourited_by_me),
     author: {
       id: Number(row.author_id),
       name: row.author_name,
@@ -5680,6 +5716,7 @@ async function createApp(options = {}) {
       COALESCE(cc.c, 0) AS comments_count,
       (ml.user_id IS NOT NULL) AS liked_by_me,
       (sm.user_id IS NOT NULL) AS saved_by_me,
+      (fp.user_id IS NOT NULL) AS favourited_by_me,
       ml.reaction AS my_reaction,
       COALESCE(u.hide_like_counts, false) AS author_hide_like_counts,
       $ME AS viewer_id, rp.caption AS repost_caption, ru.username AS repost_author_username
@@ -5692,6 +5729,7 @@ async function createApp(options = {}) {
     LEFT JOIN (SELECT post_id, COUNT(*) AS c FROM comments GROUP BY post_id) cc ON cc.post_id = p.id
     LEFT JOIN likes ml ON ml.post_id = p.id AND ml.user_id = $ME
     LEFT JOIN saved_posts sm ON sm.post_id = p.id AND sm.user_id = $ME
+    LEFT JOIN favourite_posts fp ON fp.post_id = p.id AND fp.user_id = $ME
     LEFT JOIN (SELECT following_id, COUNT(*) AS c FROM follows GROUP BY following_id) fer ON fer.following_id = u.id`;
 
   // Privacy rule for a viewer placeholder like '$1': public for all,
@@ -5764,6 +5802,9 @@ async function createApp(options = {}) {
     let videoUrl = req.body.videoUrl || null;
     let mediaId = null;
     if (caption.length > 2200) return fail(res, 400, 'VALIDATION', 'caption must be at most 2200 characters');
+    if (extractHashtags(caption).length > 30) return fail(res, 400, 'VALIDATION', 'at most 30 hashtags');
+    const parsedEdit = parseVideoEdit(req.body.videoEdit);
+    if (parsedEdit.error) return fail(res, 400, 'VALIDATION', parsedEdit.error);
     if (mediaType === 'image' && !isValidImageValue(imageUrl)) {
       return fail(res, 400, 'VALIDATION', 'imageUrl is required (https URL or small base64 data image)');
     }
@@ -5802,9 +5843,9 @@ async function createApp(options = {}) {
       publishAt = d.toISOString();
     }
     const { rows } = await query(
-      `INSERT INTO posts (user_id, caption, image_url, media_type, video_url, media_id, privacy, music_id, publish_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-      [req.userId, caption, imageUrl, mediaType, videoUrl, mediaId, parsedPrivacy.privacy, music.musicId, publishAt]
+      `INSERT INTO posts (user_id, caption, image_url, media_type, video_url, media_id, privacy, music_id, publish_at, video_edit)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+      [req.userId, caption, imageUrl, mediaType, videoUrl, mediaId, parsedPrivacy.privacy, music.musicId, publishAt, mediaType==='reel'&&parsedEdit.value?JSON.stringify(parsedEdit.value):null]
     );
     if (!publishAt) await notifyMentions(caption, req.userId, rows[0].id, { privacy: parsedPrivacy.privacy });
     const sql = `${postSelect.replaceAll('$ME', '$2')} WHERE p.id = $1`;
@@ -5864,6 +5905,19 @@ async function createApp(options = {}) {
   }
   app.get('/api/me/saved-posts', auth, wrap(savedPosts));
   app.get('/api/me/saved', auth, wrap(savedPosts));
+
+  // Private favourites: only the owner can list them (no public route).
+  app.get('/api/me/favourites', auth, wrap(async (req, res) => {
+    const { limit, offset } = pagination(req);
+    const sql = `${postSelect.replaceAll('$ME', '$1')}
+      JOIN favourite_posts fv ON fv.post_id = p.id AND fv.user_id = $1
+      WHERE ${postVisibleSql('$1')}
+        AND ${postNotBlockedSql('$1')}
+        AND (COALESCE(u.banned, false) = false OR p.user_id = $1)
+      ORDER BY fv.created_at DESC, p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
+    const { rows } = await query(sql, [req.userId, limit, offset]);
+    return res.json({ posts: (await withPolls(rows, req.userId)).map(publicPost), limit, offset, private: true });
+  }));
 
   app.get('/api/reels', auth, wrap(async (req, res) => {
     const { limit, offset } = pagination(req);
@@ -6072,6 +6126,23 @@ async function createApp(options = {}) {
       [req.userId, postId]
     );
     return res.json({ saved: true });
+  }));
+
+  app.post('/api/posts/:id/favourite', auth, wrap(async (req, res) => {
+    const postId = parseId(req.params.id);
+    if (!postId) return fail(res, 400, 'VALIDATION', 'Invalid post id');
+    const row = await getVisiblePost(postId, req.userId);
+    if (!row) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    await query('INSERT INTO favourite_posts (user_id, post_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+      [req.userId, postId]);
+    return res.json({ favourited: true, private: true });
+  }));
+
+  app.delete('/api/posts/:id/favourite', auth, wrap(async (req, res) => {
+    const postId = parseId(req.params.id);
+    if (!postId) return fail(res, 400, 'VALIDATION', 'Invalid post id');
+    await query('DELETE FROM favourite_posts WHERE user_id = $1 AND post_id = $2', [req.userId, postId]);
+    return res.json({ favourited: false, private: true });
   }));
 
   app.delete('/api/posts/:id/save', auth, wrap(async (req, res) => {
@@ -6709,11 +6780,19 @@ async function createApp(options = {}) {
     const original = await getVisiblePost(id, req.userId);
     if (!original) return fail(res, 404, 'NOT_FOUND', 'Post not found');
     const caption = typeof req.body.caption === 'string' ? req.body.caption.trim().slice(0, 2200) : '';
+    // A repost can never widen the original's privacy: private stays
+    // private (owner only), followers/close stays at most that wide.
+    const rank = { public: 0, followers: 1, close: 2, private: 3 };
+    const origPrivacy = PRIVACY_VALUES.includes(original.privacy) ? original.privacy : 'public';
+    let want = PRIVACY_VALUES.includes(req.body.privacy) ? req.body.privacy : origPrivacy;
+    if (rank[want] < rank[origPrivacy]) want = origPrivacy;
     const { rows } = await query(
-      `INSERT INTO posts (user_id, caption, image_url, media_type, privacy, repost_of_id)
-       VALUES ($1, $2, $3, $4, 'public', $5) RETURNING id`,
+      `INSERT INTO posts (user_id, caption, image_url, media_type, video_url, media_id, privacy, music_id, video_edit, repost_of_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
       [req.userId, caption || original.caption || '', original.image_url || null,
-       original.media_type === 'reel' ? 'image' : (original.media_type || 'image'), id]);
+       original.media_type || 'image', original.video_url || null, original.media_id || null,
+       want, original.music_id || null,
+       original.video_edit ? JSON.stringify(original.video_edit) : null, id]);
     if (Number(original.user_id) !== req.userId) await notify(original.user_id, req.userId, 'repost', id);
     const found = await getVisiblePost(rows[0].id, req.userId);
     return res.status(201).json({ post: publicPost(found) });

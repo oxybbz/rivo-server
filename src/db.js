@@ -583,6 +583,13 @@ const MIGRATIONS_SQL = `
     ALTER TABLE posts ADD COLUMN IF NOT EXISTS publish_at TIMESTAMPTZ;
 
     ALTER TABLE posts ADD COLUMN IF NOT EXISTS repost_of_id INTEGER REFERENCES posts(id) ON DELETE SET NULL;
+    ALTER TABLE posts ADD COLUMN IF NOT EXISTS video_edit JSONB;
+    CREATE TABLE IF NOT EXISTS favourite_posts (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (user_id, post_id)
+    );
     ALTER TABLE users ADD COLUMN IF NOT EXISTS is_private BOOLEAN NOT NULL DEFAULT false;
     UPDATE users SET is_private = false WHERE is_private IS NULL;
     CREATE TABLE IF NOT EXISTS follow_requests (
