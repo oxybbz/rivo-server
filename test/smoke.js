@@ -4469,6 +4469,20 @@ async function main() {
         { token: bTok, body: { showBadges: true, hiddenBadges: [] } });
       check('show all badges again', r.status === 200 && r.data.showBadges === true);
 
+      // Admin panel: all profiles with their badges listed per user
+      r = await req('GET', '/api/admin/users?q=badgeuser', { token: boss.token });
+      const adminBadgeUser = (r.data.users || []).find((u) => u.username === 'badgeuser');
+      check('admin users list shows profile badges per user',
+        r.status === 200 && adminBadgeUser
+        && Array.isArray(adminBadgeUser.badges)
+        && adminBadgeUser.badgeCount === adminBadgeUser.badges.length
+        && adminBadgeUser.badges.some((b) => b.id === 'manager'
+          && b.name === 'Manager' && b.status === 'claimed'
+          && b.iconUrl === '/badges/manager.png')
+        && !adminBadgeUser.badges.some((b) => b.id === 'first-post'));
+      r = await req('GET', '/api/admin/users?q=badgeuser', { token: bTok });
+      check('non-admin cannot list profile badges', r.status === 403);
+
       // Easy-era rule badge is stripped when profile is viewed
       await db.query(`INSERT INTO user_badges (user_id, badge_id, status, source, claimed_at)
         VALUES ($1, 'creator', 'claimed', 'rule', now())
