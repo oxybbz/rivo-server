@@ -1286,6 +1286,57 @@ async function main() {
     check('reels list returns uploaded reel with /api/media/ url',
       r.data.posts.some((p) => p.id === mediaReelId && p.videoUrl.startsWith('/api/media/'))
       && r.data.posts.some((p) => p.videoUrl === 'https://example.com/reel1.mp4'));
+    r = await req('POST', '/api/posts', { token: gina.token, body: {
+      caption: 'Edited reel #Rivo #viral #রিভো', mediaType: 'reel',
+      videoUrl: 'https://example.com/edited.mp4',
+      videoEdit: { trimStart: 2, trimEnd: 9.5, speed: 1.5, filter: 'vivid',
+        text: 'Hello', textColor: '#facc15', sticker: { icon: 'flame', color: '#f97316' },
+        muted: true, volume: 0.4, coverTime: 3 } } });
+    check('reel videoEdit trim/filter/text/sticker/speed/sound/cover saved',
+      r.status === 201 && r.data.post.videoEdit.trimStart === 2
+      && r.data.post.videoEdit.trimEnd === 9.5 && r.data.post.videoEdit.speed === 1.5
+      && r.data.post.videoEdit.filter === 'vivid' && r.data.post.videoEdit.text === 'Hello'
+      && r.data.post.videoEdit.sticker.icon === 'flame' && r.data.post.videoEdit.muted === true);
+    check('reel hashtags extracted incl Bangla',
+      JSON.stringify(r.data.post.hashtags) === JSON.stringify(['rivo', 'viral', 'রিভো']));
+    const editedReelId = r.data.post.id;
+    r = await req('GET', '/api/reels', { token: hank.token });
+    check('reels list carries videoEdit for player trim',
+      r.data.posts.some((p) => p.id === editedReelId && p.videoEdit && p.videoEdit.trimEnd === 9.5));
+    r = await req('POST', '/api/posts', { token: gina.token, body: {
+      caption: 'bad trim', mediaType: 'reel', videoUrl: 'https://example.com/bad.mp4',
+      videoEdit: { trimStart: 5, trimEnd: 5 } } });
+    check('invalid trim rejected 400', r.status === 400);
+    r = await req('POST', '/api/posts', { token: gina.token, body: {
+      caption: Array.from({ length: 31 }, (_, i) => '#tag' + i).join(' '),
+      mediaType: 'reel', videoUrl: 'https://example.com/tags.mp4' } });
+    check('over 30 hashtags rejected 400', r.status === 400);
+    r = await req('POST', `/api/posts/${editedReelId}/favourite`, { token: hank.token });
+    check('private favourite add', r.status === 200 && r.data.favourited === true && r.data.private === true);
+    r = await req('GET', '/api/me/favourites', { token: hank.token });
+    check('own private favourites list has reel',
+      r.data.private === true && r.data.posts.some((p) => p.id === editedReelId && p.favouritedByMe === true));
+    r = await req('GET', '/api/me/favourites', { token: gina.token });
+    check('favourites private: other user list does not show it',
+      !r.data.posts.some((p) => p.id === editedReelId));
+    r = await req('DELETE', `/api/posts/${editedReelId}/favourite`, { token: hank.token });
+    check('private favourite remove', r.status === 200 && r.data.favourited === false);
+    r = await req('POST', `/api/posts/${editedReelId}/repost`, { token: hank.token, body: { privacy: 'private' } });
+    check('repost private video keeps reel+edit, privacy private',
+      r.status === 201 && r.data.post.mediaType === 'reel' && r.data.post.privacy === 'private'
+      && r.data.post.videoEdit && r.data.post.videoEdit.trimStart === 2 && !!r.data.post.videoUrl);
+    const privateRepostId = r.data.post.id;
+    r = await req('GET', '/api/reels', { token: gina.token });
+    check('private repost not visible to others',
+      !r.data.posts.some((p) => p.id === privateRepostId));
+    r = await req('POST', '/api/posts', { token: gina.token, body: {
+      caption: 'secret reel', mediaType: 'reel', videoUrl: 'https://example.com/secret.mp4', privacy: 'private' } });
+    const secretReelId = r.data.post.id;
+    r = await req('POST', `/api/posts/${secretReelId}/repost`, { token: hank.token, body: { privacy: 'public' } });
+    check('other user cannot repost private video', r.status === 404);
+    r = await req('POST', `/api/posts/${secretReelId}/repost`, { token: gina.token, body: { privacy: 'public' } });
+    check('owner repost of private video stays private',
+      r.status === 201 && r.data.post.privacy === 'private' && r.data.post.mediaType === 'reel');
 
     // Playback: full + Range + wrong token (raw fetch, no auth header)
     let raw = await fetch(`${base}${mediaUrl}`);
@@ -1415,7 +1466,7 @@ async function main() {
     r = await req('GET', '/api/admin/stats', { token: boss.token });
     const stats = r.data.stats;
     check('env admin can read stats with correct counts',
-      r.status === 200 && stats.users === 14 && stats.posts === 3 && stats.reels === 2
+      r.status === 200 && stats.users === 14 && stats.posts === 7 && stats.reels === 6
       && stats.groups === 1 && stats.messages === 2 && stats.groupMessages === 4
       && stats.totalMessages === 6 && stats.activeStories === 2
       && stats.mediaFiles === 2 && stats.mediaBytes >= videoBuffer.length
@@ -1610,7 +1661,7 @@ async function main() {
       && r.data.posts[0].commentsCount === 1 && 'viewsCount' in r.data.posts[0]);
     r = await req('GET', '/api/admin/posts?type=reel', { token: boss.token });
     check('admin posts type=reel filter',
-      r.data.total === 2 && r.data.posts.every((p) => p.type === 'reel'));
+      r.data.total === 6 && r.data.posts.every((p) => p.type === 'reel'));
 
     // Disposable reel with uploaded media, then admin deletes it
     r = await req('POST', '/api/media', {
@@ -2127,9 +2178,9 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 143, name 0.0.143, apkUrl update redirect)',
-      r.status === 200 && r.data.latestVersionCode === 143
-      && r.data.latestVersionName === '0.0.143'
+    check('app-version defaults (code 144, name 0.0.144, apkUrl update redirect)',
+      r.status === 200 && r.data.latestVersionCode === 144
+      && r.data.latestVersionName === '0.0.144'
       && r.data.apkUrl === 'https://rivo-server-r5sl.onrender.com/api/update.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
