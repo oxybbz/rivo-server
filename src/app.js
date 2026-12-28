@@ -186,9 +186,9 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 141,
-  latestVersionName: '0.0.141',
-  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.141/rivo.apk',
+  latestVersionCode: 142,
+  latestVersionName: '0.0.142',
+  apkUrl: 'https://github.com/oxybbz/rivo-server/releases/download/v0.0.142/rivo.apk',
   releaseNotes: '',
   forceUpdate: false,
   maintenanceMode: false,
@@ -267,6 +267,16 @@ function selectedBadgeShape(badgeId) {
   return badge ? { id: badge.id, name: badge.name, iconUrl: badgeIconUrl(badge) } : null;
 }
 
+function badgeVisibilityOf(row) {
+  let hidden = [];
+  try {
+    const parsed = typeof row.hidden_badges === 'string'
+      ? JSON.parse(row.hidden_badges || '[]') : row.hidden_badges;
+    if (Array.isArray(parsed)) hidden = parsed.filter((id) => BADGE_BY_ID[id]);
+  } catch { hidden = []; }
+  return { showBadges: row.show_badges !== false, hiddenBadges: hidden };
+}
+
 function publicUser(row, { includeEmail = false } = {}) {
   if (!row) return null;
   const user = {
@@ -299,6 +309,7 @@ function publicUser(row, { includeEmail = false } = {}) {
     user.emailVerified = Boolean(row.email_verified);
     user.hideLikeCounts = Boolean(row.hide_like_counts);
     user.profileDetails = parseProfileDetails(row);
+    user.badgeVisibility = badgeVisibilityOf(row);
     user.verifiedUntil = row.verified_until
       ? new Date(row.verified_until).toISOString()
       : null;
@@ -3153,12 +3164,14 @@ async function createApp(options = {}) {
       [senderId, recipientId, text, extra.replyToId || null, extra.audioUrl || null, extra.audioDuration || null, extra.attachmentUrl || null, extra.attachmentName || null, extra.attachmentType || null]
     );
     const message = publicMessage(rows[0]);
+    message.isRequest = Boolean(extra.isRequest);
     const sender = await getUserById(senderId);
     message.sender = publicUser(sender);
     io.to(`user:${recipientId}`).emit('message:new', message);
     io.to(`user:${senderId}`).emit('message:new', message);
     const preview = messagePreview(text, extra);
-    const note = await notify(recipientId, senderId, 'message', null, message.id, null,
+    const note = await notify(recipientId, senderId,
+      extra.isRequest ? 'message_request' : 'message', null, message.id, null,
       { text: preview });
     // Wake the recipient's native background poll so Android can post
     // a notification-bar message even when the app UI is closed.
@@ -3231,7 +3244,7 @@ async function createApp(options = {}) {
       `You are ${member.name}, a clearly-labelled AI member of the Rivo social app. Role: ${member.role}. Personality: ${member.persona}.`,
       'You are NOT a human. Never claim to be human, never claim real feelings or a real life.',
       'DEFAULT LANGUAGE IS BANGLA: reply in Bengali script. Roman Bengali or short/unclear messages also get Bengali script replies. Reply in English only when the user clearly writes full English sentences or asks for English.',
-      'Use neutral greetings only. Keep replies short and helpful (1-4 sentences unless asked for more).',
+      'Use neutral greetings only (hello / হ্যালো). NEVER use any religious greeting, even if the user greets you that way — reply with a neutral greeting instead. Keep replies short and helpful (1-4 sentences unless asked for more).',
       'Inside Rivo DM you CAN do work: generate images, files, website HTML/ZIP, plans, web research with sources, translate, summarize, YouTube packs and post drafts. Same-day preview for website/file/design work; never say 3 days for a simple website.',
       'Publish/send/pay/delete outside this chat always needs the user approval first. Post drafts stay drafts until the user approves.',
       'Never ask for passwords, OTPs, codes or payment details.',
@@ -4072,8 +4085,12 @@ async function createApp(options = {}) {
 
   async function grantBadge(userId, badge, source = 'rule', actorId = null) {
     const { rows } = await query(
-      `INSERT INTO user_badges (user_id, badge_id, status, source)
-       VALUES ($1, $2, 'claimable', $3) ON CONFLICT DO NOTHING RETURNING *`,
+      `INSERT INTO user_badges (user_id, badge_id, status, source, claimed_at)
+       VALUES ($1, $2, 'claimable', $3, NULL)
+       ON CONFLICT (user_id, badge_id) DO UPDATE
+         SET status = 'claimable', source = EXCLUDED.source, claimed_at = NULL
+         WHERE user_badges.status = 'taken'
+       RETURNING *`,
       [userId, badge.id, source]
     );
     if (!rows.length) return null;
@@ -4113,7 +4130,12 @@ async function createApp(options = {}) {
       'SELECT * FROM user_badges WHERE user_id = $1', [userRow.id]);
     const byId = Object.fromEntries(rows.map((r) => [r.badge_id, r]));
     const stats = withStats ? await badgeStats(userRow) : null;
-    return BADGES.map((b) => publicBadge(b, byId[b.id] || null, stats));
+    const hidden = new Set(badgeVisibilityOf(userRow).hiddenBadges);
+    return BADGES.map((b) => ({
+      ...publicBadge(b,
+        byId[b.id] && byId[b.id].status !== 'taken' ? byId[b.id] : null, stats),
+      hidden: hidden.has(b.id),
+    }));
   }
 
   app.get('/badges/:name', (req, res) => {
@@ -4138,6 +4160,7 @@ async function createApp(options = {}) {
     return res.json({
       badges: await badgeListFor(me, { withStats: true }),
       selectedBadge: me.selected_badge || null,
+      ...badgeVisibilityOf(me),
       premium: isPremiumUser(me),
       nameSticker: nameStickerFor(me),
       nameStickerValue: me.name_sticker || null,
@@ -4154,10 +4177,45 @@ async function createApp(options = {}) {
       return fail(res, 404, 'NOT_FOUND', 'User not found');
     }
     const all = await badgeListFor(target);
+    const vis = badgeVisibilityOf(target);
+    const canSeeAll = userId === req.userId || isAdminUser(req.user);
+    const claimed = all.filter((b) => b.status === 'claimed');
     return res.json({
-      badges: all.filter((b) => b.status === 'claimed'),
-      selectedBadge: target.selected_badge || null,
+      badges: canSeeAll ? claimed
+        : (vis.showBadges ? claimed.filter((b) => !b.hidden) : []),
+      selectedBadge: canSeeAll || (vis.showBadges
+        && !vis.hiddenBadges.includes(target.selected_badge))
+        ? target.selected_badge || null : null,
+      showBadges: vis.showBadges,
     });
+  }));
+
+  // Show/hide customize: whole badge collection + each badge type.
+  app.patch('/api/me/badge-visibility', auth, wrap(async (req, res) => {
+    const me = await getUserById(req.userId);
+    const cur = badgeVisibilityOf(me);
+    const showBadges = req.body.showBadges === undefined
+      ? cur.showBadges : Boolean(req.body.showBadges);
+    let hidden = cur.hiddenBadges;
+    if (req.body.hiddenBadges !== undefined) {
+      if (!Array.isArray(req.body.hiddenBadges)
+        || req.body.hiddenBadges.some((id) => !BADGE_BY_ID[String(id)])) {
+        return fail(res, 400, 'VALIDATION', 'hiddenBadges must be badge ids');
+      }
+      hidden = [...new Set(req.body.hiddenBadges.map(String))];
+    }
+    const clearPin = !showBadges || hidden.includes(me.selected_badge);
+    const clearSticker = me.name_sticker
+      && me.name_sticker.startsWith('badge:')
+      && (!showBadges || hidden.includes(me.name_sticker.slice(6)));
+    const { rows } = await query(
+      `UPDATE users SET show_badges = $1, hidden_badges = $2,
+         selected_badge = CASE WHEN $3 THEN NULL ELSE selected_badge END,
+         name_sticker = CASE WHEN $4 THEN NULL ELSE name_sticker END
+       WHERE id = $5 RETURNING *`,
+      [showBadges, JSON.stringify(hidden), clearPin, clearSticker, req.userId]);
+    return res.json({ ok: true, ...badgeVisibilityOf(rows[0]),
+      user: publicUser(rows[0], { includeEmail: true }) });
   }));
 
   app.post('/api/badges/:badgeId/claim', auth, wrap(async (req, res) => {
@@ -4192,6 +4250,11 @@ async function createApp(options = {}) {
         [req.userId, badge.id]);
       if (!rows.length) {
         return fail(res, 403, 'BADGE_NOT_CLAIMED', 'Claim this badge first, then pin it beside your name');
+      }
+      const meRow = await getUserById(req.userId);
+      const vis = badgeVisibilityOf(meRow);
+      if (!vis.showBadges || vis.hiddenBadges.includes(badge.id)) {
+        return fail(res, 403, 'BADGE_HIDDEN', 'Unhide this badge in Edit profile first');
       }
     }
     const { rows } = await query(
@@ -4302,18 +4365,37 @@ async function createApp(options = {}) {
     return res.type('image/svg+xml').send(groupLevelSvg(Number(m[1])));
   });
 
-  // Admin grant/revoke any badge (grant = claimable + notification).
+  // Admin/owner badge control on another user:
+  //  grant  = claimable + claim notification
+  //  revoke/remove = badge removed from that user (tombstone row so a
+  //    rule badge is not auto re-granted on their next badge check)
+  //  take   = remove from that user AND add claimed to the admin/owner
   app.post('/api/admin/users/:id/badges', auth, requireAdmin, wrap(async (req, res) => {
     const badge = BADGE_BY_ID[String((req.body || {}).badgeId || '')];
     if (!badge) return fail(res, 404, 'NOT_FOUND', 'Badge not found');
-    const action = (req.body || {}).action || 'grant';
-    if (!['grant', 'revoke'].includes(action)) {
-      return fail(res, 400, 'VALIDATION', 'action must be grant or revoke');
+    let action = String((req.body || {}).action || 'grant').toLowerCase();
+    if (action === 'remove') action = 'revoke';
+    if (action === 'transfer') action = 'take';
+    if (!['grant', 'revoke', 'take'].includes(action)) {
+      return fail(res, 400, 'VALIDATION', 'action must be grant, revoke, remove or take');
     }
     const target = await adminTargetUser(req, res);
     if (!target) return undefined;
-    if (action === 'revoke') {
-      await query('DELETE FROM user_badges WHERE user_id = $1 AND badge_id = $2',
+    if (action === 'take' && Number(target.id) === Number(req.userId)) {
+      return fail(res, 400, 'VALIDATION', 'You already own your own badges');
+    }
+    if (action === 'revoke' || action === 'take') {
+      const { rows: had } = await query(
+        `SELECT * FROM user_badges WHERE user_id = $1 AND badge_id = $2
+         AND status IN ('claimed', 'claimable')`, [target.id, badge.id]);
+      if (!had.length) {
+        return fail(res, 404, 'BADGE_NOT_HELD', 'That user does not have this badge');
+      }
+      await query(
+        `INSERT INTO user_badges (user_id, badge_id, status, source)
+         VALUES ($1, $2, 'taken', 'admin')
+         ON CONFLICT (user_id, badge_id)
+         DO UPDATE SET status = 'taken', source = 'admin', claimed_at = NULL`,
         [target.id, badge.id]);
       if (target.selected_badge === badge.id) {
         await query('UPDATE users SET selected_badge = NULL WHERE id = $1', [target.id]);
@@ -4321,7 +4403,24 @@ async function createApp(options = {}) {
       if (target.name_sticker === `badge:${badge.id}`) {
         await query('UPDATE users SET name_sticker = NULL WHERE id = $1', [target.id]);
       }
-      return res.json({ ok: true, action, badgeId: badge.id });
+      await notify(target.id, req.userId, 'badge', null, null, null, {
+        badgeId: badge.id,
+        title: `Badge removed: ${badge.name}`,
+        body: 'The owner removed this badge from your profile.',
+        text: `Badge removed: ${badge.name}`,
+      });
+      if (action === 'revoke') {
+        return res.json({ ok: true, action, badgeId: badge.id, removedFrom: Number(target.id) });
+      }
+      const { rows: mine } = await query(
+        `INSERT INTO user_badges (user_id, badge_id, status, source, claimed_at)
+         VALUES ($1, $2, 'claimed', 'admin-take', now())
+         ON CONFLICT (user_id, badge_id)
+         DO UPDATE SET status = 'claimed', source = 'admin-take',
+           claimed_at = COALESCE(user_badges.claimed_at, now())
+         RETURNING *`, [req.userId, badge.id]);
+      return res.json({ ok: true, action, badgeId: badge.id,
+        removedFrom: Number(target.id), badge: publicBadge(badge, mine[0]) });
     }
     const row = await grantBadge(target.id, badge, 'admin', req.userId);
     return res.json({ ok: true, action, badgeId: badge.id, alreadyHad: !row });
@@ -6838,6 +6937,48 @@ async function createApp(options = {}) {
     return res.status(201).json({ message });
   }));
 
+  // ---------- Message requests (non-friends) ----------
+  async function areFriends(a, b) {
+    const { rows } = await query(
+      `SELECT EXISTS (SELECT 1 FROM follows WHERE follower_id = $1 AND following_id = $2) AS ab,
+              EXISTS (SELECT 1 FROM follows WHERE follower_id = $2 AND following_id = $1) AS ba`,
+      [a, b]);
+    return Boolean(rows[0].ab || rows[0].ba); // following either way = friend for DM
+  }
+  async function messageRequestState(meId, partnerId) {
+    const { rows } = await query(
+      `SELECT sender_id, recipient_id, status FROM message_requests
+       WHERE (sender_id = $1 AND recipient_id = $2)
+          OR (sender_id = $2 AND recipient_id = $1)`, [meId, partnerId]);
+    if (!rows.length) return null;
+    const accepted = rows.find((r) => r.status === 'accepted');
+    if (accepted) return 'accepted';
+    const incoming = rows.find((r) => Number(r.recipient_id) === Number(meId));
+    if (incoming) return incoming.status === 'pending' ? 'pending_in' : 'declined_in';
+    return rows[0].status === 'pending' ? 'pending_out' : 'declined_out';
+  }
+  // Returns true when this DM must land in Requests.
+  async function dmIsRequest(sender, recipient) {
+    if (recipient.is_ai || sender.is_ai) return false;
+    if (isAdminUser(sender) || isAdminUser(recipient)) return false;
+    if (await areFriends(sender.id, recipient.id)) return false;
+    const state = await messageRequestState(sender.id, recipient.id);
+    if (state === 'accepted' || state === 'pending_in') return false;
+    // Recipient already wrote to sender before requests existed:
+    // an existing two-way conversation stays direct.
+    const { rows } = await query(
+      'SELECT id FROM messages WHERE sender_id = $1 AND recipient_id = $2 LIMIT 1',
+      [recipient.id, sender.id]);
+    if (rows.length && !state) return false;
+    await query(
+      `INSERT INTO message_requests (sender_id, recipient_id, status)
+       VALUES ($1, $2, 'pending')
+       ON CONFLICT (sender_id, recipient_id)
+       DO UPDATE SET status = 'pending', updated_at = now()`,
+      [sender.id, recipient.id]);
+    return true;
+  }
+
   // ---------- Chat ----------
   app.get('/api/conversations', auth, wrap(async (req, res) => {
     const { rows } = await query(
@@ -6857,11 +6998,16 @@ async function createApp(options = {}) {
       }
     }
     const conversations = [];
+    const requests = [];
     for (const conv of byPartner.values()) {
       const partner = await getUserById(conv.partnerId);
-      conversations.push({ partner: publicUser(partner), lastMessage: conv.lastMessage, unreadCount: conv.unreadCount });
+      const state = await messageRequestState(req.userId, conv.partnerId);
+      const item = { partner: publicUser(partner), lastMessage: conv.lastMessage,
+        unreadCount: conv.unreadCount, requestStatus: state };
+      if (state === 'pending_in') requests.push(item);
+      else if (state !== 'declined_in') conversations.push(item);
     }
-    return res.json({ conversations });
+    return res.json({ conversations, requests });
   }));
 
 
@@ -6955,7 +7101,9 @@ async function createApp(options = {}) {
 
   app.get('/api/messages/unread-count', auth, wrap(async (req, res) => {
     const { rows } = await query(
-      'SELECT COUNT(*) AS c FROM messages WHERE recipient_id = $1 AND is_read = false',
+      `SELECT COUNT(*) AS c FROM messages WHERE recipient_id = $1 AND is_read = false
+       AND sender_id NOT IN (SELECT sender_id FROM message_requests
+         WHERE recipient_id = $1 AND status IN ('pending', 'declined'))`,
       [req.userId]
     );
     const groupUnread = await groupUnreadCount(req.userId);
@@ -6979,9 +7127,11 @@ async function createApp(options = {}) {
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params
     );
+    const requestStatus = await messageRequestState(req.userId, partnerId);
     // Mark read only up to the newest message actually returned, so
     // a message arriving mid-request is not silently marked read.
-    if (rows.length > 0) {
+    // Incoming message requests are not marked read (no Seen) until accepted.
+    if (rows.length > 0 && requestStatus !== 'pending_in' && requestStatus !== 'declined_in') {
       const maxId = Math.max(...rows.map((r) => Number(r.id)));
       await query(
         `UPDATE messages SET is_read = true
@@ -7019,7 +7169,7 @@ async function createApp(options = {}) {
       }
     }
     const messages = ordered.map(publicMessage);
-    return res.json({ partner: publicUser(partner), messages, limit, offset });
+    return res.json({ partner: publicUser(partner), messages, limit, offset, requestStatus });
   }));
 
   app.post('/api/messages/:userId/read', auth, wrap(async (req, res) => {
@@ -7050,6 +7200,30 @@ async function createApp(options = {}) {
       );
     }
     return res.json({ ok: true });
+  }));
+
+  app.post('/api/message-requests/:userId/accept', auth, wrap(async (req, res) => {
+    const senderId = parseId(req.params.userId);
+    if (!senderId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    const { rows } = await query(
+      `UPDATE message_requests SET status = 'accepted', updated_at = now()
+       WHERE sender_id = $1 AND recipient_id = $2 AND status = 'pending'
+       RETURNING *`, [senderId, req.userId]);
+    if (!rows.length) return fail(res, 404, 'NOT_FOUND', 'No pending message request from this user');
+    await notify(senderId, req.userId, 'message_request_accepted', null, null, null,
+      { text: 'Your message request was accepted' });
+    return res.json({ ok: true, requestStatus: 'accepted' });
+  }));
+
+  app.post('/api/message-requests/:userId/decline', auth, wrap(async (req, res) => {
+    const senderId = parseId(req.params.userId);
+    if (!senderId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    const { rows } = await query(
+      `UPDATE message_requests SET status = 'declined', updated_at = now()
+       WHERE sender_id = $1 AND recipient_id = $2 AND status = 'pending'
+       RETURNING *`, [senderId, req.userId]);
+    if (!rows.length) return fail(res, 404, 'NOT_FOUND', 'No pending message request from this user');
+    return res.json({ ok: true, requestStatus: 'declined_in' });
   }));
 
   app.post('/api/messages', auth, wrap(async (req, res) => {
@@ -7083,8 +7257,10 @@ async function createApp(options = {}) {
       if (!rp.rows[0]) return fail(res, 400, 'VALIDATION', 'replyToId is not in this conversation');
     }
     const duration = Math.min(300, Math.max(0, parseInt(req.body.audioDuration, 10) || 0)) || null;
+    const senderRow = await getUserById(req.userId);
+    const isRequest = await dmIsRequest(senderRow, recipient);
     const message = await sendMessage(req.userId, recipientId, text,
-      { replyToId, audioUrl, audioDuration: audioUrl ? duration : null,
+      { isRequest, replyToId, audioUrl, audioDuration: audioUrl ? duration : null,
         attachmentUrl,
         attachmentName: attachmentUrl ? String(req.body.attachmentName || 'file').slice(0, 120) : null,
         attachmentType: attachmentUrl ? String(req.body.attachmentType || '').slice(0, 80) : null });
@@ -7092,7 +7268,7 @@ async function createApp(options = {}) {
       const att = attachmentUrl ? { url: attachmentUrl, type: String(req.body.attachmentType || ''), name: String(req.body.attachmentName || 'file') } : null;
       setImmediate(() => { aiReplyDm(recipient, req.userId, text, att); });
     }
-    return res.status(201).json({ message });
+    return res.status(201).json({ message, isRequest });
   }));
 
 

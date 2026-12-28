@@ -1707,11 +1707,12 @@ $('usersBody').addEventListener('click', function (e) {
     var badgeId = window.prompt('Badge id for @' + name + ' (achievement: group-guardian, trusted-friend, crown-royal, pink-crystal, eagle, tools, connector, link-badge, connected, ninja, brain, pixel-crown, diamond, gears, swords, crystal-star, royal-star, flame, warrior-sword, lightning, bolt, shield-star, phoenix, wave, sun-badge, vortex, ghost-blob, blue-diamond, earth, vip, first-post, creator, pro-creator, reel-star, rising-star, superstar, early-member, helpful, commenter, loved, storyteller, social-butterfly, group-founder, chatty, loyal, verified-star. Staff: owner-crown, super-admin, admin-badge, manager, national-manager, cs-admin, agent, oxzai-skull, staff-1..staff-6). Add " revoke" at the end to revoke:', 'group-guardian');
     if (badgeId === null) return;
     badgeId = badgeId.trim().toLowerCase();
-    var revoke = / revoke$/.test(badgeId);
-    if (revoke) badgeId = badgeId.replace(/ revoke$/, '').trim();
+    var act2 = 'grant';
+    var m2 = badgeId.match(/ (revoke|remove|take)$/);
+    if (m2) { act2 = m2[1]; badgeId = badgeId.replace(/ (revoke|remove|take)$/, '').trim(); }
     setRowButtonsDisabled(btn, true);
-    api('POST', '/api/admin/users/' + id + '/badges', { badgeId: badgeId, action: revoke ? 'revoke' : 'grant' })
-      .then(function () { toast(revoke ? 'Badge revoked' : 'Badge granted (claim notification sent)'); })
+    api('POST', '/api/admin/users/' + id + '/badges', { badgeId: badgeId, action: act2 })
+      .then(function () { toast(act2 === 'take' ? 'Badge taken to your profile' : act2 === 'grant' ? 'Badge granted (claim notification sent)' : 'Badge removed from user'); })
       .catch(function (err) { toast(err.message, true); })
       .then(function () { setRowButtonsDisabled(btn, false); });
   } else if (act === 'force-logout') {

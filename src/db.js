@@ -167,6 +167,16 @@ const BASE_SCHEMA_SQL = `
     CREATE INDEX IF NOT EXISTS idx_posts_created ON posts(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_comments_post ON comments(post_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, recipient_id, created_at);
+    -- Message requests (0.0.142): non-friends (not mutual follow)
+    -- land in Requests until the recipient accepts.
+    CREATE TABLE IF NOT EXISTS message_requests (
+      sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (sender_id, recipient_id)
+    );
     CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, created_at DESC);
     CREATE TABLE IF NOT EXISTS calls (
       id SERIAL PRIMARY KEY,
@@ -657,6 +667,10 @@ const MIGRATIONS_SQL = `
     );
     CREATE INDEX IF NOT EXISTS idx_user_badges_user ON user_badges(user_id, status);
     ALTER TABLE users ADD COLUMN IF NOT EXISTS selected_badge TEXT;
+    -- Profile badge show/hide customize (0.0.142): whole collection
+    -- on/off + per-badge hidden list (JSON array of badge ids).
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS show_badges BOOLEAN NOT NULL DEFAULT true;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS hidden_badges TEXT NOT NULL DEFAULT '[]';
     -- Premium (blue-tick plan) animated sticker beside the name.
     ALTER TABLE users ADD COLUMN IF NOT EXISTS name_sticker TEXT;
     -- Premium avatar decoration id (original frame/hanging effect).
