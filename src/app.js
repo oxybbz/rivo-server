@@ -8106,7 +8106,7 @@ async function createApp(options = {}) {
     return `%${q.replace(/[%_\\]/g, '\\$&')}%`;
   }
 
-  function adminUserShape(row) {
+  function adminUserShape(row, profileBadges = []) {
     return {
       id: Number(row.id),
       name: row.name,
@@ -8127,6 +8127,13 @@ async function createApp(options = {}) {
       banned: Boolean(row.banned),
       lastSeenAt: row.last_seen_at ? new Date(row.last_seen_at).toISOString() : null,
       online: Boolean(row.online_now),
+      // Admin-only: every badge this profile currently holds
+      // (claimed + claimable; taken/revoked tombstones excluded),
+      // so the panel shows which profile has which badge.
+      badges: profileBadges,
+      badgeCount: profileBadges.length,
+      selectedBadge: row.selected_badge || null,
+      showBadges: badgeVisibilityOf(row).showBadges,
     };
   }
 
@@ -8289,7 +8296,46 @@ async function createApp(options = {}) {
        LIMIT $${limitIdx} OFFSET $${limitIdx + 1}`,
       params
     );
-    return res.json({ users: rows.map(adminUserShape), total, limit, offset });
+    const badgesByUser = new Map();
+    if (rows.length) {
+      const ids = rows.map((row) => Number(row.id));
+      const badgeRows = await query(
+        `SELECT user_id, badge_id, status, source, earned_at, claimed_at
+           FROM user_badges
+          WHERE user_id = ANY($1::bigint[])
+            AND status IN ('claimed', 'claimable')
+          ORDER BY user_id, earned_at, badge_id`,
+        [ids]
+      );
+      const rowById = new Map(rows.map((row) => [Number(row.id), row]));
+      for (const br of badgeRows.rows) {
+        const badge = BADGE_BY_ID[br.badge_id];
+        if (!badge) continue;
+        const owner = rowById.get(Number(br.user_id));
+        const hidden = owner
+          ? badgeVisibilityOf(owner).hiddenBadges.includes(badge.id) : false;
+        const list = badgesByUser.get(Number(br.user_id)) || [];
+        list.push({
+          id: badge.id,
+          name: badge.name,
+          iconUrl: badgeIconUrl(badge),
+          status: br.status,
+          source: br.source || null,
+          staff: Boolean(badge.staff),
+          premium: Boolean(badge.premium),
+          hidden,
+          pinned: Boolean(owner && owner.selected_badge === badge.id),
+          earnedAt: br.earned_at || null,
+          claimedAt: br.claimed_at || null,
+        });
+        badgesByUser.set(Number(br.user_id), list);
+      }
+    }
+    return res.json({
+      users: rows.map((row) => adminUserShape(
+        row, badgesByUser.get(Number(row.id)) || [])),
+      total, limit, offset,
+    });
   }));
 
   async function adminTargetUser(req, res) {
