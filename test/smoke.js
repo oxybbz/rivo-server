@@ -4292,18 +4292,25 @@ async function main() {
       check('badge user first post', r.status === 201);
       r = await req('GET', '/api/me/badges', { token: bTok });
       const byId = Object.fromEntries((r.data.badges || []).map((b) => [b.id, b]));
-      check('badges catalog 60 with first-post claimable + progress',
+      check('badges catalog 60, hard targets: 1 post earns nothing',
         r.status === 200 && r.data.badges.length === 60
         && byId['manager'].staff === true && byId['national-manager'].staff === true
         && byId.vip.premium === true && byId['crown-royal'].iconUrl === '/badges/crown-royal.png'
-        && byId['first-post'].status === 'claimable'
-        && byId['group-guardian'].target === 100
+        && byId['first-post'].status === 'locked' && byId['first-post'].target === 50
+        && byId['group-guardian'].target === 365
+        && byId.superstar.target === 50000 && byId['royal-star'].target === 100000
         && byId['trusted-friend'].iconUrl === '/badges/trusted-friend.png'
-        && byId.creator.status === 'locked' && byId.creator.progress === 1);
+        && byId.creator.status === 'locked' && byId.creator.progress === 1
+        && r.data.badges.every((b) => b.status === 'locked'
+          || b.id === 'early-member' || b.id === 'ghost-blob'));
+      // Admin grant makes first-post claimable for the claim/pin flow
+      r = await req('POST', `/api/admin/users/${bId}/badges`,
+        { token: boss.token, body: { badgeId: 'first-post', action: 'grant' } });
+      check('admin grant first-post for claim flow', r.status === 200);
       r = await req('GET', '/api/notifications', { token: bTok });
       check('badge claim notification with badgeId',
         r.data.notifications.some((n) => n.type === 'badge' && n.badgeId === 'first-post'
-          && n.badge && n.badge.name === 'First Post'));
+          && n.badge && n.badge.name === 'Post Starter'));
       r = await req('POST', '/api/badges/superstar/claim', { token: bTok });
       check('locked badge claim 403', r.status === 403);
       r = await req('POST', '/api/me/selected-badge', { token: bTok, body: { badgeId: 'first-post' } });
@@ -4315,14 +4322,14 @@ async function main() {
         r.status === 200 && r.data.user.selectedBadge.id === 'first-post');
       r = await req('GET', '/api/users/badgeuser', { token: aiUser.token });
       check('profile selectedBadge visible to others',
-        r.data.user.selectedBadge && r.data.user.selectedBadge.name === 'First Post');
+        r.data.user.selectedBadge && r.data.user.selectedBadge.name === 'Post Starter');
       r = await req('GET', `/api/users/${bId}/badges`, { token: aiUser.token });
       check('public collection only claimed',
         r.data.badges.length >= 1 && r.data.badges.every((b) => b.status === 'claimed')
         && r.data.badges.some((b) => b.id === 'first-post'));
       r = await req('GET', '/api/feed', { token: bTok });
       check('feed author selectedBadge', JSON.stringify(r.data).includes('"selectedBadge"'));
-      // Admin grant group-guardian (100-day rule bypassed by admin) + revoke
+      // Admin grant group-guardian (365-day rule bypassed by admin) + revoke
       r = await req('POST', `/api/admin/users/${bId}/badges`,
         { token: boss.token, body: { badgeId: 'group-guardian', action: 'grant' } });
       check('admin grant badge', r.status === 200 && r.data.ok === true);
