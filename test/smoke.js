@@ -2178,9 +2178,9 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 145, name 0.0.145, apkUrl update redirect)',
-      r.status === 200 && r.data.latestVersionCode === 145
-      && r.data.latestVersionName === '0.0.145'
+    check('app-version defaults (code 146, name 0.0.146, apkUrl update redirect)',
+      r.status === 200 && r.data.latestVersionCode === 146
+      && r.data.latestVersionName === '0.0.146'
       && r.data.apkUrl === 'https://rivo-server-r5sl.onrender.com/api/update.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
@@ -4466,6 +4466,88 @@ async function main() {
       check('name sticker hidden after premium expires',
         !r.data.user.nameSticker && r.data.user.premium === false
         && !r.data.user.avatarDecoration);
+
+      // Admin profile sticker maker: custom free blink-eyes image
+      // sticker + premium drawn sticker, live in the catalog.
+      r = await req('POST', '/api/admin/profile-stickers', {
+        token: bTok,
+        body: { name: 'Nope', kind: 'sparkle' },
+      });
+      check('non-admin make profile sticker 403', r.status === 403);
+      r = await req('POST', '/api/admin/profile-stickers', {
+        token: boss.token,
+        body: { name: 'Bad Anim', kind: 'sparkle', animation: 'explode' },
+      });
+      check('profile sticker bad animation 400', r.status === 400);
+      r = await req('POST', '/api/admin/profile-stickers', {
+        token: boss.token,
+        body: {
+          name: 'Blink Cat', kind: 'image',
+          imageUrl: 'https://example.com/blink-cat.gif',
+          position: 'top-right', size: 90, animation: 'blink',
+          premiumOnly: false, active: true,
+        },
+      });
+      check('admin makes free blink profile sticker',
+        r.status === 201 && r.data.sticker.custom === true
+        && r.data.sticker.animation === 'blink'
+        && r.data.sticker.premiumOnly === false);
+      const blinkStickerId = r.data.sticker.id;
+      r = await req('POST', '/api/admin/profile-stickers', {
+        token: boss.token,
+        body: {
+          name: 'Royal Blink', kind: 'hanging',
+          colors: ['#fde68a', '#f59e0b', '#dc2626'],
+          position: 'top', size: 110, animation: 'blink',
+          premiumOnly: true, active: true,
+        },
+      });
+      check('admin makes premium drawn blink sticker', r.status === 201);
+      const royalStickerId = r.data.sticker.id;
+      r = await req('GET', '/api/admin/profile-stickers', { token: boss.token });
+      check('admin sticker list custom + builtin',
+        r.status === 200 && r.data.customStickers.length === 2
+        && r.data.builtinStickers.length === 12);
+      r = await req('GET', '/api/me/premium-stickers', { token: bTok });
+      check('custom stickers in app catalog',
+        r.data.avatarDecorations.length === 14
+        && r.data.avatarDecorations.some((d) => d.id === blinkStickerId));
+      r = await req('POST', '/api/me/avatar-decoration',
+        { token: bTok, body: { decoration: royalStickerId } });
+      check('non-premium premium custom sticker 403',
+        r.status === 403 && r.data.code === 'PREMIUM_REQUIRED');
+      r = await req('POST', '/api/me/avatar-decoration',
+        { token: bTok, body: { decoration: blinkStickerId } });
+      check('non-premium free custom sticker set',
+        r.status === 200 && r.data.user.avatarDecoration.id === blinkStickerId
+        && r.data.user.avatarDecoration.animation === 'blink');
+      r = await req('GET', '/api/users/badgeuser', { token: aiUser.token });
+      check('custom profile sticker visible to others',
+        r.data.user.avatarDecoration
+        && r.data.user.avatarDecoration.id === blinkStickerId);
+      r = await req('PATCH', `/api/admin/profile-stickers/${blinkStickerId}`, {
+        token: boss.token, body: { active: false },
+      });
+      check('admin hides custom sticker', r.status === 200
+        && r.data.sticker.active === false);
+      r = await req('GET', '/api/users/badgeuser', { token: aiUser.token });
+      check('hidden custom sticker not shown', !r.data.user.avatarDecoration);
+      r = await req('PATCH', `/api/admin/profile-stickers/${blinkStickerId}`, {
+        token: boss.token, body: { active: true, size: 120 },
+      });
+      check('admin shows + resizes custom sticker', r.status === 200
+        && r.data.sticker.size === 120);
+      r = await req('DELETE', `/api/admin/profile-stickers/${blinkStickerId}`,
+        { token: boss.token });
+      check('admin deletes custom sticker', r.status === 200);
+      r = await req('GET', '/api/users/badgeuser', { token: aiUser.token });
+      check('deleted custom sticker cleared from user', !r.data.user.avatarDecoration);
+      r = await req('DELETE', `/api/admin/profile-stickers/${royalStickerId}`,
+        { token: boss.token });
+      check('admin deletes premium custom sticker', r.status === 200);
+      r = await req('DELETE', '/api/admin/profile-stickers/hanging-ghost',
+        { token: boss.token });
+      check('builtin sticker cannot be deleted', r.status === 400);
 
       // Owner/admin take + remove badge from a user
       r = await req('POST', `/api/admin/users/${bId}/badges`,
