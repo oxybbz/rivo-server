@@ -4141,6 +4141,7 @@ async function createApp(options = {}) {
     const haveIds = new Set(have.filter((r) => r.status !== 'removed')
       .map((r) => r.badge_id));
     const earned = [];
+    evaluateBadges.lastRemoved = have.filter((r) => r.status === 'removed').length;
     for (const badge of BADGES) {
       if (haveIds.has(badge.id) || !badge.rule) continue;
       if (Number(stats[badge.rule.stat] || 0) >= badge.rule.target) {
@@ -4153,6 +4154,23 @@ async function createApp(options = {}) {
   function evaluateBadgesSoon(userId) {
     evaluateBadges(userId).catch((err) => console.warn('[rivo] badge check failed:', err.message));
   }
+
+  // One-time sweep on every boot/deploy: remove easy-era rule badges
+  // from ALL users (not only whoever opens their badge sheet next),
+  // clearing pins/name stickers. Admin/staff/premium badges stay.
+  async function sweepEasyBadges() {
+    const { rows } = await query(
+      `SELECT DISTINCT user_id FROM user_badges
+       WHERE source = 'rule' AND status IN ('claimable', 'claimed')`);
+    let removed = 0;
+    for (const row of rows) {
+      await evaluateBadges(row.user_id);
+      removed += evaluateBadges.lastRemoved || 0;
+    }
+    if (removed) console.log(`[rivo] removed ${removed} easy-era badge(s) from ${rows.length} user(s)`);
+    return removed;
+  }
+  sweepEasyBadges().catch((err) => console.warn('[rivo] badge sweep failed:', err.message));
 
   async function badgeListFor(userRow, { withStats = false } = {}) {
     const { rows } = await query(
@@ -4205,16 +4223,18 @@ async function createApp(options = {}) {
     if (userId !== req.userId && await isBlockedEither(req.userId, userId)) {
       return fail(res, 404, 'NOT_FOUND', 'User not found');
     }
-    const all = await badgeListFor(target);
-    const vis = badgeVisibilityOf(target);
+    await evaluateBadges(userId); // strip easy-era badges before showing
+    const freshTarget = await getUserById(userId);
+    const all = await badgeListFor(freshTarget);
+    const vis = badgeVisibilityOf(freshTarget);
     const canSeeAll = userId === req.userId || isAdminUser(req.user);
     const claimed = all.filter((b) => b.status === 'claimed');
     return res.json({
       badges: canSeeAll ? claimed
         : (vis.showBadges ? claimed.filter((b) => !b.hidden) : []),
       selectedBadge: canSeeAll || (vis.showBadges
-        && !vis.hiddenBadges.includes(target.selected_badge))
-        ? target.selected_badge || null : null,
+        && !vis.hiddenBadges.includes(freshTarget.selected_badge))
+        ? freshTarget.selected_badge || null : null,
       showBadges: vis.showBadges,
     });
   }));
