@@ -186,8 +186,8 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 152,
-  latestVersionName: '0.0.152',
+  latestVersionCode: 154,
+  latestVersionName: '0.0.154',
   // Own redirect endpoint: resolves whichever release asset name was
   // actually uploaded (rivo.apk or rivo-<version>.apk), so an asset
   // naming mismatch can never break in-app update downloads again.
@@ -3794,7 +3794,25 @@ async function createApp(options = {}) {
     );
   }
 
+  // @everyone anti-spam: one per user per group per 5 minutes.
+  const everyoneCooldown = new Map(); // `${senderId}:${groupId}` -> ms
+  const EVERYONE_COOLDOWN_MS = 5 * 60 * 1000;
+
   async function sendGroupMessage(senderId, group, text) {
+    const mentioned = parseMentions(text);
+    const mentionEveryone = mentioned.includes('everyone');
+    if (mentionEveryone) {
+      const key = `${senderId}:${group.id}`;
+      const last = everyoneCooldown.get(key) || 0;
+      const waitMs = EVERYONE_COOLDOWN_MS - (Date.now() - last);
+      if (waitMs > 0) {
+        const err = new Error(
+          `You can use @everyone again in ${Math.ceil(waitMs / 60000)} minute(s) in this group`);
+        err.status = 429; err.code = 'EVERYONE_COOLDOWN';
+        throw err;
+      }
+      everyoneCooldown.set(key, Date.now());
+    }
     const { rows } = await query(
       `INSERT INTO group_messages (group_id, sender_id, text)
        VALUES ($1, $2, $3) RETURNING *`,
@@ -3802,17 +3820,39 @@ async function createApp(options = {}) {
     );
     const sender = await getUserById(senderId);
     const message = publicGroupMessage(rows[0], sender);
+    message.mentionEveryone = mentionEveryone;
+    message.mentions = mentioned.filter((u) => u !== 'everyone');
     const members = await getGroupMembers(group.id);
+    // Only group members can be mention-notified; blocks are respected
+    // (a blocked/blocking member gets no mention notification).
+    const memberUsernames = new Set(members.map((m) => String(m.username).toLowerCase()));
+    const mentionedMembers = new Set(
+      mentioned.filter((u) => u !== 'everyone' && memberUsernames.has(u)));
+    const blockedRows = await query(
+      `SELECT blocked_id AS id FROM blocks WHERE blocker_id = $1
+       UNION SELECT blocker_id AS id FROM blocks WHERE blocked_id = $1`,
+      [senderId]
+    );
+    const blockedIds = new Set(blockedRows.rows.map((r) => Number(r.id)));
     const payload = { message, groupId: Number(group.id), groupName: group.name };
     for (const member of members) {
       io.to(`user:${member.id}`).emit('group:message:new', payload);
     }
     for (const member of members) {
-      if (Number(member.id) !== Number(senderId)) {
+      if (Number(member.id) === Number(senderId)) continue;
+      const isMentioned = mentionEveryone
+        || mentionedMembers.has(String(member.username).toLowerCase());
+      if (isMentioned && !blockedIds.has(Number(member.id))) {
+        // Mention notification replaces the plain group_message one.
+        // @everyone notifies every member even if they muted the
+        // sender/group (Messenger behaviour); blocks still respected.
+        await notify(member.id, senderId, 'group_mention', null, null, group.id,
+          { text: messagePreview(text), title: mentionEveryone ? 'everyone' : 'mention' });
+      } else {
         await notify(member.id, senderId, 'group_message', null, null, group.id,
           { text: messagePreview(text) });
-        wakeMessageWaiters(member.id);
       }
+      wakeMessageWaiters(member.id);
     }
     await markGroupRead(group.id, senderId);
     return message;
@@ -7316,7 +7356,7 @@ async function createApp(options = {}) {
         recentSql = ` AND n.created_at > $${params.length}`;
       }
       const { rows } = await query(
-        `SELECT n.id, n.type, n.message_id, n.group_id, n.text, n.created_at,
+        `SELECT n.id, n.type, n.title, n.message_id, n.group_id, n.text, n.created_at,
                 u.id AS actor_id, u.name AS actor_name, u.username AS actor_username,
                 u.avatar_url AS actor_avatar, g.name AS group_name,
                 m.text AS message_text, m.audio_url, m.attachment_url,
@@ -7326,7 +7366,7 @@ async function createApp(options = {}) {
          LEFT JOIN groups g ON g.id = n.group_id
          LEFT JOIN messages m ON m.id = n.message_id
          WHERE n.user_id = $1 AND n.id > $2 AND n.is_read = false
-           AND n.type IN ('message', 'group_message', 'message_request')${recentSql}
+           AND n.type IN ('message', 'group_message', 'message_request', 'group_mention')${recentSql}
          ORDER BY n.id ASC LIMIT 50`,
         params
       );
@@ -7339,6 +7379,8 @@ async function createApp(options = {}) {
         events: rows.map((r) => ({
           notificationId: Number(r.id),
           type: r.type,
+          mention: r.type === 'group_mention',
+          mentionEveryone: r.type === 'group_mention' && r.title === 'everyone',
           messageId: r.message_id ? Number(r.message_id) : null,
           groupId: r.group_id ? Number(r.group_id) : null,
           groupName: r.group_name || null,
@@ -7751,8 +7793,13 @@ async function createApp(options = {}) {
     if (text.length < 1 || text.length > 2000) {
       return fail(res, 400, 'VALIDATION', 'text must be 1-2000 characters');
     }
-    const message = await sendGroupMessage(req.userId, found.group, text);
-    return res.status(201).json({ message });
+    try {
+      const message = await sendGroupMessage(req.userId, found.group, text);
+      return res.status(201).json({ message });
+    } catch (err) {
+      if (err && err.status) return fail(res, err.status, err.code || 'ERROR', err.message);
+      throw err;
+    }
   }));
 
   app.post('/api/groups/:id/members', auth, wrap(async (req, res) => {
