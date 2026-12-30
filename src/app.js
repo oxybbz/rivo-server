@@ -186,8 +186,8 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 146,
-  latestVersionName: '0.0.146',
+  latestVersionCode: 147,
+  latestVersionName: '0.0.147',
   // Own redirect endpoint: resolves whichever release asset name was
   // actually uploaded (rivo.apk or rivo-<version>.apk), so an asset
   // naming mismatch can never break in-app update downloads again.
@@ -7275,7 +7275,7 @@ async function createApp(options = {}) {
          LEFT JOIN groups g ON g.id = n.group_id
          LEFT JOIN messages m ON m.id = n.message_id
          WHERE n.user_id = $1 AND n.id > $2 AND n.is_read = false
-           AND n.type IN ('message', 'group_message')${recentSql}
+           AND n.type IN ('message', 'group_message', 'message_request')${recentSql}
          ORDER BY n.id ASC LIMIT 50`,
         params
       );
