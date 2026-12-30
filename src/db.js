@@ -727,6 +727,54 @@ const MIGRATIONS_SQL = `
     );
     CREATE INDEX IF NOT EXISTS idx_profile_stickers_active
       ON profile_stickers(active, sort_order, created_at);
+    -- 0.0.155: favorite contacts (starred chats, per user) and
+    -- message translation cache (same text+language translated once).
+    CREATE TABLE IF NOT EXISTS favorite_contacts (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      contact_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (user_id, contact_id)
+    );
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS hide_last_seen BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS read_receipts BOOLEAN NOT NULL DEFAULT true;
+    ALTER TABLE messages ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ;
+    ALTER TABLE messages ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+    ALTER TABLE groups ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+    ALTER TABLE groups ADD COLUMN IF NOT EXISTS invite_code TEXT;
+    ALTER TABLE groups ADD COLUMN IF NOT EXISTS only_admins_add BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE group_members ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE stories ADD COLUMN IF NOT EXISTS story_text TEXT;
+    ALTER TABLE stories ADD COLUMN IF NOT EXISTS bg_color TEXT;
+    CREATE TABLE IF NOT EXISTS chat_settings (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      partner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      archived BOOLEAN NOT NULL DEFAULT false,
+      pinned BOOLEAN NOT NULL DEFAULT false,
+      marked_unread BOOLEAN NOT NULL DEFAULT false,
+      disappearing_hours INTEGER NOT NULL DEFAULT 0,
+      wallpaper TEXT,
+      PRIMARY KEY (user_id, partner_id)
+    );
+    CREATE TABLE IF NOT EXISTS message_marks (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL DEFAULT 'dm',
+      message_id INTEGER NOT NULL,
+      mark TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (user_id, kind, message_id, mark)
+    );
+    CREATE TABLE IF NOT EXISTS story_views (
+      story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (story_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS translation_cache (
+      cache_key TEXT PRIMARY KEY,
+      target_lang TEXT NOT NULL,
+      translated_text TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
 `;
 
 // Partial unique indexes are created separately and best-effort: if a

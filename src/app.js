@@ -186,8 +186,8 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 154,
-  latestVersionName: '0.0.154',
+  latestVersionCode: 155,
+  latestVersionName: '0.0.155',
   // Own redirect endpoint: resolves whichever release asset name was
   // actually uploaded (rivo.apk or rivo-<version>.apk), so an asset
   // naming mismatch can never break in-app update downloads again.
@@ -683,6 +683,8 @@ function publicMessage(row) {
     editedAt: row.edited_at || null,
     deleted,
     isRead: Boolean(row.is_read),
+    deliveredAt: row.delivered_at || null,
+    expiresAt: row.expires_at || null,
     createdAt: row.created_at,
   };
 }
@@ -3178,6 +3180,8 @@ async function createApp(options = {}) {
       groupId: row.group_id ? Number(row.group_id) : null,
       badgeId: row.badge_id || null,
       isRead: Boolean(row.is_read),
+    deliveredAt: row.delivered_at || null,
+    expiresAt: row.expires_at || null,
       createdAt: row.created_at,
       actor: publicUser(actor),
     };
@@ -3684,7 +3688,7 @@ async function createApp(options = {}) {
 
   async function getGroupMembers(groupId) {
     const { rows } = await query(
-      `SELECT u.* FROM group_members gm JOIN users u ON u.id = gm.user_id
+      `SELECT u.*, gm.is_admin AS member_is_admin FROM group_members gm JOIN users u ON u.id = gm.user_id
        WHERE gm.group_id = $1 ORDER BY gm.joined_at ASC, u.id ASC`,
       [groupId]
     );
@@ -3695,9 +3699,12 @@ async function createApp(options = {}) {
     return {
       id: Number(row.id),
       name: row.name,
+      description: row.description || '',
+      inviteCode: row.invite_code || null,
+      onlyAdminsAdd: Boolean(row.only_admins_add),
       createdBy: Number(row.created_by),
       memberCount: memberRows.length,
-      members: memberRows.map((r) => publicUser(r)),
+      members: memberRows.map((r) => ({ ...publicUser(r), isGroupAdmin: Boolean(r.member_is_admin) || Number(row.created_by) === Number(r.id) })),
       createdAt: row.created_at,
       // Group level badge: only on the group, nobody can claim/pin it.
       level: extra.level || groupLevel({
@@ -3871,7 +3878,7 @@ async function createApp(options = {}) {
   const PRESENCE_GRACE_MS = Number(options.presenceGraceMs || 5 * 60 * 1000);
   function touchPresence(userId, persist=false) {
     lastSeenAt.set(Number(userId), Date.now());
-    if (persist) query('UPDATE users SET last_seen_at = now() WHERE id = $1', [Number(userId)]).catch(()=>{});
+    if (persist) return query('UPDATE users SET last_seen_at = now() WHERE id = $1', [Number(userId)]).catch(()=>{});
   }
   function isUserOnline(userId) {
     const sockets = onlineSockets.get(Number(userId));
@@ -7151,6 +7158,8 @@ async function createApp(options = {}) {
       id: Number(r.id),
       imageUrl: r.image_url,
       caption: r.caption,
+      storyText: r.story_text || null,
+      bgColor: r.bg_color || null,
       privacy: PRIVACY_VALUES.includes(r.privacy) ? r.privacy : 'public',
       music: r.music_id && r.music_title !== undefined && r.music_title !== null
         ? {
@@ -7306,6 +7315,9 @@ async function createApp(options = {}) {
 
   // ---------- Chat ----------
   app.get('/api/conversations', auth, wrap(async (req, res) => {
+    await query(
+      'UPDATE messages SET delivered_at = now() WHERE recipient_id = $1 AND delivered_at IS NULL',
+      [req.userId]).catch(() => {});
     const { rows } = await query(
       `SELECT * FROM messages
        WHERE sender_id = $1 OR recipient_id = $1
@@ -7322,13 +7334,26 @@ async function createApp(options = {}) {
         byPartner.get(partnerId).unreadCount += 1;
       }
     }
+    const csRows = await query(
+      'SELECT * FROM chat_settings WHERE user_id = $1', [req.userId]);
+    const chatSettingsByPartner = new Map(csRows.rows.map((r) => [Number(r.partner_id), {
+      archived: Boolean(r.archived), pinned: Boolean(r.pinned),
+      markedUnread: Boolean(r.marked_unread),
+      disappearingHours: Number(r.disappearing_hours || 0),
+      wallpaper: r.wallpaper || null,
+    }]));
+    const favRows = await query(
+      'SELECT contact_id FROM favorite_contacts WHERE user_id = $1', [req.userId]);
+    const favoriteIds = new Set(favRows.rows.map((r) => Number(r.contact_id)));
     const conversations = [];
     const requests = [];
     for (const conv of byPartner.values()) {
       const partner = await getUserById(conv.partnerId);
       const state = await messageRequestState(req.userId, conv.partnerId);
       const item = { partner: publicUser(partner), lastMessage: conv.lastMessage,
-        unreadCount: conv.unreadCount, requestStatus: state };
+        unreadCount: conv.unreadCount, requestStatus: state,
+        isFavorite: favoriteIds.has(conv.partnerId),
+        chatSettings: chatSettingsByPartner.get(conv.partnerId) || null };
       if (state === 'pending_in') requests.push(item);
       else if (state !== 'declined_in') conversations.push(item);
     }
@@ -7442,6 +7467,15 @@ async function createApp(options = {}) {
     if (!partnerId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
     const partner = await getUserById(partnerId);
     if (!partner) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    await query(
+      `UPDATE messages SET text = '', audio_url = NULL, attachment_url = NULL,
+              deleted_at = now()
+       WHERE expires_at IS NOT NULL AND expires_at <= now() AND deleted_at IS NULL
+         AND ((sender_id = $1 AND recipient_id = $2) OR (sender_id = $2 AND recipient_id = $1))`,
+      [req.userId, partnerId]).catch(() => {});
+    await query(
+      'UPDATE messages SET delivered_at = now() WHERE sender_id = $1 AND recipient_id = $2 AND delivered_at IS NULL',
+      [partnerId, req.userId]).catch(() => {});
     const { limit, offset, cursor } = pagination(req, 100, 100);
     const params = [req.userId, partnerId];
     let cursorSql = '';
@@ -7458,7 +7492,7 @@ async function createApp(options = {}) {
     // Mark read only up to the newest message actually returned, so
     // a message arriving mid-request is not silently marked read.
     // Incoming message requests are not marked read (no Seen) until accepted.
-    if (rows.length > 0 && requestStatus !== 'pending_in' && requestStatus !== 'declined_in') {
+    if (rows.length > 0 && req.user.read_receipts !== false && requestStatus !== 'pending_in' && requestStatus !== 'declined_in') {
       const maxId = Math.max(...rows.map((r) => Number(r.id)));
       await query(
         `UPDATE messages SET is_read = true
@@ -7591,6 +7625,16 @@ async function createApp(options = {}) {
         attachmentUrl,
         attachmentName: attachmentUrl ? String(req.body.attachmentName || 'file').slice(0, 120) : null,
         attachmentType: attachmentUrl ? String(req.body.attachmentType || '').slice(0, 80) : null });
+    const cs = await query(
+      'SELECT disappearing_hours FROM chat_settings WHERE user_id = $1 AND partner_id = $2',
+      [req.userId, recipientId]).catch(() => ({ rows: [] }));
+    const disappearH = cs.rows[0] ? Number(cs.rows[0].disappearing_hours || 0) : 0;
+    if (disappearH > 0 && message && message.id) {
+      const exp = new Date(Date.now() + disappearH * 3600 * 1000).toISOString();
+      await query('UPDATE messages SET expires_at = $1 WHERE id = $2', [exp, message.id])
+        .catch(() => {});
+      message.expiresAt = exp;
+    }
     if (recipient.is_ai && (text || attachmentUrl)) {
       const att = attachmentUrl ? { url: attachmentUrl, type: String(req.body.attachmentType || ''), name: String(req.body.attachmentName || 'file') } : null;
       setImmediate(() => { aiReplyDm(recipient, req.userId, text, att); });
@@ -7694,6 +7738,12 @@ async function createApp(options = {}) {
     );
     const group = rows[0];
     await addGroupMembers(group.id, [req.userId, ...parsed.ids]);
+    await query('UPDATE group_members SET is_admin = true WHERE group_id = $1 AND user_id = $2',
+      [group.id, req.userId]).catch(() => {});
+    const inviteCode = crypto.randomBytes(9).toString('base64url');
+    await query('UPDATE groups SET invite_code = $1 WHERE id = $2', [inviteCode, group.id])
+      .catch(() => {});
+    group.invite_code = inviteCode;
     const members = await getGroupMembers(group.id);
     return res.status(201).json({ group: await groupWithLevel(group, members) });
   }));
@@ -7805,8 +7855,16 @@ async function createApp(options = {}) {
   app.post('/api/groups/:id/members', auth, wrap(async (req, res) => {
     const found = await requireGroupMember(req, res);
     if (!found) return undefined;
-    if (Number(found.group.created_by) !== req.userId) {
-      return fail(res, 403, 'FORBIDDEN', 'Only the group creator can add members');
+    const adder = await query(
+      'SELECT is_admin FROM group_members WHERE group_id = $1 AND user_id = $2',
+      [found.group.id, req.userId]);
+    const adderAdmin = Boolean(adder.rows[0] && adder.rows[0].is_admin)
+      || Number(found.group.created_by) === req.userId;
+    if (!adderAdmin) {
+      return fail(res, 403, 'FORBIDDEN',
+        found.group.only_admins_add
+          ? 'Only group admins can add members'
+          : 'Only the group creator or admins can add members');
     }
     const parsed = parseMemberIds(req.body.memberIds, req.userId);
     if (parsed.error) return fail(res, 400, 'VALIDATION', parsed.error);
@@ -7850,6 +7908,488 @@ async function createApp(options = {}) {
     if (!found) return undefined;
     await markGroupRead(found.group.id, req.userId);
     return res.json({ ok: true });
+  }));
+
+
+  // ---------- 0.0.155: active users, favorites, translation,
+  // shared media/links/files, backup ----------
+  app.get('/api/active-users', auth, wrap(async (req, res) => {
+    touchPresence(req.userId, true);
+    const { rows } = await query(
+      `SELECT u.*,
+         (f.following_id IS NOT NULL) AS is_following,
+         (fc.contact_id IS NOT NULL) AS is_favorite
+       FROM users u
+       LEFT JOIN follows f ON f.follower_id = $1 AND f.following_id = u.id
+       LEFT JOIN favorite_contacts fc ON fc.user_id = $1 AND fc.contact_id = u.id
+       WHERE u.id <> $1 AND COALESCE(u.banned, false) = false
+         AND u.id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $1)
+         AND u.id NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = $1)
+         AND COALESCE(u.hide_last_seen, false) = false
+         AND u.last_seen_at IS NOT NULL
+         AND u.last_seen_at > $2
+       ORDER BY u.last_seen_at DESC LIMIT 100`,
+      [req.userId, new Date(Date.now() - 24*60*60*1000).toISOString()]
+    );
+    const users = rows.map((row) => ({
+      ...publicUser(row),
+      isFollowing: Boolean(row.is_following),
+      isFavorite: Boolean(row.is_favorite),
+      online: isRecentlyActive(row.id, row),
+      lastSeenAt: row.last_seen_at ? new Date(row.last_seen_at).toISOString() : null,
+    })).sort((a, b) => (b.online - a.online)
+      || String(b.lastSeenAt).localeCompare(String(a.lastSeenAt)));
+    return res.json({ ok: true, users, activeCount: users.filter((u) => u.online).length });
+  }));
+
+  app.get('/api/me/favorite-contacts', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT u.* FROM favorite_contacts fc JOIN users u ON u.id = fc.contact_id
+       WHERE fc.user_id = $1 AND COALESCE(u.banned, false) = false
+       ORDER BY fc.created_at DESC`,
+      [req.userId]
+    );
+    return res.json({ ok: true, favorites: rows.map((row) => ({
+      ...publicUser(row), online: isRecentlyActive(row.id, row),
+      lastSeenAt: row.last_seen_at ? new Date(row.last_seen_at).toISOString() : null,
+    })) });
+  }));
+
+  app.post('/api/me/favorite-contacts/:id', auth, wrap(async (req, res) => {
+    const contactId = parseId(req.params.id);
+    if (!contactId || contactId === req.userId) {
+      return fail(res, 400, 'VALIDATION', 'Invalid contact id');
+    }
+    const target = await getUserById(contactId);
+    if (!target || target.banned) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    await query(
+      `INSERT INTO favorite_contacts (user_id, contact_id) VALUES ($1, $2)
+       ON CONFLICT DO NOTHING`,
+      [req.userId, contactId]
+    );
+    return res.json({ ok: true, contactId, isFavorite: true });
+  }));
+
+  app.delete('/api/me/favorite-contacts/:id', auth, wrap(async (req, res) => {
+    const contactId = parseId(req.params.id);
+    if (!contactId) return fail(res, 400, 'VALIDATION', 'Invalid contact id');
+    await query(
+      'DELETE FROM favorite_contacts WHERE user_id = $1 AND contact_id = $2',
+      [req.userId, contactId]
+    );
+    return res.json({ ok: true, contactId, isFavorite: false });
+  }));
+
+  // Translate one chat message. Body: { messageId, groupId?, targetLang }
+  // targetLang 'bn' | 'en'; omitted = opposite of detected script.
+  app.post('/api/messages/translate', auth, wrap(async (req, res) => {
+    const messageId = parseId(req.body && req.body.messageId);
+    const groupId = parseId(req.body && req.body.groupId);
+    if (!messageId) return fail(res, 400, 'VALIDATION', 'messageId is required');
+    let text = '';
+    if (groupId) {
+      const member = await query(
+        'SELECT user_id FROM group_members WHERE group_id = $1 AND user_id = $2',
+        [groupId, req.userId]);
+      if (!member.rows[0]) return fail(res, 403, 'FORBIDDEN', 'Not a group member');
+      const { rows } = await query(
+        'SELECT text FROM group_messages WHERE id = $1 AND group_id = $2',
+        [messageId, groupId]);
+      if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Message not found');
+      text = rows[0].text || '';
+    } else {
+      const { rows } = await query(
+        `SELECT text, deleted_at FROM messages WHERE id = $1
+         AND (sender_id = $2 OR recipient_id = $2)`,
+        [messageId, req.userId]);
+      if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Message not found');
+      text = rows[0].deleted_at ? '' : (rows[0].text || '');
+    }
+    text = String(text).trim().slice(0, 2000);
+    if (!text) return fail(res, 400, 'VALIDATION', 'Nothing to translate');
+    const hasBengali = /[\u0980-\u09FF]/.test(text);
+    let targetLang = String((req.body && req.body.targetLang) || '').toLowerCase();
+    if (targetLang !== 'bn' && targetLang !== 'en') targetLang = hasBengali ? 'en' : 'bn';
+    const cacheKey = crypto.createHash('sha256')
+      .update(`${targetLang}\n${text}`).digest('hex');
+    const cached = await query(
+      'SELECT translated_text FROM translation_cache WHERE cache_key = $1', [cacheKey]);
+    if (cached.rows[0]) {
+      return res.json({ ok: true, translatedText: cached.rows[0].translated_text,
+        targetLang, cached: true });
+    }
+    if (!aiConfigured()) {
+      return fail(res, 503, 'AI_NOT_CONFIGURED',
+        'Translation is not set up on this server yet. Please try again later.');
+    }
+    const langName = targetLang === 'bn' ? 'Bengali (Bengali script)' : 'English';
+    let translated = '';
+    try {
+      if (options.aiResponder) {
+        translated = String(await options.aiResponder({
+          member: AI_MEMBERS[0], history: [],
+          latest: `Translate to ${langName}, reply with only the translation:\n${text}`,
+        }) || '').trim();
+      } else {
+        translated = await geminiAiReply({
+          key: geminiApiKey(), modelEnv: process.env.GEMINI_MODEL,
+          system: `You are a translator. Translate the user text to ${langName}. Reply with ONLY the translation, no explanation, no quotes. Keep names, links and emojis as they are.`,
+          history: [], latest: text, fetchImpl: options.aiFetch,
+          maxOutputTokens: 900, maxChars: 4000,
+        });
+      }
+    } catch (err) {
+      return fail(res, 502, 'TRANSLATE_FAILED', 'Translation failed. Please try again.');
+    }
+    translated = String(translated || '').trim().slice(0, 4000);
+    if (!translated) {
+      return fail(res, 502, 'TRANSLATE_FAILED', 'Translation failed. Please try again.');
+    }
+    await query(
+      `INSERT INTO translation_cache (cache_key, target_lang, translated_text)
+       VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+      [cacheKey, targetLang, translated]
+    ).catch(() => {});
+    return res.json({ ok: true, translatedText: translated, targetLang, cached: false });
+  }));
+
+  function sharedItems(rows, senderNames) {
+    const media = []; const links = []; const files = [];
+    const urlRe = /https?:\/\/[^\s<>"']+/g;
+    for (const row of rows) {
+      const base = {
+        messageId: Number(row.id), senderId: Number(row.sender_id),
+        senderName: senderNames.get(Number(row.sender_id)) || '',
+        createdAt: row.created_at,
+      };
+      if (row.attachment_url && !row.deleted_at) {
+        const type = String(row.attachment_type || '');
+        const size = row.attachment_url.startsWith('data:')
+          ? Math.floor(row.attachment_url.length * 0.75) : null;
+        const item = { ...base, url: row.attachment_url,
+          name: row.attachment_name || 'file', type, sizeBytes: size };
+        if (type.startsWith('image/') || type.startsWith('video/')) media.push(item);
+        else files.push(item);
+      }
+      if (row.audio_url && !row.deleted_at) {
+        files.push({ ...base, url: row.audio_url, name: 'Voice message',
+          type: 'audio/*', sizeBytes: row.audio_url.startsWith('data:')
+            ? Math.floor(row.audio_url.length * 0.75) : null });
+      }
+      const found = String(row.deleted_at ? '' : (row.text || '')).match(urlRe) || [];
+      for (const url of found) {
+        links.push({ ...base, url: url.replace(/[)\].,!?]+$/, ''),
+          previewText: String(row.text || '').slice(0, 200) });
+      }
+    }
+    return { media, links, files };
+  }
+
+  app.get('/api/conversations/:userId/shared', auth, wrap(async (req, res) => {
+    const partnerId = parseId(req.params.userId);
+    if (!partnerId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    const partner = await getUserById(partnerId);
+    if (!partner) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    const { rows } = await query(
+      `SELECT * FROM messages
+       WHERE ((sender_id = $1 AND recipient_id = $2)
+           OR (sender_id = $2 AND recipient_id = $1))
+         AND deleted_at IS NULL
+       ORDER BY created_at DESC, id DESC LIMIT 1000`,
+      [req.userId, partnerId]
+    );
+    const names = new Map([[req.userId, req.user.name], [partnerId, partner.name]]);
+    return res.json({ ok: true, ...sharedItems(rows, names) });
+  }));
+
+  app.get('/api/groups/:id/shared', auth, wrap(async (req, res) => {
+    const found = await requireGroupMember(req, res);
+    if (!found) return undefined;
+    const { rows } = await query(
+      `SELECT * FROM group_messages WHERE group_id = $1
+       ORDER BY created_at DESC, id DESC LIMIT 1000`,
+      [found.group.id]
+    );
+    const members = await getGroupMembers(found.group.id);
+    const names = new Map(members.map((m) => [Number(m.id), m.name]));
+    return res.json({ ok: true, ...sharedItems(rows, names) });
+  }));
+
+  // Full backup export (no passwords/tokens) + restore of the
+  // server-side parts (favorite contacts). Theme/settings restore
+  // is applied by the app from the same file.
+  app.get('/api/me/backup', auth, wrap(async (req, res) => {
+    const me = await getUserById(req.userId);
+    const posts = await query(
+      `SELECT id, caption, media_type, image_url, video_url, privacy,
+              views_count, created_at FROM posts
+       WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1000`, [req.userId]);
+    const comments = await query(
+      'SELECT id, post_id, text, created_at FROM comments WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1000',
+      [req.userId]);
+    const dms = await query(
+      `SELECT m.id, m.sender_id, m.recipient_id, m.text, m.attachment_name,
+              m.attachment_type, m.created_at,
+              su.username AS sender_username, ru.username AS recipient_username
+       FROM messages m
+       JOIN users su ON su.id = m.sender_id
+       JOIN users ru ON ru.id = m.recipient_id
+       WHERE (m.sender_id = $1 OR m.recipient_id = $1) AND m.deleted_at IS NULL
+       ORDER BY m.created_at DESC LIMIT 5000`, [req.userId]);
+    const groupMsgs = await query(
+      `SELECT gm.id, gm.group_id, g.name AS group_name, gm.text, gm.created_at
+       FROM group_messages gm JOIN groups g ON g.id = gm.group_id
+       WHERE gm.sender_id = $1 ORDER BY gm.created_at DESC LIMIT 5000`, [req.userId]);
+    const favorites = await query(
+      `SELECT fc.contact_id, u.username FROM favorite_contacts fc
+       JOIN users u ON u.id = fc.contact_id WHERE fc.user_id = $1`, [req.userId]);
+    const following = await query('SELECT following_id FROM follows WHERE follower_id = $1', [req.userId]);
+    const followers = await query('SELECT follower_id FROM follows WHERE following_id = $1', [req.userId]);
+    return res.json({
+      ok: true,
+      backupVersion: 1,
+      exportedAt: new Date().toISOString(),
+      includes: ['profile', 'posts', 'comments', 'messages (text)',
+        'favorite contacts', 'following/followers'],
+      profile: publicUser(me, { includeEmail: true }),
+      posts: posts.rows, comments: comments.rows,
+      messages: dms.rows, groupMessages: groupMsgs.rows,
+      favoriteContacts: favorites.rows.map((r) => ({
+        id: Number(r.contact_id), username: r.username })),
+      followingIds: following.rows.map((r) => Number(r.following_id)),
+      followerIds: followers.rows.map((r) => Number(r.follower_id)),
+    });
+  }));
+
+  app.post('/api/me/backup/restore', auth, wrap(async (req, res) => {
+    const list = Array.isArray(req.body && req.body.favoriteContacts)
+      ? req.body.favoriteContacts.slice(0, 500) : [];
+    let restored = 0;
+    for (const item of list) {
+      const contactId = parseId(item && (item.id ?? item));
+      if (!contactId || contactId === req.userId) continue;
+      const target = await getUserById(contactId);
+      if (!target || target.banned) continue;
+      const { rows } = await query(
+        `INSERT INTO favorite_contacts (user_id, contact_id) VALUES ($1, $2)
+         ON CONFLICT DO NOTHING RETURNING contact_id`,
+        [req.userId, contactId]);
+      if (rows[0]) restored += 1;
+    }
+    return res.json({ ok: true, favoritesRestored: restored });
+  }));
+
+
+  // ---------- 0.0.155b: privacy, chat settings, marks, groups+,
+  // text story views ----------
+  app.get('/api/me/privacy', auth, wrap(async (req, res) => res.json({
+    ok: true, hideLastSeen: Boolean(req.user.hide_last_seen),
+    readReceipts: req.user.read_receipts !== false,
+  })));
+  app.patch('/api/me/privacy', auth, wrap(async (req, res) => {
+    let hide = Boolean(req.user.hide_last_seen);
+    let receipts = req.user.read_receipts !== false;
+    if (typeof req.body.hideLastSeen === 'boolean') hide = req.body.hideLastSeen;
+    if (typeof req.body.readReceipts === 'boolean') receipts = req.body.readReceipts;
+    await query('UPDATE users SET hide_last_seen = $1, read_receipts = $2 WHERE id = $3',
+      [hide, receipts, req.userId]);
+    return res.json({ ok: true, hideLastSeen: hide, readReceipts: receipts });
+  }));
+
+  app.put('/api/conversations/:userId/settings', auth, wrap(async (req, res) => {
+    const partnerId = parseId(req.params.userId);
+    if (!partnerId || partnerId === req.userId) {
+      return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    }
+    const partner = await getUserById(partnerId);
+    if (!partner) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    const cur = await query(
+      'SELECT * FROM chat_settings WHERE user_id = $1 AND partner_id = $2',
+      [req.userId, partnerId]);
+    const old = cur.rows[0] || {};
+    const pick = (key, col, dflt) => typeof req.body[key] === 'boolean'
+      ? req.body[key] : Boolean(old[col] ?? dflt);
+    const archived = pick('archived', 'archived', false);
+    const pinned = pick('pinned', 'pinned', false);
+    const markedUnread = pick('markedUnread', 'marked_unread', false);
+    let disappearing = Number(old.disappearing_hours || 0);
+    if (req.body.disappearingHours !== undefined) {
+      disappearing = [0, 1, 24, 168].includes(Number(req.body.disappearingHours))
+        ? Number(req.body.disappearingHours) : 0;
+    }
+    let wallpaper = old.wallpaper || null;
+    if (req.body.wallpaper !== undefined) {
+      wallpaper = req.body.wallpaper === null ? null
+        : String(req.body.wallpaper).slice(0, 60);
+    }
+    await query(
+      `INSERT INTO chat_settings (user_id, partner_id, archived, pinned,
+         marked_unread, disappearing_hours, wallpaper)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (user_id, partner_id) DO UPDATE SET
+         archived = EXCLUDED.archived, pinned = EXCLUDED.pinned,
+         marked_unread = EXCLUDED.marked_unread,
+         disappearing_hours = EXCLUDED.disappearing_hours,
+         wallpaper = EXCLUDED.wallpaper`,
+      [req.userId, partnerId, archived, pinned, markedUnread, disappearing, wallpaper]);
+    return res.json({ ok: true, chatSettings: {
+      archived, pinned, markedUnread, disappearingHours: disappearing, wallpaper } });
+  }));
+
+  app.post('/api/messages/item/:id/mark', auth, wrap(async (req, res) => {
+    const messageId = parseId(req.params.id);
+    const mark = String(req.body.mark || '');
+    const groupId = parseId(req.body.groupId);
+    if (!messageId || !['pin', 'star'].includes(mark)) {
+      return fail(res, 400, 'VALIDATION', 'mark must be pin or star');
+    }
+    if (groupId) {
+      const member = await query(
+        'SELECT user_id FROM group_members WHERE group_id = $1 AND user_id = $2',
+        [groupId, req.userId]);
+      if (!member.rows[0]) return fail(res, 403, 'FORBIDDEN', 'Not a group member');
+      const gm = await query('SELECT id FROM group_messages WHERE id = $1 AND group_id = $2',
+        [messageId, groupId]);
+      if (!gm.rows[0]) return fail(res, 404, 'NOT_FOUND', 'Message not found');
+    } else {
+      const dm = await query(
+        'SELECT id FROM messages WHERE id = $1 AND (sender_id = $2 OR recipient_id = $2)',
+        [messageId, req.userId]);
+      if (!dm.rows[0]) return fail(res, 404, 'NOT_FOUND', 'Message not found');
+    }
+    const kind = groupId ? 'group' : 'dm';
+    const ex = await query(
+      'SELECT message_id FROM message_marks WHERE user_id = $1 AND kind = $2 AND message_id = $3 AND mark = $4',
+      [req.userId, kind, messageId, mark]);
+    if (ex.rows[0]) {
+      await query(
+        'DELETE FROM message_marks WHERE user_id = $1 AND kind = $2 AND message_id = $3 AND mark = $4',
+        [req.userId, kind, messageId, mark]);
+      return res.json({ ok: true, mark, active: false });
+    }
+    await query(
+      'INSERT INTO message_marks (user_id, kind, message_id, mark) VALUES ($1, $2, $3, $4)',
+      [req.userId, kind, messageId, mark]);
+    return res.json({ ok: true, mark, active: true });
+  }));
+
+  app.get('/api/me/starred', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT m.*, u.name AS sender_name, u.username AS sender_username
+       FROM message_marks mk JOIN messages m ON m.id = mk.message_id
+       JOIN users u ON u.id = m.sender_id
+       WHERE mk.user_id = $1 AND mk.kind = 'dm' AND mk.mark = 'star'
+         AND m.deleted_at IS NULL
+       ORDER BY mk.created_at DESC LIMIT 200`, [req.userId]);
+    return res.json({ ok: true, starred: rows.map((r) => ({
+      ...publicMessage(r), senderName: r.sender_name,
+      senderUsername: r.sender_username })) });
+  }));
+
+  // Group description / invite link / admins / permissions
+  async function groupAdminState(groupId, userId) {
+    const g = await query('SELECT * FROM groups WHERE id = $1', [groupId]);
+    if (!g.rows[0]) return null;
+    const m = await query(
+      'SELECT is_admin FROM group_members WHERE group_id = $1 AND user_id = $2',
+      [groupId, userId]);
+    if (!m.rows[0]) return { group: g.rows[0], member: false, admin: false };
+    return { group: g.rows[0], member: true,
+      admin: Boolean(m.rows[0].is_admin)
+        || Number(g.rows[0].created_by) === Number(userId) };
+  }
+  app.patch('/api/groups/:id/settings', auth, wrap(async (req, res) => {
+    const groupId = parseId(req.params.id);
+    const state = groupId && await groupAdminState(groupId, req.userId);
+    if (!state || !state.member) return fail(res, 403, 'FORBIDDEN', 'Not a group member');
+    if (!state.admin) return fail(res, 403, 'FORBIDDEN', 'Only group admins can change settings');
+    let description = state.group.description || '';
+    if (typeof req.body.description === 'string') {
+      description = req.body.description.trim().slice(0, 500);
+    }
+    let onlyAdminsAdd = Boolean(state.group.only_admins_add);
+    if (typeof req.body.onlyAdminsAdd === 'boolean') onlyAdminsAdd = req.body.onlyAdminsAdd;
+    let inviteCode = state.group.invite_code;
+    if (req.body.resetInvite === true || !inviteCode) {
+      inviteCode = crypto.randomBytes(9).toString('base64url');
+    }
+    await query(
+      'UPDATE groups SET description = $1, only_admins_add = $2, invite_code = $3 WHERE id = $4',
+      [description, onlyAdminsAdd, inviteCode, groupId]);
+    return res.json({ ok: true, description, onlyAdminsAdd,
+      inviteCode, invitePath: `/join/${inviteCode}` });
+  }));
+  app.post('/api/groups/:id/admins', auth, wrap(async (req, res) => {
+    const groupId = parseId(req.params.id);
+    const targetId = parseId(req.body.userId);
+    const state = groupId && await groupAdminState(groupId, req.userId);
+    if (!state || !state.admin) return fail(res, 403, 'FORBIDDEN', 'Only group admins can do this');
+    if (!targetId) return fail(res, 400, 'VALIDATION', 'userId is required');
+    const make = req.body.admin !== false;
+    const { rows } = await query(
+      'UPDATE group_members SET is_admin = $1 WHERE group_id = $2 AND user_id = $3 RETURNING user_id',
+      [make, groupId, targetId]);
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Member not found');
+    return res.json({ ok: true, userId: targetId, isAdmin: make });
+  }));
+  app.post('/api/groups/join/:code', auth, wrap(async (req, res) => {
+    const code = String(req.params.code || '').slice(0, 40);
+    const { rows } = await query('SELECT * FROM groups WHERE invite_code = $1', [code]);
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Invite link is not valid');
+    const group = rows[0];
+    if (await isBlockedEither(req.userId, group.created_by)) {
+      return fail(res, 403, 'BLOCKED', 'You cannot join this group');
+    }
+    await query(
+      `INSERT INTO group_members (group_id, user_id) VALUES ($1, $2)
+       ON CONFLICT DO NOTHING`, [group.id, req.userId]);
+    return res.json({ ok: true, groupId: Number(group.id), name: group.name });
+  }));
+
+  // Text story + viewer list
+  app.post('/api/stories/text', auth, wrap(async (req, res) => {
+    const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+    if (text.length < 1 || text.length > 500) {
+      return fail(res, 400, 'VALIDATION', 'text must be 1-500 characters');
+    }
+    const bg = /^#[0-9a-fA-F]{6}$/.test(String(req.body.bgColor || ''))
+      ? req.body.bgColor : '#16a34a';
+    const parsedPrivacy = parsePrivacy(req.body.privacy);
+    if (parsedPrivacy.error) return fail(res, 400, 'VALIDATION', parsedPrivacy.error);
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const { rows } = await query(
+      `INSERT INTO stories (user_id, image_url, caption, expires_at, privacy, story_text, bg_color)
+       VALUES ($1, NULL, $2, $3, $4, $5, $6) RETURNING id`,
+      [req.userId, text.slice(0, 300), expiresAt, parsedPrivacy.privacy, text, bg]);
+    const found = await query(
+      `${storySelect.replaceAll('$ME', '$2')} WHERE s.id = $1`, [rows[0].id, req.userId]);
+    return res.status(201).json({ story: publicStory(found.rows[0]) });
+  }));
+  app.post('/api/stories/:id/view', auth, wrap(async (req, res) => {
+    const id = parseId(req.params.id);
+    if (!id) return fail(res, 400, 'VALIDATION', 'Invalid story id');
+    const story = await getVisibleStory(id, req.userId);
+    if (!story) return fail(res, 404, 'NOT_FOUND', 'Story not found');
+    if (Number(story.user_id) !== req.userId) {
+      await query(
+        'INSERT INTO story_views (story_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+        [id, req.userId]);
+    }
+    return res.json({ ok: true });
+  }));
+  app.get('/api/stories/:id/viewers', auth, wrap(async (req, res) => {
+    const id = parseId(req.params.id);
+    const { rows } = await query('SELECT user_id FROM stories WHERE id = $1', [id]);
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Story not found');
+    if (Number(rows[0].user_id) !== req.userId) {
+      return fail(res, 403, 'FORBIDDEN', 'Only the story owner can see viewers');
+    }
+    const views = await query(
+      `SELECT u.*, sv.created_at AS viewed_at FROM story_views sv
+       JOIN users u ON u.id = sv.user_id WHERE sv.story_id = $1
+       ORDER BY sv.created_at DESC LIMIT 500`, [id]);
+    return res.json({ ok: true, viewers: views.rows.map((r) => ({
+      ...publicUser(r), viewedAt: r.viewed_at })) });
   }));
 
   // ---------- Notifications ----------
@@ -8003,7 +8543,7 @@ async function createApp(options = {}) {
     };
   }
 
-  app.post('/api/presence/heartbeat', auth, wrap(async (req, res) => { touchPresence(req.userId, true); return res.json({ ok: true, online: true, graceMs: PRESENCE_GRACE_MS }); }));
+  app.post('/api/presence/heartbeat', auth, wrap(async (req, res) => { await touchPresence(req.userId, true); return res.json({ ok: true, online: true, graceMs: PRESENCE_GRACE_MS }); }));
 
   // Long-poll for native call events (closed-app ringing). The poll
   // itself is a presence heartbeat: a device holding this request is
