@@ -2234,9 +2234,9 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 155, name 0.0.155, apkUrl update redirect)',
-      r.status === 200 && r.data.latestVersionCode === 155
-      && r.data.latestVersionName === '0.0.155'
+    check('app-version defaults (code 156, name 0.01.155, apkUrl update redirect)',
+      r.status === 200 && r.data.latestVersionCode === 156
+      && r.data.latestVersionName === '0.01.155'
       && r.data.apkUrl === 'https://rivo-server-r5sl.onrender.com/api/update.apk'
       && r.data.forceUpdate === false);
     // Device block: record on login, admin list/block, any account
