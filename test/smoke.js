@@ -1193,6 +1193,61 @@ async function main() {
     r = await req('GET', `/api/groups/${tempGroupId}`, { token: gina.token });
     check('empty group deleted (404)', r.status === 404);
 
+    // ---------- Group @mentions + @everyone (0.0.153) ----------
+    // Members now: gina, hank, jack (iris left).
+    r = await req('POST', `/api/groups/${groupId}/messages`,
+      { token: gina.token, body: { text: '@hank check this' } });
+    check('group @username message 201 + mentions parsed',
+      r.status === 201 && r.data.message.mentionEveryone === false
+      && r.data.message.mentions.includes('hank'));
+    r = await req('GET', '/api/notifications', { token: hank.token });
+    check('mentioned member gets group_mention notification',
+      r.data.notifications.some((n) => n.type === 'group_mention' && n.title === 'mention'
+        && n.groupId === groupId && n.actor.username === 'gina'));
+    r = await req('GET', '/api/messages/pending?wait=0&after=0', { token: hank.token });
+    check('pending mention event flags mention, not everyone',
+      r.data.events.some((e) => e.type === 'group_mention' && e.mention === true
+        && e.mentionEveryone === false && e.groupId === groupId));
+    r = await req('GET', '/api/notifications', { token: jack.token });
+    check('non-mentioned member gets plain group_message, no group_mention yet',
+      r.data.notifications.some((n) => n.type === 'group_message' && n.groupId === groupId)
+      && !r.data.notifications.some((n) => n.type === 'group_mention'));
+    r = await req('POST', `/api/groups/${groupId}/messages`,
+      { token: gina.token, body: { text: '@everyone meeting now' } });
+    check('@everyone message 201 + mentionEveryone true',
+      r.status === 201 && r.data.message.mentionEveryone === true);
+    r = await req('GET', '/api/notifications', { token: jack.token });
+    check('@everyone notifies all members (jack group_mention everyone)',
+      r.data.notifications.some((n) => n.type === 'group_mention' && n.title === 'everyone'
+        && n.groupId === groupId && n.actor.username === 'gina'));
+    r = await req('GET', '/api/messages/pending?wait=0&after=0', { token: jack.token });
+    check('pending @everyone event mentionEveryone true',
+      r.data.events.some((e) => e.type === 'group_mention' && e.mentionEveryone === true
+        && e.groupId === groupId && e.sender.username === 'gina'));
+    r = await req('GET', '/api/notifications', { token: gina.token });
+    check('sender gets no own @everyone notification',
+      !r.data.notifications.some((n) => n.type === 'group_mention'
+        && n.actor.username === 'gina'));
+    r = await req('POST', `/api/groups/${groupId}/messages`,
+      { token: gina.token, body: { text: '@everyone again' } });
+    check('second @everyone within 5 min cooldown 429',
+      r.status === 429 && r.data.code === 'EVERYONE_COOLDOWN');
+    r = await req('POST', `/api/groups/${groupId}/messages`,
+      { token: hank.token, body: { text: '@iris hello' } });
+    check('mentioning non-member still sends message', r.status === 201);
+    r = await req('GET', '/api/notifications', { token: iris.token });
+    check('non-member mentioned gets no group_mention',
+      !r.data.notifications.some((n) => n.type === 'group_mention'));
+    await req('POST', `/api/users/${jack.user.id}/block`, { token: hank.token });
+    r = await req('POST', `/api/groups/${groupId}/messages`,
+      { token: jack.token, body: { text: '@hank hi' } });
+    check('blocked sender group message still posts', r.status === 201);
+    r = await req('GET', '/api/notifications', { token: hank.token });
+    check('block respected: no group_mention from blocked member',
+      !r.data.notifications.some((n) => n.type === 'group_mention'
+        && n.actor.username === 'jack'));
+    await req('DELETE', `/api/users/${jack.user.id}/block`, { token: hank.token });
+
     for (const socket of Object.values(groupSockets)) socket.close();
 
     // ---------- v2.2: real reel video upload ----------
@@ -1467,8 +1522,8 @@ async function main() {
     const stats = r.data.stats;
     check('env admin can read stats with correct counts',
       r.status === 200 && stats.users === 14 && stats.posts === 7 && stats.reels === 6
-      && stats.groups === 1 && stats.messages === 2 && stats.groupMessages === 4
-      && stats.totalMessages === 6 && stats.activeStories === 2
+      && stats.groups === 1 && stats.messages === 2 && stats.groupMessages === 8
+      && stats.totalMessages === 10 && stats.activeStories === 2
       && stats.mediaFiles === 2 && stats.mediaBytes >= videoBuffer.length
       && stats.admins === 1 && stats.bannedUsers === 0
       && stats.newUsers7d === 14 && stats.newUsersToday >= 3);
@@ -1690,7 +1745,7 @@ async function main() {
     check('admin groups list with creator/member/message counts',
       r.status === 200 && r.data.total === 1 && r.data.groups[0].id === groupId
       && r.data.groups[0].creator.username === 'gina'
-      && r.data.groups[0].memberCount === 3 && r.data.groups[0].messageCount === 4);
+      && r.data.groups[0].memberCount === 3 && r.data.groups[0].messageCount === 8);
     r = await req('POST', '/api/groups', {
       token: plain.token, body: { name: 'Disposable Group', memberIds: [victim.user.id] },
     });
@@ -2178,9 +2233,9 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 152, name 0.0.152, apkUrl update redirect)',
-      r.status === 200 && r.data.latestVersionCode === 152
-      && r.data.latestVersionName === '0.0.152'
+    check('app-version defaults (code 154, name 0.0.154, apkUrl update redirect)',
+      r.status === 200 && r.data.latestVersionCode === 154
+      && r.data.latestVersionName === '0.0.154'
       && r.data.apkUrl === 'https://rivo-server-r5sl.onrender.com/api/update.apk'
       && r.data.forceUpdate === false);
     // Device block: record on login, admin list/block, any account
