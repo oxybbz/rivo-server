@@ -186,8 +186,8 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 150,
-  latestVersionName: '0.0.150',
+  latestVersionCode: 151,
+  latestVersionName: '0.0.151',
   // Own redirect endpoint: resolves whichever release asset name was
   // actually uploaded (rivo.apk or rivo-<version>.apk), so an asset
   // naming mismatch can never break in-app update downloads again.
