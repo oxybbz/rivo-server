@@ -2178,11 +2178,43 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 151, name 0.0.151, apkUrl update redirect)',
-      r.status === 200 && r.data.latestVersionCode === 151
-      && r.data.latestVersionName === '0.0.151'
+    check('app-version defaults (code 152, name 0.0.152, apkUrl update redirect)',
+      r.status === 200 && r.data.latestVersionCode === 152
+      && r.data.latestVersionName === '0.0.152'
       && r.data.apkUrl === 'https://rivo-server-r5sl.onrender.com/api/update.apk'
       && r.data.forceUpdate === false);
+    // Device block: record on login, admin list/block, any account
+    // on that device refused, health open, unblock restores.
+    {
+      const devHash = 'a'.repeat(64);
+      const devHeaders = { 'X-Device-Id': devHash, 'X-Device-Platform': 'android' };
+      r = await req('POST', '/api/auth/login', {
+        body: { email: 'bossadmin@example.com', password: 'bossadmin-password-1' }, headers: devHeaders });
+      check('device login ok before block', r.status === 200 && r.data.token);
+      r = await req('GET', '/api/admin/devices?q=bossadmin', { token: boss.token });
+      const dev = (r.data.devices || []).find((d) => d.deviceHash === devHash);
+      check('admin devices list shows device + account + model',
+        r.status === 200 && dev && dev.blocked === false
+        && dev.users.some((u) => u.username === 'bossadmin' && u.isAdmin));
+      r = await req('GET', '/api/admin/devices', { token: nina.token });
+      check('non-admin devices list 403', r.status === 403);
+      r = await req('POST', `/api/admin/devices/${devHash}/block`,
+        { token: boss.token, body: { reason: 'smoke' } });
+      check('admin blocks device', r.status === 200 && r.data.blocked === true);
+      r = await req('POST', '/api/auth/login', {
+        body: { email: 'bossadmin@example.com', password: 'bossadmin-password-1' }, headers: devHeaders });
+      check('blocked device login 403 DEVICE_BLOCKED',
+        r.status === 403 && r.data.code === 'DEVICE_BLOCKED');
+      r = await req('GET', '/api/me', { token: nina.token, headers: devHeaders });
+      check('blocked device any account API 403', r.status === 403 && r.data.code === 'DEVICE_BLOCKED');
+      r = await req('GET', '/health', { headers: devHeaders });
+      check('blocked device health still open', r.status === 200);
+      r = await req('POST', `/api/admin/devices/${devHash}/unblock`, { token: boss.token, body: {} });
+      check('admin unblocks device', r.status === 200 && r.data.blocked === false);
+      r = await req('POST', '/api/auth/login', {
+        body: { email: 'bossadmin@example.com', password: 'bossadmin-password-1' }, headers: devHeaders });
+      check('unblocked device login ok again', r.status === 200 && r.data.token);
+    }
     r = await req('GET', '/api/subscription', { token: nina.token });
     check('subscription defaults price $0.99 USD, not verified, no pending',
       r.status === 200 && r.data.price === 0.99 && r.data.currency === 'USD'
