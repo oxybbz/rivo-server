@@ -2178,9 +2178,9 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 149, name 0.0.149, apkUrl update redirect)',
-      r.status === 200 && r.data.latestVersionCode === 149
-      && r.data.latestVersionName === '0.0.149'
+    check('app-version defaults (code 150, name 0.0.150, apkUrl update redirect)',
+      r.status === 200 && r.data.latestVersionCode === 150
+      && r.data.latestVersionName === '0.0.150'
       && r.data.apkUrl === 'https://rivo-server-r5sl.onrender.com/api/update.apk'
       && r.data.forceUpdate === false);
     r = await req('GET', '/api/subscription', { token: nina.token });
