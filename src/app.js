@@ -186,8 +186,8 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 151,
-  latestVersionName: '0.0.151',
+  latestVersionCode: 152,
+  latestVersionName: '0.0.152',
   // Own redirect endpoint: resolves whichever release asset name was
   // actually uploaded (rivo.apk or rivo-<version>.apk), so an asset
   // naming mismatch can never break in-app update downloads again.
@@ -2671,6 +2671,40 @@ async function createApp(options = {}) {
       || pathname === '/api/health';
   }
 
+  // ---- Device block (0.0.152) ----
+  function deviceHashOf(req) {
+    const h = String((req.headers && req.headers['x-device-id']) || '').trim().toLowerCase();
+    return /^[a-f0-9]{64}$/.test(h) ? h : null;
+  }
+  const blockedDeviceCache = new Map(); // hash -> {blocked, at}
+  async function isDeviceBlocked(hash) {
+    if (!hash) return false;
+    const c = blockedDeviceCache.get(hash);
+    if (c && Date.now() - c.at < 10000) return c.blocked;
+    const { rows } = await query('SELECT device_hash FROM blocked_devices WHERE device_hash = $1', [hash]);
+    const blocked = rows.length > 0;
+    blockedDeviceCache.set(hash, { blocked, at: Date.now() });
+    return blocked;
+  }
+  const deviceSeenAt = new Map(); // userId:hash -> ts (throttle upserts)
+  function recordDevice(req, userId) {
+    const hash = deviceHashOf(req);
+    if (!hash || !userId) return;
+    const key = userId + ':' + hash;
+    if (Date.now() - (deviceSeenAt.get(key) || 0) < 5 * 60 * 1000) return;
+    deviceSeenAt.set(key, Date.now());
+    const model = parseDeviceLabel(req).slice(0, 120);
+    const platform = String(req.headers['x-device-platform'] || 'android').slice(0, 20);
+    query(
+      `INSERT INTO user_devices (user_id, device_hash, model, platform, last_ip)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (user_id, device_hash) DO UPDATE
+         SET model = EXCLUDED.model, platform = EXCLUDED.platform,
+             last_ip = EXCLUDED.last_ip, last_seen_at = now()`,
+      [userId, hash, model, platform, req.ip || null]
+    ).catch(() => {});
+  }
+
   async function auth(req, res, next) {
     try {
       const header = req.headers.authorization || '';
@@ -2682,6 +2716,7 @@ async function createApp(options = {}) {
       req.user = result.user;
       req.isAdmin = isAdminUser(result.user);
       req.sessionId = result.sessionId || null;
+      recordDevice(req, req.userId);
       if (!req.isAdmin && !maintenanceExempt(req)) {
         const maint = await maintenanceState();
         if (maint.on) return fail(res, 503, 'MAINTENANCE', maint.message);
@@ -2955,6 +2990,7 @@ async function createApp(options = {}) {
         shouldAlert = seen.rows.length === 0;
       }
     }
+    recordDevice(req, user.id);
     const sessionId = crypto.randomUUID();
     await query(
       'INSERT INTO sessions (id, user_id, device_label, ip) VALUES ($1, $2, $3, $4)',
@@ -3987,6 +4023,21 @@ async function createApp(options = {}) {
     if (req.headers.authorization || maintenanceExempt(req)) return next();
     const maint = await maintenanceState();
     if (maint.on) return fail(res, 503, 'MAINTENANCE', maint.message);
+    return next();
+  }));
+
+  // Device-block gate: a blocked phone gets 403 on every API call
+  // (login/signup/google included) whatever account it tries.
+  // Health/app-version/update stay open so the app can still update;
+  // admin API is exempt so the owner can always unblock.
+  app.use('/api', wrap(async (req, res, next) => {
+    const pathname = String(req.originalUrl || req.path || '').split('?')[0];
+    if (pathname.startsWith('/api/admin') || pathname === '/api/health'
+      || pathname === '/api/app-version' || pathname === '/api/update.apk') return next();
+    const hash = deviceHashOf(req);
+    if (hash && await isDeviceBlocked(hash)) {
+      return fail(res, 403, 'DEVICE_BLOCKED', 'This device is blocked');
+    }
     return next();
   }));
 
@@ -8215,7 +8266,7 @@ async function createApp(options = {}) {
         && req.user && isAdminUser(req.user);
       if (!loggable) return originalJson(body);
       const fullPath = String(req.originalUrl || req.path || '').split('?')[0];
-      const m = /^\/api\/admin\/(users|posts|groups|payments|reports|music|ads|comments|profile-stickers)(?:\/(\d+))?(?:\/([a-z-]+))?/.exec(fullPath);
+      const m = /^\/api\/admin\/(users|posts|groups|payments|reports|music|ads|comments|profile-stickers|devices)(?:\/(\d+))?(?:\/([a-z-]+))?/.exec(fullPath);
       const action = m
         ? `${m[1]}.${m[3] || (req.method === 'DELETE' ? 'delete' : req.method.toLowerCase())}`
         : fullPath.replace('/api/admin/', '').replace(/\//g, '.');
@@ -9465,6 +9516,67 @@ async function createApp(options = {}) {
     );
     if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Comment not found');
     return res.json({ ok: true, deletedCommentId: commentId });
+  }));
+
+  // Devices: every phone/browser seen, block the device itself.
+  app.get('/api/admin/devices', auth, requireAdmin, wrap(async (req, res) => {
+    const { limit, offset } = adminPagination(req, 30, 100);
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const where = q ? `WHERE user_devices.device_hash IN
+        (SELECT ud2.device_hash FROM user_devices ud2
+         JOIN users u2 ON u2.id = ud2.user_id
+         WHERE lower(u2.username) LIKE $3 OR lower(u2.name) LIKE $3)` : '';
+    const params = q ? [limit, offset, '%' + q + '%'] : [limit, offset];
+    const { rows } = await query(
+      `SELECT user_devices.device_hash AS device_hash,
+              MAX(user_devices.model) AS model, MAX(user_devices.platform) AS platform,
+              MAX(user_devices.last_ip) AS last_ip,
+              MIN(user_devices.first_seen_at) AS first_seen_at,
+              MAX(user_devices.last_seen_at) AS last_seen_at,
+              MAX(b.reason) AS block_reason,
+              MAX(CASE WHEN b.device_hash IS NULL THEN 0 ELSE 1 END) AS blocked
+       FROM user_devices
+       LEFT JOIN blocked_devices b ON b.device_hash = user_devices.device_hash
+       ${where}
+       GROUP BY user_devices.device_hash
+       ORDER BY MAX(user_devices.last_seen_at) DESC LIMIT $1 OFFSET $2`, params);
+    const devices = [];
+    for (const r of rows) {
+      const { rows: us } = await query(
+        `SELECT u.id, u.username, u.name, u.is_admin, ud.last_seen_at
+         FROM user_devices ud JOIN users u ON u.id = ud.user_id
+         WHERE ud.device_hash = $1 ORDER BY ud.last_seen_at DESC`, [r.device_hash]);
+      devices.push({
+        deviceHash: r.device_hash, model: r.model, platform: r.platform,
+        lastIp: r.last_ip, firstSeenAt: r.first_seen_at, lastSeenAt: r.last_seen_at,
+        blocked: Boolean(r.blocked), blockReason: r.block_reason || '',
+        users: us.map((u) => ({ id: Number(u.id), username: u.username, name: u.name,
+          isAdmin: isAdminUser(u) || Boolean(u.is_admin), lastSeenAt: u.last_seen_at })),
+      });
+    }
+    const { rows: c } = await query(
+      `SELECT COUNT(DISTINCT device_hash) AS c FROM user_devices ${q ? where.split('$3').join('$1') : ''}`,
+      q ? ['%' + q + '%'] : []);
+    return res.json({ devices, total: Number(c[0].c || 0) });
+  }));
+  app.post('/api/admin/devices/:hash/block', auth, requireAdmin, wrap(async (req, res) => {
+    const hash = String(req.params.hash || '').toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(hash)) return fail(res, 400, 'VALIDATION', 'Invalid device');
+    const reason = String((req.body || {}).reason || '').slice(0, 200);
+    await query(
+      `INSERT INTO blocked_devices (device_hash, reason, blocked_by) VALUES ($1, $2, $3)
+       ON CONFLICT (device_hash) DO UPDATE SET reason = EXCLUDED.reason,
+         blocked_by = EXCLUDED.blocked_by, created_at = now()`,
+      [hash, reason, req.userId]);
+    blockedDeviceCache.set(hash, { blocked: true, at: Date.now() });
+    return res.json({ ok: true, blocked: true });
+  }));
+  app.post('/api/admin/devices/:hash/unblock', auth, requireAdmin, wrap(async (req, res) => {
+    const hash = String(req.params.hash || '').toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(hash)) return fail(res, 400, 'VALIDATION', 'Invalid device');
+    await query('DELETE FROM blocked_devices WHERE device_hash = $1', [hash]);
+    blockedDeviceCache.set(hash, { blocked: false, at: Date.now() });
+    return res.json({ ok: true, blocked: false });
   }));
 
   app.get('/api/admin/audit-log', auth, requireAdmin, wrap(async (req, res) => {

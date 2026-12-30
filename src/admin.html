@@ -645,6 +645,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5z"/></svg>
         <span class="nav-label">Comments</span>
       </button>
+      <button type="button" data-tab="devices">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/></svg>
+        <span class="nav-label">Devices</span>
+      </button>
       <button type="button" data-tab="audit">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2h9l5 5v15H6z"/><path d="M9 12h7M9 16h7"/></svg>
         <span class="nav-label">Audit log</span>
@@ -979,6 +983,15 @@
       <div id="commentsEmpty" class="empty hidden">No comments found.</div>
       <div class="pager"><button id="commentsPrev" type="button">Previous</button><button id="commentsNext" type="button">Next</button><span class="muted" id="commentsPageInfo"></span></div>
     </div></section>
+    <section id="tab-devices" class="hidden"><div class="card">
+      <div class="toolbar"><input class="grow" id="devicesSearch" type="search" placeholder="Search by username or name">
+      <button id="devicesSearchBtn" class="primary" type="button">Search</button></div>
+      <p class="muted">Block a phone itself — no account can use Rivo on a blocked device. Devices appear after the user opens the updated app.</p>
+      <div class="table-wrap"><table><thead><tr><th>Device</th><th>Accounts</th><th>Last seen</th><th>Status</th><th></th></tr></thead>
+      <tbody id="devicesBody"></tbody></table></div>
+      <div id="devicesEmpty" class="empty hidden">No devices yet. They appear when users open the updated app.</div>
+      <div class="pager"><button id="devicesPrev" type="button">Previous</button><button id="devicesNext" type="button">Next</button><span class="muted" id="devicesPageInfo"></span></div>
+    </div></section>
     <section id="tab-audit" class="hidden"><div class="card">
       <div class="toolbar"><input class="grow" id="auditSearch" type="search" placeholder="Search action, admin or detail">
       <button id="auditSearchBtn" class="primary" type="button">Search</button></div>
@@ -1177,7 +1190,8 @@ var state = {
   music: { offset: 0, loaded: 0, total: null, hasMore: false },
   ads: { offset: 0, loaded: 0, total: null, hasMore: false },
   comments: { q: '', offset: 0, total: 0 },
-  audit: { q: '', offset: 0, total: 0 }
+  audit: { q: '', offset: 0, total: 0 },
+  devices: { q: '', offset: 0, total: 0 }
 };
 /* Monotonic per-list request counters: a slow earlier response must
    never overwrite a newer list/filter/page. */
@@ -1456,6 +1470,7 @@ var PAGE_TITLES = {
   settings: ['Settings', 'Panel theme, blue-tick price, payment numbers and app version.'],
   comments: ['Comments', 'Search and remove comments.'],
   audit: ['Audit log', 'Every admin action, recorded.'],
+  devices: ['Devices', 'Block a phone itself, whatever account it uses.'],
   announce: ['Announcement', 'Send a notification to every user, or one user.']
 };
 function updatePageHead(tab) {
@@ -1472,7 +1487,7 @@ $('tabs').addEventListener('click', function (e) {
   Array.prototype.forEach.call($('tabs').children, function (b) {
     b.classList.toggle('active', b === btn);
   });
-  ['dashboard', 'users', 'posts', 'groups', 'payments', 'reports', 'music', 'ads', 'stickers', 'comments', 'audit', 'settings', 'announce'].forEach(function (name) {
+  ['dashboard', 'users', 'posts', 'groups', 'payments', 'reports', 'music', 'ads', 'stickers', 'comments', 'devices', 'audit', 'settings', 'announce'].forEach(function (name) {
     $('tab-' + name).classList.toggle('hidden', name !== tab);
   });
   updatePageHead(tab);
@@ -1486,6 +1501,7 @@ $('tabs').addEventListener('click', function (e) {
   if (tab === 'ads') loadAds();
   if (tab === 'stickers') loadProfileStickers();
   if (tab === 'comments') loadComments();
+  if (tab === 'devices') loadDevices();
   if (tab === 'audit') loadAudit();
   if (tab === 'settings') loadSettings();
 });
@@ -2257,6 +2273,71 @@ $('commentsBody').addEventListener('click', function (e) {
       return api('DELETE', '/api/admin/comments/' + btn.getAttribute('data-del-comment'))
         .then(function () { toast('Comment deleted'); loadComments(); refreshBadges(); });
     }).catch(function (err) { setRowButtonsDisabled(btn, false); toast(err.message, true); });
+});
+
+/* Devices (device block) */
+function loadDevices() {
+  var st = state.devices;
+  var seq = nextSeq('devices');
+  var path = '/api/admin/devices?limit=' + PAGE + '&offset=' + st.offset
+    + (st.q ? '&q=' + encodeURIComponent(st.q) : '');
+  api('GET', path).then(function (data) {
+    if (!seqCurrent('devices', seq)) return;
+    st.total = data.total;
+    if (pagerStepBack(st, data.devices.length, st.total)) { loadDevices(); return; }
+    $('devicesEmpty').classList.toggle('hidden', data.devices.length > 0);
+    $('devicesBody').innerHTML = data.devices.map(function (d) {
+      var accounts = d.users.map(function (u) {
+        return '@' + esc(u.username) + (u.isAdmin ? ' (admin)' : '');
+      }).join(', ');
+      var hasAdmin = d.users.some(function (u) { return u.isAdmin; });
+      return '<tr><td>' + esc(d.model || 'Unknown device')
+        + '<div class="muted">' + esc(d.platform || '') + (d.lastIp ? ' · ' + esc(d.lastIp) : '') + '</div></td>'
+        + '<td>' + accounts + '</td>'
+        + '<td class="muted">' + esc(new Date(d.lastSeenAt).toLocaleString()) + '</td>'
+        + '<td>' + (d.blocked ? '<b style="color:#f87171">Blocked</b>'
+            + (d.blockReason ? '<div class="muted">' + esc(d.blockReason) + '</div>' : '')
+            : '<span style="color:#4ade80">Allowed</span>') + '</td>'
+        + '<td>' + (d.blocked
+            ? '<button type="button" data-unblock-device="' + esc(d.deviceHash) + '">Unblock</button>'
+            : '<button type="button" data-block-device="' + esc(d.deviceHash) + '" data-has-admin="' + (hasAdmin ? '1' : '') + '">Block device</button>')
+        + '</td></tr>';
+    }).join('');
+    pager('devices', st.total, st.offset);
+  }).catch(function (err) { if (err.status !== 401) toast(err.message, true); });
+}
+$('devicesSearchBtn').addEventListener('click', function () {
+  state.devices.q = $('devicesSearch').value.trim(); state.devices.offset = 0; loadDevices();
+});
+$('devicesSearch').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('devicesSearchBtn').click(); });
+$('devicesPrev').addEventListener('click', function () { state.devices.offset = Math.max(0, state.devices.offset - PAGE); loadDevices(); });
+$('devicesNext').addEventListener('click', function () { state.devices.offset += PAGE; loadDevices(); });
+$('devicesBody').addEventListener('click', function (e) {
+  var blockBtn = e.target.closest('button[data-block-device]');
+  var unblockBtn = e.target.closest('button[data-unblock-device]');
+  if (blockBtn) {
+    var hash = blockBtn.getAttribute('data-block-device');
+    var warn = blockBtn.getAttribute('data-has-admin')
+      ? ' WARNING: an admin account uses this device — blocking it locks that admin out of the app on this phone (admin panel still works).'
+      : '';
+    confirmModal('Block this device?',
+      'No account will be able to use Rivo on this phone.' + warn, 'Block device')
+    .then(function (yes) {
+      if (!yes) return;
+      var reason = window.prompt('Reason (optional):', '') || '';
+      return api('POST', '/api/admin/devices/' + hash + '/block', { reason: reason })
+        .then(function () { toast('Device blocked'); loadDevices(); });
+    }).catch(function (err) { toast(err.message, true); });
+  }
+  if (unblockBtn) {
+    var hash2 = unblockBtn.getAttribute('data-unblock-device');
+    confirmModal('Unblock this device?', 'Accounts can use Rivo on this phone again.', 'Unblock')
+    .then(function (yes) {
+      if (!yes) return;
+      return api('POST', '/api/admin/devices/' + hash2 + '/unblock', {})
+        .then(function () { toast('Device unblocked'); loadDevices(); });
+    }).catch(function (err) { toast(err.message, true); });
+  }
 });
 
 /* Audit log */

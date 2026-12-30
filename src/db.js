@@ -420,6 +420,28 @@ const MIGRATIONS_SQL = `
     );
     CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, created_at DESC);
 
+    -- Device block (0.0.152): one row per (user, device). device_hash
+    -- is SHA-256 of ANDROID_ID (app) or of a web UUID; raw ids never
+    -- stored. blocked_devices blocks the phone itself, any account.
+    CREATE TABLE IF NOT EXISTS user_devices (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      device_hash TEXT NOT NULL,
+      model TEXT NOT NULL DEFAULT '',
+      platform TEXT NOT NULL DEFAULT 'android',
+      last_ip TEXT,
+      first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (user_id, device_hash)
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_devices_hash ON user_devices(device_hash);
+    CREATE INDEX IF NOT EXISTS idx_user_devices_seen ON user_devices(last_seen_at DESC);
+    CREATE TABLE IF NOT EXISTS blocked_devices (
+      device_hash TEXT PRIMARY KEY,
+      reason TEXT NOT NULL DEFAULT '',
+      blocked_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+
     -- Email two-step login codes: same shape as password_resets
     -- (hashed, short expiry, attempt counter), separate table so a
     -- login code can never be used as a password-reset code.
