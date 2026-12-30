@@ -49,6 +49,7 @@ process.env.AUTH_RATE_LIMIT_MAX = '300';
 process.env.FORGOT_RATE_LIMIT_MAX = '50';
 
 const assert = require('assert');
+process.env.API_RATE_LIMIT_MAX = '100000'; // smoke makes >1000 API calls
 const jwt = require('jsonwebtoken');
 const { io: ioClient } = require('socket.io-client');
 const { createApp, googleTokenAudiences, emailConfig, defaultMailer,
@@ -2233,9 +2234,9 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 154, name 0.0.154, apkUrl update redirect)',
-      r.status === 200 && r.data.latestVersionCode === 154
-      && r.data.latestVersionName === '0.0.154'
+    check('app-version defaults (code 155, name 0.0.155, apkUrl update redirect)',
+      r.status === 200 && r.data.latestVersionCode === 155
+      && r.data.latestVersionName === '0.0.155'
       && r.data.apkUrl === 'https://rivo-server-r5sl.onrender.com/api/update.apk'
       && r.data.forceUpdate === false);
     // Device block: record on login, admin list/block, any account
@@ -4757,6 +4758,157 @@ async function main() {
       r = await req('GET', '/api/me/badges', { token: bTok });
       check('group level not in user badge catalog (cannot pin)',
         !r.data.badges.some((b) => b.id.includes('group-level')));
+
+      // 0.0.155 batch: active users, favorites, translation,
+      // shared media/links/files, backup/restore, multi-device.
+      {
+        const pal = await registerVerified({
+          name: 'Pal', username: 'pal155',
+          email: 'pal155@example.com', password: 'pal-password-155',
+        });
+        const palId = pal.data.user.id; const palTok = pal.data.token;
+        // mutual follow so messages are direct
+        await req('POST', `/api/users/${palId}/follow`, { token: bTok });
+        await req('POST', `/api/users/${bId}/follow`, { token: palTok });
+        await req('POST', '/api/presence/heartbeat', { token: palTok });
+        r = await req('GET', '/api/active-users', { token: bTok });
+        check('active users lists online pal',
+          r.status === 200 && r.data.users.some((u) => u.id === palId && u.online));
+        check('active users excludes self',
+          !r.data.users.some((u) => u.id === bId));
+        r = await req('POST', `/api/me/favorite-contacts/${palId}`, { token: bTok });
+        check('favorite contact add', r.status === 200 && r.data.isFavorite === true);
+        r = await req('GET', '/api/me/favorite-contacts', { token: bTok });
+        check('favorite contacts list', r.data.favorites.some((u) => u.id === palId));
+        r = await req('POST', '/api/messages', { token: palTok,
+          body: { recipientId: bId, text: 'hello friend https://example.com/page' } });
+        const msgId = r.data.message.id;
+        check('pal message sent', r.status === 201);
+        r = await req('GET', '/api/conversations', { token: bTok });
+        check('conversation marked favorite',
+          r.data.conversations.some((c) => c.partner.id === palId && c.isFavorite));
+        r = await req('POST', '/api/messages/translate', { token: bTok,
+          body: { messageId: msgId, targetLang: 'bn' } });
+        check('translate message via AI', r.status === 200
+          && typeof r.data.translatedText === 'string' && r.data.translatedText.length > 0
+          && r.data.targetLang === 'bn');
+        r = await req('POST', '/api/messages/translate', { token: bTok,
+          body: { messageId: msgId, targetLang: 'bn' } });
+        check('translate cached second time', r.status === 200 && r.data.cached === true);
+        const outsider = await registerVerified({
+          name: 'Out', username: 'out155',
+          email: 'out155@example.com', password: 'out-password-155',
+        });
+        r = await req('POST', '/api/messages/translate', { token: outsider.data.token,
+          body: { messageId: msgId, targetLang: 'bn' } });
+        check('translate forbidden for non-participant', r.status === 404);
+        r = await req('POST', '/api/messages', { token: palTok,
+          body: { recipientId: bId, text: 'photo', attachmentUrl: 'data:image/png;base64,iVBORw0KGgo=',
+            attachmentName: 'pic.png', attachmentType: 'image/png' } });
+        check('attachment message sent', r.status === 201);
+        r = await req('POST', '/api/messages', { token: palTok,
+          body: { recipientId: bId, text: 'doc', attachmentUrl: 'data:application/pdf;base64,JVBERi0=',
+            attachmentName: 'doc.pdf', attachmentType: 'application/pdf' } });
+        r = await req('GET', `/api/conversations/${palId}/shared`, { token: bTok });
+        check('shared media has photo', r.status === 200
+          && r.data.media.some((m) => m.name === 'pic.png'));
+        check('shared links has url', r.data.links.some((m) => m.url.includes('example.com/page')));
+        check('shared files has pdf with size', r.data.files.some((m) => m.name === 'doc.pdf' && m.sizeBytes > 0));
+        r = await req('GET', '/api/me/backup', { token: bTok });
+        check('backup export has profile/messages/favorites, no password',
+          r.status === 200 && r.data.backupVersion === 1
+          && r.data.favoriteContacts.some((f) => f.id === palId)
+          && r.data.messages.length > 0
+          && !JSON.stringify(r.data).includes('password_hash'));
+        r = await req('DELETE', `/api/me/favorite-contacts/${palId}`, { token: bTok });
+        check('favorite contact remove', r.status === 200 && r.data.isFavorite === false);
+        r = await req('POST', '/api/me/backup/restore', { token: bTok,
+          body: { favoriteContacts: [{ id: palId }] } });
+        check('backup restore favorites', r.status === 200 && r.data.favoritesRestored === 1);
+        // multi-device: second login session coexists, logout other works
+        r = await req('POST', '/api/auth/login', {
+          body: { email: 'pal155@example.com', password: 'pal-password-155' } });
+        const palTok2 = r.data.token;
+        check('second device login ok', r.status === 200 && Boolean(palTok2));
+        r = await req('GET', '/api/me/sessions', { token: palTok2 });
+        check('multi-device sessions listed', r.status === 200 && r.data.sessions.length >= 2
+          && r.data.sessions.some((x) => x.current));
+        r = await req('POST', '/api/me/sessions/logout-others', { token: palTok2 });
+        check('logout other devices', r.status === 200 && r.data.revokedCount >= 1);
+        r = await req('GET', '/api/me', { token: palTok });
+        check('old device session revoked', r.status === 401);
+        r = await req('GET', '/api/me', { token: palTok2 });
+        check('current device still works', r.status === 200);
+        // group shared links + member-only
+        r = await req('POST', '/api/groups', { token: bTok,
+          body: { name: 'Shared155', memberIds: [palId] } });
+        const gid155 = r.data.group.id;
+        await req('POST', `/api/groups/${gid155}/messages`, { token: bTok,
+          body: { text: 'see https://example.org/group' } });
+        r = await req('GET', `/api/groups/${gid155}/shared`, { token: palTok2 });
+        check('group shared links', r.status === 200
+          && r.data.links.some((m) => m.url.includes('example.org/group')));
+        r = await req('GET', `/api/groups/${gid155}/shared`, { token: outsider.data.token });
+        check('group shared member-only', r.status === 403);
+        // 155b: privacy / chat settings / marks / group+ / text story
+        r = await req('PATCH', '/api/me/privacy', { token: palTok2,
+          body: { hideLastSeen: true, readReceipts: false } });
+        check('privacy patch', r.status === 200 && r.data.hideLastSeen === true);
+        r = await req('GET', '/api/active-users', { token: bTok });
+        check('hidden last-seen user not in active list',
+          !r.data.users.some((u) => u.id === palId));
+        await req('PATCH', '/api/me/privacy', { token: palTok2,
+          body: { hideLastSeen: false, readReceipts: true } });
+        r = await req('PUT', `/api/conversations/${palId}/settings`, { token: bTok,
+          body: { pinned: true, archived: false, markedUnread: true,
+            disappearingHours: 24, wallpaper: 'green' } });
+        check('chat settings save', r.status === 200
+          && r.data.chatSettings.pinned === true
+          && r.data.chatSettings.disappearingHours === 24);
+        r = await req('GET', '/api/conversations', { token: bTok });
+        check('conversation carries chat settings',
+          r.data.conversations.some((c) => c.partner.id === palId
+            && c.chatSettings && c.chatSettings.pinned));
+        r = await req('POST', '/api/messages', { token: bTok,
+          body: { recipientId: palId, text: 'disappear soon' } });
+        check('disappearing message has expiry', r.status === 201
+          && Boolean(r.data.message.expiresAt));
+        const dispId = r.data.message.id;
+        r = await req('POST', `/api/messages/item/${dispId}/mark`, { token: bTok,
+          body: { mark: 'star' } });
+        check('star message', r.status === 200 && r.data.active === true);
+        r = await req('GET', '/api/me/starred', { token: bTok });
+        check('starred list', r.data.starred.some((m) => m.id === dispId));
+        r = await req('POST', `/api/messages/item/${dispId}/mark`, { token: bTok,
+          body: { mark: 'pin' } });
+        check('pin message', r.status === 200 && r.data.active === true);
+        r = await req('GET', `/api/messages/${bId}`, { token: palTok2 });
+        check('delivered status set after recipient fetch',
+          r.data.messages.some((m) => m.id === dispId && m.deliveredAt));
+        r = await req('PATCH', `/api/groups/${gid155}/settings`, { token: bTok,
+          body: { description: 'Test group', onlyAdminsAdd: true } });
+        check('group settings + invite code', r.status === 200
+          && r.data.description === 'Test group' && Boolean(r.data.inviteCode));
+        const inviteCode = r.data.inviteCode;
+        r = await req('POST', `/api/groups/${gid155}/admins`, { token: bTok,
+          body: { userId: palId, admin: true } });
+        check('make group admin', r.status === 200 && r.data.isAdmin === true);
+        r = await req('POST', `/api/groups/join/${inviteCode}`,
+          { token: outsider.data.token });
+        check('join group by invite link', r.status === 200 && r.data.groupId === gid155);
+        r = await req('POST', '/api/stories/text', { token: bTok,
+          body: { text: 'Hello story', bgColor: '#9333ea', privacy: 'public' } });
+        check('text story created', r.status === 201
+          && r.data.story.storyText === 'Hello story');
+        const storyId155 = r.data.story.id;
+        r = await req('POST', `/api/stories/${storyId155}/view`, { token: palTok2 });
+        check('story view recorded', r.status === 200);
+        r = await req('GET', `/api/stories/${storyId155}/viewers`, { token: bTok });
+        check('story viewer list owner', r.status === 200
+          && r.data.viewers.some((u) => u.id === palId));
+        r = await req('GET', `/api/stories/${storyId155}/viewers`, { token: palTok2 });
+        check('story viewers owner-only', r.status === 403);
+      }
     }
 
     console.log(`\n[smoke] ALL ${passed} CHECKS PASSED`);
