@@ -186,8 +186,8 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 171,
-  latestVersionName: '0.01.170',
+  latestVersionCode: 172,
+  latestVersionName: '0.01.171',
   // Own redirect endpoint: resolves whichever release asset name was
   // actually uploaded (rivo.apk or rivo-<version>.apk), so an asset
   // naming mismatch can never break in-app update downloads again.
@@ -374,7 +374,7 @@ function badgeVisibilityOf(row) {
   try {
     const parsed = typeof row.hidden_badges === 'string'
       ? JSON.parse(row.hidden_badges || '[]') : row.hidden_badges;
-    if (Array.isArray(parsed)) hidden = parsed.filter((id) => BADGE_BY_ID[id]);
+    if (Array.isArray(parsed)) hidden = parsed.filter((id) => typeof id === 'string' && /^[a-z0-9-]{1,60}$/.test(id));
   } catch { hidden = []; }
   return { showBadges: row.show_badges !== false, hiddenBadges: hidden };
 }
@@ -399,7 +399,7 @@ function publicUser(row, { includeEmail = false } = {}) {
     isAi: Boolean(row.is_ai),
     aiRole: row.is_ai && row.ai_key && AI_BY_KEY[row.ai_key] ? AI_BY_KEY[row.ai_key].role : null,
     isPrivate: Boolean(row.is_private),
-    selectedBadge: selectedBadgeShape(row.selected_badge),
+    selectedBadge: (row.show_badges === false || badgeVisibilityOf(row).hiddenBadges.includes(row.selected_badge)) ? null : selectedBadgeShape(row.selected_badge),
     createdAt: row.created_at,
   };
   if (includeEmail) {
@@ -4990,10 +4990,19 @@ function messagePreview(text, extra = {}) {
     let hidden = cur.hiddenBadges;
     if (req.body.hiddenBadges !== undefined) {
       if (!Array.isArray(req.body.hiddenBadges)
-        || req.body.hiddenBadges.some((id) => !BADGE_BY_ID[String(id)])) {
+        || req.body.hiddenBadges.some((id) => !/^[a-z0-9-]{1,60}$/.test(String(id)))) {
         return fail(res, 400, 'VALIDATION', 'hiddenBadges must be badge ids');
       }
       hidden = [...new Set(req.body.hiddenBadges.map(String))];
+      const unknown = hidden.filter((id) => !BADGE_BY_ID[id]);
+      if (unknown.length) {
+        const { rows: cb } = await query(
+          'SELECT id FROM custom_badges WHERE id = ANY($1)', [unknown]).catch(() => ({ rows: [] }));
+        const okIds = new Set(cb.map((r) => r.id));
+        if (unknown.some((id) => !okIds.has(id))) {
+          return fail(res, 400, 'VALIDATION', 'hiddenBadges must be badge ids');
+        }
+      }
     }
     const clearPin = !showBadges || hidden.includes(me.selected_badge);
     const clearSticker = me.name_sticker
