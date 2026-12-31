@@ -1870,7 +1870,7 @@ const WEB_CSS = `
 
 `;
 
-function webPage({ title, description, canonicalPath, ogImage, body, bodyClass }) {
+function webPage({ title, description, canonicalPath, ogImage, body, bodyClass, keywords, jsonLd, ogType }) {
   const canonical = `${SITE_URL}${canonicalPath || '/'}`;
   // data-theme="dark" is the default; /site.js (same-origin, so the
   // web CSP scriptSrc 'self' allows it with no inline script) loads
@@ -1881,17 +1881,29 @@ function webPage({ title, description, canonicalPath, ogImage, body, bodyClass }
     + '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
     + `<title>${escapeHtml(title)}</title>\n`
     + `<meta name="description" content="${escapeHtml(description)}">\n`
+    + `<meta name="keywords" content="${escapeHtml(keywords || 'Rivo, Rivo app, social app, reels, stories, chat, video call')}">\n`
+    + '<meta name="author" content="Rivo">\n'
+    + '<meta name="robots" content="index, follow, max-image-preview:large">\n'
     + `<link rel="canonical" href="${escapeHtml(canonical)}">\n`
     + '<link rel="icon" type="image/png" href="/favicon.png?v=4">\n'
+    + '<link rel="apple-touch-icon" href="/logo.png?v=4">\n'
+    + '<link rel="manifest" href="/manifest.webmanifest">\n'
     + '<link rel="preload" href="/fonts/Inter-ExtraBold.woff2" as="font" type="font/woff2" crossorigin>\n'
     + '<link rel="preload" href="/fonts/Inter-Bold.woff2" as="font" type="font/woff2" crossorigin>\n'
     + '<meta name="theme-color" content="#04120a">\n'
     + `<meta property="og:title" content="${escapeHtml(title)}">\n`
     + `<meta property="og:description" content="${escapeHtml(description)}">\n`
-    + '<meta property="og:type" content="website">\n'
+    + `<meta property="og:type" content="${escapeHtml(ogType || 'website')}">\n`
+    + '<meta property="og:site_name" content="Rivo">\n'
+    + '<meta property="og:locale" content="en_US">\n'
     + `<meta property="og:url" content="${escapeHtml(canonical)}">\n`
     + `<meta property="og:image" content="${escapeHtml(ogImage || `${SITE_URL}/logo.png?v=4`)}">\n`
+    + '<meta property="og:image:alt" content="Rivo ghost logo">\n'
     + '<meta name="twitter:card" content="summary_large_image">\n'
+    + `<meta name="twitter:title" content="${escapeHtml(title)}">\n`
+    + `<meta name="twitter:description" content="${escapeHtml(description)}">\n`
+    + `<meta name="twitter:image" content="${escapeHtml(ogImage || `${SITE_URL}/logo.png?v=4`)}">\n`
+    + (jsonLd ? `<script type="application/ld+json">${JSON.stringify(jsonLd).replace(/</g, '\\u003c')}</script>\n` : '')
     + '<script src="/site.js?v=2"></script>\n'
     + `<style>${WEB_CSS}</style>\n</head>\n<body${bodyClass ? ` class="${escapeHtml(bodyClass)}"` : ''}>\n${body}\n`
     + '</body>\n</html>';
@@ -1996,7 +2008,7 @@ function landingPage(settings) {
     + '<div class="giant-wrap" aria-hidden="true"><span class="giant-rivo">RIVO'
     + '<span class="giant-fill">RIVO</span></span></div>'
     + '<div class="ghost-scroll"><img class="logo ghost-float" src="/logo.png?v=4" alt="Rivo ghost logo"></div>'
-    + '<h1>Your people. Your posts.<br><span class="green-word">Your Rivo.</span></h1>'
+    + '<h1>Rivo — Your people. Your posts.<br><span class="green-word">Your Rivo.</span></h1>'
     + '<p class="lead">Rivo is a social app for sharing photos, reels and stories, '
     + 'chatting with friends, and calling them by voice or video — all in one place.</p>'
     + `<div class="cta-row">${downloadButton(settings)}`
@@ -2150,9 +2162,19 @@ function landingPage(settings) {
     + '</div></section></div>'
     + webFooter() + '</div>';
   return webPage({
-    title: 'Rivo — posts, reels, chat and calls',
-    description: 'Rivo is a social app for photos, reels, stories, group chat and voice/video calls, with an optional blue tick.',
+    title: 'Rivo App — Posts, Reels, Chat & Video Calls | Download Rivo',
+    description: 'Rivo is a free social app for Android: share posts, reels and stories, chat with friends in groups, and make voice and video calls. Download Rivo today.',
+    keywords: 'Rivo, Rivo app, download Rivo, Rivo social app, reels app, chat app, video call app, Android social app',
     canonicalPath: '/',
+    jsonLd: [
+      { '@context': 'https://schema.org', '@type': 'WebSite', name: 'Rivo', alternateName: 'Rivo App', url: `${SITE_URL}/` },
+      { '@context': 'https://schema.org', '@type': 'SoftwareApplication', name: 'Rivo', operatingSystem: 'Android',
+        applicationCategory: 'SocialNetworkingApplication', url: `${SITE_URL}/download`,
+        downloadUrl: settings.apkUrl || `${SITE_URL}/download`, image: `${SITE_URL}/logo.png`,
+        description: 'Rivo is a free social app for posts, reels, stories, group chat and voice/video calls.',
+        offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' } },
+      { '@context': 'https://schema.org', '@type': 'Organization', name: 'Rivo', url: `${SITE_URL}/`, logo: `${SITE_URL}/logo.png` },
+    ],
     body,
     bodyClass: 'landing',
   });
@@ -2175,9 +2197,15 @@ function downloadPage(settings) {
     + '</div></div></div>'
     + webFooter();
   return webPage({
-    title: 'Download Rivo for Android',
-    description: 'Download the Rivo Android app: posts, reels, stories, chat and calls.',
+    title: 'Download Rivo App for Android — Free APK',
+    description: 'Download the free Rivo Android app: posts, reels, stories, group chat and voice/video calls. Get the latest Rivo APK here.',
+    keywords: 'download Rivo, Rivo APK, Rivo app download, Rivo Android',
     canonicalPath: '/download',
+    jsonLd: { '@context': 'https://schema.org', '@type': 'SoftwareApplication', name: 'Rivo',
+      operatingSystem: 'Android', applicationCategory: 'SocialNetworkingApplication',
+      url: `${SITE_URL}/download`, downloadUrl: settings.apkUrl || `${SITE_URL}/download`,
+      softwareVersion: settings.latestVersionName,
+      offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' } },
     body,
   });
 }
@@ -4549,15 +4577,26 @@ async function createApp(options = {}) {
     return res.send(SITE_JS);
   });
 
+  app.get('/manifest.webmanifest', (req, res) => {
+    res.type('application/manifest+json').send(JSON.stringify({
+      name: 'Rivo', short_name: 'Rivo',
+      description: 'Posts, reels, stories, chat and calls with your people.',
+      start_url: '/', scope: '/', display: 'standalone',
+      background_color: '#04120a', theme_color: '#04120a',
+      icons: [{ src: '/logo.png', sizes: '512x512', type: 'image/png', purpose: 'any' }],
+    }));
+  });
   app.get('/robots.txt', (req, res) => {
     res.type('text/plain').send(
-      'User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\n'
+      'User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\nDisallow: /copy-code\n'
       + `Sitemap: ${SITE_URL}/sitemap.xml\n`
     );
   });
   app.get('/sitemap.xml', (req, res) => {
-    const urls = ['/', '/download', '/privacy']
-      .map((p) => `  <url><loc>${SITE_URL}${p}</loc></url>`)
+    const today = new Date().toISOString().slice(0, 10);
+    const urls = [['/', '1.0', 'daily'], ['/download', '0.9', 'weekly'], ['/privacy', '0.5', 'monthly']]
+      .map(([p, pr, cf]) => `  <url><loc>${SITE_URL}${p}</loc><lastmod>${today}</lastmod>`
+        + `<changefreq>${cf}</changefreq><priority>${pr}</priority></url>`)
       .join('\n');
     res.type('application/xml').send(
       '<?xml version="1.0" encoding="UTF-8"?>\n'
