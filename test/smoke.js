@@ -2234,11 +2234,18 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 164, name 0.01.163, apkUrl update redirect)',
-      r.status === 200 && r.data.latestVersionCode === 164
-      && r.data.latestVersionName === '0.01.163'
+    check('app-version defaults (code 165, name 0.01.164, apkUrl update redirect)',
+      r.status === 200 && r.data.latestVersionCode === 165
+      && r.data.latestVersionName === '0.01.164'
       && r.data.apkUrl === 'https://rivo-server-r5sl.onrender.com/api/update.apk'
       && r.data.forceUpdate === false);
+    {
+      const coinRes = await fetch(base + '/coin.png');
+      const coinBuf = Buffer.from(await coinRes.arrayBuffer());
+      check('coin icon served as PNG', coinRes.status === 200
+        && (coinRes.headers.get('content-type') || '').includes('image/png')
+        && coinBuf.length > 1000 && coinBuf[0] === 0x89 && coinBuf[1] === 0x50);
+    }
     // Device block: record on login, admin list/block, any account
     // on that device refused, health open, unblock restores.
     {
