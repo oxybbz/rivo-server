@@ -2322,9 +2322,9 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 171, name 0.01.170, apkUrl update redirect)',
-      r.status === 200 && r.data.latestVersionCode === 171
-      && r.data.latestVersionName === '0.01.170'
+    check('app-version defaults (code 172, name 0.01.171, apkUrl update redirect)',
+      r.status === 200 && r.data.latestVersionCode === 172
+      && r.data.latestVersionName === '0.01.171'
       && r.data.apkUrl === 'https://rivo-server-r5sl.onrender.com/api/update.apk'
       && r.data.forceUpdate === false);
     {
@@ -4664,6 +4664,30 @@ async function main() {
       check('svg badge served colorful', svgRes.status === 200 && svgText.includes('linearGradient'));
       r = await req('POST', '/api/me/selected-badge', { token: bTok, body: { badgeId: null } });
       check('unpin badge', r.status === 200 && r.data.user.selectedBadge === null);
+      // Per-badge hide: pin again, hide it -> pin cleared, others cannot
+      // see it, owner + admin still can; unhide restores.
+      await req('POST', '/api/me/selected-badge', { token: bTok, body: { badgeId: 'first-post' } });
+      r = await req('PATCH', '/api/me/badge-visibility', { token: bTok, body: { hiddenBadges: ['first-post'] } });
+      check('171 hide one badge clears pin', r.status === 200
+        && r.data.hiddenBadges.includes('first-post') && r.data.user.selectedBadge === null);
+      r = await req('GET', `/api/users/${bId}/badges`, { token: aiUser.token });
+      check('171 hidden badge invisible to others', r.status === 200
+        && !r.data.badges.some((b) => b.id === 'first-post') && r.data.selectedBadge === null);
+      r = await req('GET', `/api/users/${bId}/badges`, { token: boss.token });
+      check('171 admin still sees hidden badge', r.status === 200
+        && r.data.badges.some((b) => b.id === 'first-post' && b.hidden === true));
+      r = await req('GET', '/api/me/badges', { token: bTok });
+      check('171 owner sees own hidden badge flagged', r.status === 200
+        && r.data.badges.some((b) => b.id === 'first-post' && b.hidden === true && b.status === 'claimed'));
+      r = await req('POST', '/api/me/selected-badge', { token: bTok, body: { badgeId: 'first-post' } });
+      check('171 pin hidden badge 403', r.status === 403);
+      r = await req('PATCH', '/api/me/badge-visibility', { token: bTok, body: { hiddenBadges: ['no-such-badge'] } });
+      check('171 hide unknown badge 400', r.status === 400);
+      r = await req('PATCH', '/api/me/badge-visibility', { token: bTok, body: { hiddenBadges: [] } });
+      check('171 unhide badge', r.status === 200 && r.data.hiddenBadges.length === 0);
+      r = await req('GET', `/api/users/${bId}/badges`, { token: aiUser.token });
+      check('171 unhidden badge visible again',
+        r.data.badges.some((b) => b.id === 'first-post'));
 
       // Premium name sticker: locked for non-premium, admin grant unlocks
       r = await req('GET', '/api/me/premium-stickers', { token: bTok });
