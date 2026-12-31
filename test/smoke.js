@@ -2322,9 +2322,9 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 170, name 0.01.169, apkUrl update redirect)',
-      r.status === 200 && r.data.latestVersionCode === 170
-      && r.data.latestVersionName === '0.01.169'
+    check('app-version defaults (code 171, name 0.01.170, apkUrl update redirect)',
+      r.status === 200 && r.data.latestVersionCode === 171
+      && r.data.latestVersionName === '0.01.170'
       && r.data.apkUrl === 'https://rivo-server-r5sl.onrender.com/api/update.apk'
       && r.data.forceUpdate === false);
     {
@@ -2390,6 +2390,9 @@ async function main() {
         && html.includes("show('profile')") && html.includes("show('chatlist')")
         && html.includes("show(\\'shop\\')") && html.includes("show('settings')")
         && html.includes('panel.ontouchmove') && html.includes('sideMenuUser'));
+      check('170 reels poster fade + muted autoplay retry',
+        html.includes('.reelCard.vidReady>.reelPoster') && html.includes('always start muted')
+        && html.includes('vid.addEventListener("canplay",tryPlay') && html.includes('content-visibility:visible'));
       check('166 follow-back labels + unfollow confirm in app HTML',
         html.includes('followBack:"Follow back"') && html.includes('friends:"Friends"')
         && html.includes('function followLabel(') && html.includes('data-follows-me=')
