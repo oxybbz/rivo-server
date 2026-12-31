@@ -2661,6 +2661,22 @@ async function main() {
     check('sitemap lists public pages',
       raw.status === 200 && pageHtml.includes('/privacy')
       && pageHtml.includes('/download'));
+    check('sitemap has lastmod/priority', pageHtml.includes('<lastmod>') && pageHtml.includes('<priority>1.0</priority>'));
+    raw = await fetch(`${base}/`);
+    pageHtml = await raw.text();
+    check('SEO homepage title/description/keywords/canonical/OG/Twitter/JSON-LD/manifest',
+      pageHtml.includes('<title>Rivo App') && pageHtml.includes('name="keywords"')
+      && pageHtml.includes('rel="canonical"') && pageHtml.includes('og:site_name')
+      && pageHtml.includes('twitter:title') && pageHtml.includes('application/ld+json')
+      && pageHtml.includes('SoftwareApplication') && pageHtml.includes('manifest.webmanifest')
+      && pageHtml.includes('<h1>Rivo'));
+    raw = await fetch(`${base}/manifest.webmanifest`);
+    pageHtml = await raw.text();
+    check('manifest serves Rivo name/icons', raw.status === 200 && pageHtml.includes('"short_name":"Rivo"'));
+    raw = await fetch(`${base}/download?page=1`);
+    pageHtml = await raw.text();
+    check('SEO download page meta/JSON-LD', pageHtml.includes('<title>Download Rivo App')
+      && pageHtml.includes('SoftwareApplication'));
     raw = await fetch(`${base}/logo.png`);
     await raw.arrayBuffer();
     check('/logo.png serves PNG or honest 404 until logo deployed',
