@@ -2322,9 +2322,9 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 169, name 0.01.168, apkUrl update redirect)',
-      r.status === 200 && r.data.latestVersionCode === 169
-      && r.data.latestVersionName === '0.01.168'
+    check('app-version defaults (code 170, name 0.01.169, apkUrl update redirect)',
+      r.status === 200 && r.data.latestVersionCode === 170
+      && r.data.latestVersionName === '0.01.169'
       && r.data.apkUrl === 'https://rivo-server-r5sl.onrender.com/api/update.apk'
       && r.data.forceUpdate === false);
     {
@@ -2383,6 +2383,13 @@ async function main() {
         html.includes('splashShared') && html.includes('splash-stagger')
         && html.includes('#homeHeader .headerIcon') && html.includes('#screen-auth .logoMark')
         && html.includes('sp.addEventListener("click",finish)'));
+      check('169 side menu floating panel nav backdrop swipe',
+        html.includes('id="sideMenuBack"') && html.includes('id="sideMenu"')
+        && html.includes('function openMenu()') && html.includes('function closeSideMenu()')
+        && html.includes('#sideMenu{position:absolute') && html.includes('border-radius:30px')
+        && html.includes("show('profile')") && html.includes("show('chatlist')")
+        && html.includes("show(\\'shop\\')") && html.includes("show('settings')")
+        && html.includes('panel.ontouchmove') && html.includes('sideMenuUser'));
       check('166 follow-back labels + unfollow confirm in app HTML',
         html.includes('followBack:"Follow back"') && html.includes('friends:"Friends"')
         && html.includes('function followLabel(') && html.includes('data-follows-me=')
