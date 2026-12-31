@@ -923,6 +923,21 @@ async function main() {
     const daveStatuses = r.data.calls.map((c) => c.status);
     check('dave call history has missed + busy',
       daveStatuses.includes('missed') && daveStatuses.includes('busy'));
+    // 0.01.167 call event cards in DM thread
+    r = await req('GET', `/api/messages/${bob.user.id}`, { token: alice.token });
+    const callEvts = (r.data.messages || []).filter((m) => m.callEvent);
+    check('answered video call event card in thread (duration recorded)',
+      callEvts.some((m) => m.callEvent.kind === 'video' && m.callEvent.status === 'answered'
+        && m.callEvent.callerId === alice.user.id && typeof m.callEvent.durationSec === 'number'));
+    check('declined voice call event card in thread',
+      callEvts.some((m) => m.callEvent.kind === 'voice' && m.callEvent.status === 'declined'
+        && m.callEvent.callerId === bob.user.id));
+    r = await req('GET', `/api/messages/${dave.user.id}`, { token: alice.token });
+    check('missed (offline) call event card in thread',
+      (r.data.messages || []).some((m) => m.callEvent && m.callEvent.status === 'missed'));
+    r = await req('GET', '/api/calls', { token: alice.token });
+    check('call history carries durationSec + answeredAt',
+      r.data.calls.some((c) => c.status === 'ended' && c.durationSec !== null && c.answeredAt));
 
     // Disconnect mid-call: Alice -> Bob, Bob accepts, Bob's socket drops
     const incoming3Promise = waitEvent(bobSocket, 'call:incoming');
@@ -965,13 +980,18 @@ async function main() {
 
     // Conversations, history, unread, mark read
     r = await req('GET', '/api/conversations', { token: bob.token });
-    check('bob conversations list', r.data.conversations.length === 1
+    check('bob conversations list (alice unread 1 + dave call-card thread)',
+      r.data.conversations.length === 2
       && r.data.conversations[0].partner.username === 'alice'
-      && r.data.conversations[0].unreadCount === 1);
+      && r.data.conversations[0].unreadCount === 1
+      && r.data.conversations.some((c) => c.partner.username === 'dave'
+        && c.lastMessage.callEvent && c.lastMessage.callEvent.status === 'declined'));
     r = await req('GET', '/api/messages/unread-count', { token: bob.token });
     check('bob unread count 1', r.data.unreadCount === 1);
     r = await req('GET', `/api/messages/${alice.user.id}`, { token: bob.token });
-    check('message history has 2 messages', r.data.messages.length === 2);
+    check('message history has 2 text messages + call cards',
+      r.data.messages.filter((m) => !m.callEvent).length === 2
+      && r.data.messages.some((m) => m.callEvent));
     r = await req('GET', '/api/messages/unread-count', { token: bob.token });
     check('history read marks messages read', r.data.unreadCount === 0);
 
@@ -1141,6 +1161,30 @@ async function main() {
     check('unread-count includes group unread (hank = 1)', r.data.unreadCount === 1);
     r = await req('GET', '/api/messages/unread-count', { token: gina.token });
     check('sender unread-count 0', r.data.unreadCount === 0);
+    // 0.01.167: group gallery attachment (data URL + media path)
+    const galPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+    r = await req('POST', `/api/groups/${groupId}/messages`, {
+      token: gina.token,
+      body: { attachmentUrl: galPng, attachmentName: 'photo-1.png', attachmentType: 'image/png' },
+    });
+    check('167 group attachment message 201 with fields',
+      r.status === 201 && r.data.message.attachmentUrl === galPng
+      && r.data.message.attachmentName === 'photo-1.png'
+      && r.data.message.attachmentType === 'image/png');
+    r = await req('POST', `/api/groups/${groupId}/messages`, {
+      token: gina.token,
+      body: { attachmentUrl: '/api/media/42?t=abc123', attachmentName: 'video-1.mp4', attachmentType: 'video/mp4' },
+    });
+    check('167 group media-path video attachment accepted',
+      r.status === 201 && r.data.message.attachmentUrl === '/api/media/42?t=abc123');
+    r = await req('POST', `/api/groups/${groupId}/messages`, {
+      token: gina.token, body: { attachmentUrl: 'https://evil.example/x.png' },
+    });
+    check('167 group attachment rejects external URL', r.status === 400);
+    r = await req('GET', `/api/groups/${groupId}/messages`, { token: hank.token });
+    check('167 group messages list carries attachments',
+      r.status === 200 && r.data.messages.some((m) => m.attachmentName === 'photo-1.png')
+      && r.data.messages.some((m) => m.attachmentType === 'video/mp4'));
 
     // Iris sends via socket; Hank receives it
     const hankGroupMsg2 = waitEvent(groupSockets.hank, 'group:message:new');
@@ -1152,8 +1196,10 @@ async function main() {
     // Hank reads history: 2 messages ascending, unread cleared
     r = await req('GET', `/api/groups/${groupId}/messages`, { token: hank.token });
     check('group history latest ascending + group shape',
-      r.status === 200 && r.data.messages.length === 2
-      && r.data.messages[0].text === 'Hello group!' && r.data.messages[1].text === 'Hi from Iris'
+      r.status === 200 && r.data.messages.length === 4
+      && r.data.messages[0].text === 'Hello group!'
+      && r.data.messages[1].attachmentName === 'photo-1.png'
+      && r.data.messages[3].text === 'Hi from Iris'
       && r.data.group.id === groupId && r.data.group.memberCount === 3
       && r.data.group.members.length === 3);
     r = await req('GET', '/api/messages/unread-count', { token: hank.token });
@@ -1194,8 +1240,8 @@ async function main() {
     });
     check('add nonexistent member rejected 400', r.status === 400);
     r = await req('GET', `/api/groups/${groupId}/messages`, { token: jack.token });
-    check('added member can read history (3 messages)',
-      r.status === 200 && r.data.messages.length === 3);
+    check('added member can read history (5 messages)',
+      r.status === 200 && r.data.messages.length === 5);
     await new Promise((resolve) => setTimeout(resolve, 15));
     await req('POST', `/api/groups/${groupId}/messages`, { token: hank.token, body: { text: 'Welcome Jack' } });
     r = await req('GET', '/api/messages/unread-count', { token: jack.token });
@@ -1552,8 +1598,8 @@ async function main() {
     const stats = r.data.stats;
     check('env admin can read stats with correct counts',
       r.status === 200 && stats.users === 14 && stats.posts === 7 && stats.reels === 6
-      && stats.groups === 1 && stats.messages === 2 && stats.groupMessages === 8
-      && stats.totalMessages === 10 && stats.activeStories === 2
+      && stats.groups === 1 && stats.messages === 9 && stats.groupMessages === 10
+      && stats.totalMessages === 19 && stats.activeStories === 2
       && stats.mediaFiles === 2 && stats.mediaBytes >= videoBuffer.length
       && stats.admins === 1 && stats.bannedUsers === 0
       && stats.newUsers7d === 14 && stats.newUsersToday >= 3);
@@ -1788,7 +1834,7 @@ async function main() {
     check('admin groups list with creator/member/message counts',
       r.status === 200 && r.data.total === 1 && r.data.groups[0].id === groupId
       && r.data.groups[0].creator.username === 'gina'
-      && r.data.groups[0].memberCount === 3 && r.data.groups[0].messageCount === 8);
+      && r.data.groups[0].memberCount === 3 && r.data.groups[0].messageCount === 10);
     r = await req('POST', '/api/groups', {
       token: plain.token, body: { name: 'Disposable Group', memberIds: [victim.user.id] },
     });
@@ -2276,9 +2322,9 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 167, name 0.01.166, apkUrl update redirect)',
-      r.status === 200 && r.data.latestVersionCode === 167
-      && r.data.latestVersionName === '0.01.166'
+    check('app-version defaults (code 168, name 0.01.167, apkUrl update redirect)',
+      r.status === 200 && r.data.latestVersionCode === 168
+      && r.data.latestVersionName === '0.01.167'
       && r.data.apkUrl === 'https://rivo-server-r5sl.onrender.com/api/update.apk'
       && r.data.forceUpdate === false);
     {
@@ -2308,6 +2354,31 @@ async function main() {
         && html.includes('data-save="'));
       check('165 bottom-nav decoration centered at full size',
         html.includes('#bottomNav .avDeco{inset:-24%;width:148%;height:148%}'));
+      check('167 composer expands typing, mic hides, pencil removed',
+        html.includes('setComposerTyping(true)') && html.includes('setComposerTyping(false)')
+        && html.includes('.chatInputBar.typing #chatMicBtn')
+        && !html.includes('id="chatDictateBtn"'));
+      check('167 plus opens in-app gallery sheet multi-select send',
+        html.includes('id="chatAttachBtn" onclick="openChatGallery()"')
+        && html.includes('function openChatGallery()') && html.includes('chatGalTile')
+        && html.includes('function sendChatGallery()') && html.includes('chatGalSel')
+        && html.includes('shrinkImageDataUrl') && html.includes('"/api/media"'));
+      check('167 gallery sheet keeps file/location/contact options',
+        html.includes("document.getElementById('chatFile').click()")
+        && html.includes('shareLocation()') && html.includes('shareContactCard()'));
+      check('167 chat header no search button, search inside info sheet',
+        !html.includes('aria-label="Search in chat"')
+        && (html.match(/Search in conversation/g) || []).length >= 2);
+      check('167 name ellipsis with fixed badges (reels + rows)',
+        html.includes('class="nmWrap"') && html.includes('class="nmTxt"')
+        && html.includes('class="nmBadges"') && html.includes('reelAuthorRow')
+        && html.includes('.reelFollow{flex:0 0 auto'));
+      check('167 call event cards: missed/answered duration + Call again',
+        html.includes('callCardHTML') && html.includes('Missed ')
+        && html.includes('fmtCallDuration') && html.includes('Call again'));
+      check('167 tidy profile layout (avatar left, stats card, buttons)',
+        html.includes('.profStats{display:flex;gap:0') && html.includes('avatarHTML(u,96)')
+        && html.includes('.profCover{height:150px'));
       check('166 follow-back labels + unfollow confirm in app HTML',
         html.includes('followBack:"Follow back"') && html.includes('friends:"Friends"')
         && html.includes('function followLabel(') && html.includes('data-follows-me=')
