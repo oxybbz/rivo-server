@@ -2322,9 +2322,9 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 168, name 0.01.167, apkUrl update redirect)',
-      r.status === 200 && r.data.latestVersionCode === 168
-      && r.data.latestVersionName === '0.01.167'
+    check('app-version defaults (code 169, name 0.01.168, apkUrl update redirect)',
+      r.status === 200 && r.data.latestVersionCode === 169
+      && r.data.latestVersionName === '0.01.168'
       && r.data.apkUrl === 'https://rivo-server-r5sl.onrender.com/api/update.apk'
       && r.data.forceUpdate === false);
     {
@@ -2379,6 +2379,10 @@ async function main() {
       check('167 tidy profile layout (avatar left, stats card, buttons)',
         html.includes('.profStats{display:flex;gap:0') && html.includes('avatarHTML(u,96)')
         && html.includes('.profCover{height:150px'));
+      check('168 splash shared-element fly to header, tap skip, cold start',
+        html.includes('splashShared') && html.includes('splash-stagger')
+        && html.includes('#homeHeader .headerIcon') && html.includes('#screen-auth .logoMark')
+        && html.includes('sp.addEventListener("click",finish)'));
       check('166 follow-back labels + unfollow confirm in app HTML',
         html.includes('followBack:"Follow back"') && html.includes('friends:"Friends"')
         && html.includes('function followLabel(') && html.includes('data-follows-me=')
