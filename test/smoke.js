@@ -2234,9 +2234,9 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 165, name 0.01.164, apkUrl update redirect)',
-      r.status === 200 && r.data.latestVersionCode === 165
-      && r.data.latestVersionName === '0.01.164'
+    check('app-version defaults (code 166, name 0.01.165, apkUrl update redirect)',
+      r.status === 200 && r.data.latestVersionCode === 166
+      && r.data.latestVersionName === '0.01.165'
       && r.data.apkUrl === 'https://rivo-server-r5sl.onrender.com/api/update.apk'
       && r.data.forceUpdate === false);
     {
@@ -2245,6 +2245,27 @@ async function main() {
       check('coin icon served as PNG', coinRes.status === 200
         && (coinRes.headers.get('content-type') || '').includes('image/png')
         && coinBuf.length > 1000 && coinBuf[0] === 0x89 && coinBuf[1] === 0x50);
+    }
+    // 0.01.165 UI fixes (static checks on the shipped app HTML).
+    {
+      const fs = require('fs');
+      const html = fs.readFileSync(require('path').join(__dirname, '../../rivo-app-v2/assets/index.html'), 'utf8');
+      check('165 feed/reels auto-retry on entry (no manual refresh)',
+        html.includes('apiWithRetry("/api/feed?limit=30",4)')
+        && html.includes('apiWithRetry("/api/reels?limit=30"')
+        && html.includes('scheduleHomeRetry()')
+        && html.includes('window.addEventListener("online"'));
+      check('165 composer + post avatar tap opens profile',
+        html.includes('id="composerAv" onclick="show(\'profile\')"')
+        && html.includes('avatarTapHTML(a,47)'));
+      check('165 reels loading shimmer, no giant native play poster',
+        html.includes('class="vidLoading"') && html.includes('class="reelPoster"')
+        && !html.includes('poster=\"'));
+      check('165 reels rail has no Sound/Favourite buttons',
+        !html.includes('<small>Sound</small>') && !html.includes('<small>Favourite</small>')
+        && html.includes('data-save="'));
+      check('165 bottom-nav decoration centered at full size',
+        html.includes('#bottomNav .avDeco{inset:-24%;width:148%;height:148%}'));
     }
     // Device block: record on login, admin list/block, any account
     // on that device refused, health open, unblock restores.
