@@ -625,6 +625,35 @@ async function main() {
     r = await req('GET', `/api/users/${alice.user.id}/following`, { token: alice.token });
     check('alice following list has bob', r.data.users.some((u) => u.username === 'bob'));
 
+    // Follow-back (0.01.166): bob sees alice followsMe (Follow back),
+    // bob follows back -> mutual Friends both ways, then unfollow.
+    r = await req('GET', '/api/users/alice', { token: bob.token });
+    check('follow-back: bob sees alice followsMe, not following yet',
+      r.data.user.followsMe === true && r.data.user.isFollowing === false
+      && r.data.user.isFriend === false);
+    r = await req('GET', `/api/users/${bob.user.id}/followers`, { token: bob.token });
+    check('follow-back: followers list alice followsMe flag',
+      r.data.users.some((u) => u.username === 'alice' && u.followsMe === true && u.isFollowing === false));
+    r = await req('GET', '/api/users/search?q=alice', { token: bob.token });
+    check('follow-back: search alice followsMe flag',
+      r.data.users.some((u) => u.username === 'alice' && u.followsMe === true));
+    r = await req('GET', '/api/notifications', { token: bob.token });
+    check('follow-back: follow notification actor followsMe flag',
+      r.data.notifications.some((n) => n.type === 'follow' && n.actor.username === 'alice'
+        && n.actor.followsMe === true && n.actor.isFollowing === false));
+    r = await req('GET', '/api/suggestions', { token: bob.token });
+    check('follow-back: suggestions alice followsMe flag',
+      r.data.suggestions.some((u) => u.username === 'alice' && u.followsMe === true));
+    r = await req('POST', `/api/users/${alice.user.id}/follow`, { token: bob.token });
+    check('follow-back: bob follows back -> mutual isFriend',
+      r.status === 200 && r.data.following === true && r.data.followsMe === true && r.data.isFriend === true);
+    r = await req('GET', '/api/users/alice', { token: bob.token });
+    check('follow-back: bob profile view alice isFriend (Friends)',
+      r.data.user.isFollowing === true && r.data.user.followsMe === true && r.data.user.isFriend === true);
+    r = await req('DELETE', `/api/users/${alice.user.id}/follow`, { token: bob.token });
+    check('follow-back: bob unfollows -> back to Follow back state',
+      r.data.following === false && r.data.followsMe === true && r.data.isFriend === false);
+
     // Bob posts; Alice sees it in feed
     r = await req('POST', '/api/posts', {
       token: bob.token,
@@ -2247,9 +2276,9 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 166, name 0.01.165, apkUrl update redirect)',
-      r.status === 200 && r.data.latestVersionCode === 166
-      && r.data.latestVersionName === '0.01.165'
+    check('app-version defaults (code 167, name 0.01.166, apkUrl update redirect)',
+      r.status === 200 && r.data.latestVersionCode === 167
+      && r.data.latestVersionName === '0.01.166'
       && r.data.apkUrl === 'https://rivo-server-r5sl.onrender.com/api/update.apk'
       && r.data.forceUpdate === false);
     {
@@ -2279,6 +2308,10 @@ async function main() {
         && html.includes('data-save="'));
       check('165 bottom-nav decoration centered at full size',
         html.includes('#bottomNav .avDeco{inset:-24%;width:148%;height:148%}'));
+      check('166 follow-back labels + unfollow confirm in app HTML',
+        html.includes('followBack:"Follow back"') && html.includes('friends:"Friends"')
+        && html.includes('function followLabel(') && html.includes('data-follows-me=')
+        && html.includes('unfollowQ'));
     }
     // Device block: record on login, admin list/block, any account
     // on that device refused, health open, unblock restores.
