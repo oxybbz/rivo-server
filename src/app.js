@@ -186,8 +186,8 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 167,
-  latestVersionName: '0.01.166',
+  latestVersionCode: 168,
+  latestVersionName: '0.01.167',
   // Own redirect endpoint: resolves whichever release asset name was
   // actually uploaded (rivo.apk or rivo-<version>.apk), so an asset
   // naming mismatch can never break in-app update downloads again.
@@ -677,6 +677,22 @@ function parseMentions(text) {
   return found;
 }
 
+function parseCallEvent(raw) {
+  if (!raw) return null;
+  try {
+    const e = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!e || typeof e !== 'object') return null;
+    return {
+      kind: e.kind === 'video' ? 'video' : 'voice',
+      status: String(e.status || 'ended'),
+      durationSec: Math.max(0, parseInt(e.durationSec, 10) || 0),
+      startedAt: e.startedAt || null,
+      endedAt: e.endedAt || null,
+      callerId: e.callerId ? Number(e.callerId) : null,
+    };
+  } catch (err) { return null; }
+}
+
 function publicMessage(row) {
   const deleted = Boolean(row.deleted_at);
   return {
@@ -689,6 +705,7 @@ function publicMessage(row) {
     attachmentUrl: deleted ? null : (row.attachment_url || null),
     attachmentName: deleted ? null : (row.attachment_name || null),
     attachmentType: deleted ? null : (row.attachment_type || null),
+    callEvent: deleted ? null : parseCallEvent(row.call_event),
     replyToId: row.reply_to_id ? Number(row.reply_to_id) : null,
     replyToText: row.reply_to_text ? String(row.reply_to_text).slice(0, 200) : null,
     reactions: Array.isArray(row.reactions) ? row.reactions : [],
@@ -973,6 +990,9 @@ function publicGroupMessage(row, senderRow) {
     groupId: Number(row.group_id),
     senderId: Number(row.sender_id),
     text: row.text,
+    attachmentUrl: row.attachment_url || null,
+    attachmentName: row.attachment_name || null,
+    attachmentType: row.attachment_type || null,
     createdAt: row.created_at,
     sender: publicUser(senderRow),
   };
@@ -3706,7 +3726,26 @@ async function createApp(options = {}) {
     return true;
   }
 
-  function messagePreview(text, extra = {}) {
+  
+  // 0.01.167: chat attachment may be a small base64 data URL or an
+  // uploaded /api/media/<id>?t=<token> path (gallery videos).
+  function validateAttachment(body) {
+    const attachmentUrl = typeof body.attachmentUrl === 'string' ? body.attachmentUrl : null;
+    if (!attachmentUrl) return { attachmentUrl: null, attachmentName: null, attachmentType: null };
+    const isData = /^data:[A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/.test(attachmentUrl);
+    const isMedia = /^\/api\/media\/\d+\?t=[A-Za-z0-9]+$/.test(attachmentUrl);
+    if (!isData && !isMedia) return { error: 'attachmentUrl is not valid', status: 400, code: 'VALIDATION' };
+    if (isData && attachmentUrl.length > 900000) {
+      return { error: 'File is too large (max about 650 KB)', status: 413, code: 'TOO_LARGE' };
+    }
+    return {
+      attachmentUrl,
+      attachmentName: String(body.attachmentName || 'file').slice(0, 120),
+      attachmentType: String(body.attachmentType || '').slice(0, 80),
+    };
+  }
+
+function messagePreview(text, extra = {}) {
     const clean = typeof text === 'string' ? text.trim().replace(/\s+/g, ' ') : '';
     if (clean) return clean.slice(0, 240);
     if (extra.audioUrl) return 'Voice message';
@@ -4175,7 +4214,7 @@ async function createApp(options = {}) {
   const everyoneCooldown = new Map(); // `${senderId}:${groupId}` -> ms
   const EVERYONE_COOLDOWN_MS = 5 * 60 * 1000;
 
-  async function sendGroupMessage(senderId, group, text) {
+  async function sendGroupMessage(senderId, group, text, extra = {}) {
     const mentioned = parseMentions(text);
     const mentionEveryone = mentioned.includes('everyone');
     if (mentionEveryone) {
@@ -4191,9 +4230,10 @@ async function createApp(options = {}) {
       everyoneCooldown.set(key, Date.now());
     }
     const { rows } = await query(
-      `INSERT INTO group_messages (group_id, sender_id, text)
-       VALUES ($1, $2, $3) RETURNING *`,
-      [group.id, senderId, text]
+      `INSERT INTO group_messages (group_id, sender_id, text, attachment_url, attachment_name, attachment_type)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+      [group.id, senderId, text, extra.attachmentUrl || null,
+        extra.attachmentName || null, extra.attachmentType || null]
     );
     const sender = await getUserById(senderId);
     const message = publicGroupMessage(rows[0], sender);
@@ -4224,10 +4264,10 @@ async function createApp(options = {}) {
         // @everyone notifies every member even if they muted the
         // sender/group (Messenger behaviour); blocks still respected.
         await notify(member.id, senderId, 'group_mention', null, null, group.id,
-          { text: messagePreview(text), title: mentionEveryone ? 'everyone' : 'mention', groupName: group.name, mentionEveryone });
+          { text: messagePreview(text || extra.attachmentName || 'Attachment'), title: mentionEveryone ? 'everyone' : 'mention', groupName: group.name, mentionEveryone });
       } else {
         await notify(member.id, senderId, 'group_message', null, null, group.id,
-          { text: messagePreview(text), groupName: group.name });
+          { text: messagePreview(text || extra.attachmentName || 'Attachment'), groupName: group.name });
       }
       wakeMessageWaiters(member.id);
     }
@@ -4313,12 +4353,55 @@ async function createApp(options = {}) {
     try {
       const dbId = call.dbId || (call.dbPromise ? await call.dbPromise : null);
       if (!dbId) return;
+      const durationSec = call.acceptedAt
+        ? Math.max(0, Math.round((Date.now() - new Date(call.acceptedAt).getTime()) / 1000))
+        : null;
       await query(
-        'UPDATE calls SET status = $1, ended_at = $2 WHERE id = $3',
-        [status, ended ? new Date().toISOString() : null, dbId]
+        `UPDATE calls SET status = $1, ended_at = $2,
+           answered_at = COALESCE($3, answered_at),
+           duration_sec = COALESCE($4, duration_sec)
+         WHERE id = $5`,
+        [status, ended ? new Date().toISOString() : null,
+          call.acceptedAt || null, ended ? durationSec : null, dbId]
       );
     } catch (err) {
       console.error('[rivo] call history update failed:', err.message);
+    }
+  }
+
+  // 0.01.167: insert a Messenger-style call event card into the DM
+  // thread (system message, no message notification) and push it
+  // realtime to both sides. Status: answered|missed|declined|
+  // cancelled|busy. Duration counts from accept, not from ring.
+  async function insertCallEventMessage(callerId, calleeId, kind, status, call) {
+    try {
+      const now = new Date();
+      const durationSec = call && call.acceptedAt
+        ? Math.max(0, Math.round((now.getTime() - new Date(call.acceptedAt).getTime()) / 1000))
+        : 0;
+      const event = {
+        kind: kind === 'video' ? 'video' : 'voice',
+        status,
+        durationSec: status === 'answered' ? durationSec : 0,
+        startedAt: (call && call.startedAt) || now.toISOString(),
+        endedAt: now.toISOString(),
+        callerId: Number(callerId),
+      };
+      const { rows } = await query(
+        `INSERT INTO messages (sender_id, recipient_id, text, call_event, is_read)
+         VALUES ($1, $2, '', $3, true) RETURNING *`,
+        [callerId, calleeId, JSON.stringify(event)]
+      );
+      const message = publicMessage(rows[0]);
+      const sender = await getUserById(callerId);
+      message.sender = publicUser(sender);
+      io.to(`user:${calleeId}`).emit('message:new', message);
+      io.to(`user:${callerId}`).emit('message:new', message);
+      wakeMessageWaiters(calleeId);
+      return message;
+    } catch (err) {
+      console.error('[rivo] call event message failed:', err.message);
+      return null;
     }
   }
 
@@ -8907,11 +8990,9 @@ async function createApp(options = {}) {
       return fail(res, 400, 'VALIDATION', 'audioUrl is not valid');
     }
     if (audioUrl && audioUrl.length > 900000) return fail(res, 413, 'TOO_LARGE', 'Voice message is too long');
-    const attachmentUrl = typeof req.body.attachmentUrl === 'string' ? req.body.attachmentUrl : null;
-    if (attachmentUrl && !/^data:[A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/.test(attachmentUrl)) {
-      return fail(res, 400, 'VALIDATION', 'attachmentUrl is not valid');
-    }
-    if (attachmentUrl && attachmentUrl.length > 900000) return fail(res, 413, 'TOO_LARGE', 'File is too large (max about 650 KB)');
+    const att = validateAttachment(req.body);
+    if (att.error) return fail(res, att.status, att.code, att.error);
+    const attachmentUrl = att.attachmentUrl;
     if ((!text && !audioUrl && !attachmentUrl) || text.length > 2000) return fail(res, 400, 'VALIDATION', 'text must be 1-2000 characters');
     const recipient = await getUserById(recipientId);
     if (!recipient || recipient.banned) return fail(res, 404, 'NOT_FOUND', 'Recipient not found');
@@ -8948,8 +9029,8 @@ async function createApp(options = {}) {
     const message = await sendMessage(req.userId, recipientId, text,
       { isRequest, replyToId, audioUrl, audioDuration: audioUrl ? duration : null,
         attachmentUrl,
-        attachmentName: attachmentUrl ? String(req.body.attachmentName || 'file').slice(0, 120) : null,
-        attachmentType: attachmentUrl ? String(req.body.attachmentType || '').slice(0, 80) : null });
+        attachmentName: att.attachmentName,
+        attachmentType: att.attachmentType });
     const cs = await query(
       'SELECT disappearing_hours FROM chat_settings WHERE user_id = $1 AND partner_id = $2',
       [req.userId, recipientId]).catch(() => ({ rows: [] }));
@@ -9165,11 +9246,13 @@ async function createApp(options = {}) {
     const found = await requireGroupMember(req, res);
     if (!found) return undefined;
     const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
-    if (text.length < 1 || text.length > 2000) {
+    const att = validateAttachment(req.body);
+    if (att.error) return fail(res, att.status, att.code, att.error);
+    if ((!text && !att.attachmentUrl) || text.length > 2000) {
       return fail(res, 400, 'VALIDATION', 'text must be 1-2000 characters');
     }
     try {
-      const message = await sendGroupMessage(req.userId, found.group, text);
+      const message = await sendGroupMessage(req.userId, found.group, text, att);
       return res.status(201).json({ message });
     } catch (err) {
       if (err && err.status) return fail(res, err.status, err.code || 'ERROR', err.message);
@@ -9850,6 +9933,8 @@ async function createApp(options = {}) {
         calleeId: Number(r.callee_id),
         kind: r.kind,
         status: r.status,
+        answeredAt: r.answered_at || null,
+        durationSec: r.duration_sec != null ? Number(r.duration_sec) : null,
         direction: outgoing ? 'outgoing' : 'incoming',
         peer: outgoing ? callee : caller,
         caller,
@@ -9934,6 +10019,7 @@ async function createApp(options = {}) {
     );
     queueCallCancel(call.calleeId, call, 'rejected');
     await updateCallRow(call, 'rejected', true);
+    await insertCallEventMessage(call.callerId, call.calleeId, call.kind, 'declined', call);
     return res.json({ ok: true, callId: call.callId, state: 'rejected' });
   }));
 
@@ -12109,6 +12195,7 @@ async function createApp(options = {}) {
         // Callee busy: history row records the busy attempt.
         if (activeCallByUser.has(toUserId)) {
           insertCallRow(userId, toUserId, kind, 'busy', true); // history, off the hot path
+          // No thread card for busy: callee was in another call.
           socket.emit('call:busy', { callId, toUserId, kind });
           if (typeof ack === 'function') ack({ ok: false, code: 'BUSY', callId, toUserId, kind });
           return undefined;
@@ -12117,6 +12204,7 @@ async function createApp(options = {}) {
         // Offline: no live socket for the recipient; record as missed.
         if (!isRecentlyActive(toUserId, callee)) {
           insertCallRow(userId, toUserId, kind, 'missed', true); // history, off the hot path
+          insertCallEventMessage(userId, toUserId, kind, 'missed', null);
           socket.emit('call:offline', { callId, toUserId, kind });
           if (typeof ack === 'function') ack({ ok: false, code: 'OFFLINE', callId, toUserId, kind });
           return undefined;
@@ -12159,6 +12247,7 @@ async function createApp(options = {}) {
           );
           queueCallCancel(toUserId, call, 'timeout');
           await updateCallRow(call, 'missed', true);
+          await insertCallEventMessage(userId, toUserId, kind, 'missed', call);
         }, ringTimeoutMs);
         if (typeof call.ringTimer.unref === 'function') call.ringTimer.unref();
 
@@ -12217,6 +12306,7 @@ async function createApp(options = {}) {
       queueCallCancel(call.calleeId, call, 'rejected');
       io.to(`user:${call.callerId}`).emit('call:rejected', callPayload(call, userId));
       await updateCallRow(call, 'rejected', true);
+      await insertCallEventMessage(call.callerId, call.calleeId, call.kind, 'declined', call);
       if (typeof ack === 'function') ack({ ok: true, callId: call.callId, state: 'rejected' });
     });
 
@@ -12232,6 +12322,8 @@ async function createApp(options = {}) {
         callPayload(call, userId, { reason: wasRinging ? 'cancelled' : 'ended' })
       );
       await updateCallRow(call, wasRinging ? 'missed' : 'ended', true);
+      await insertCallEventMessage(call.callerId, call.calleeId, call.kind,
+        wasRinging ? (userId === call.callerId ? 'cancelled' : 'declined') : 'answered', call);
       if (typeof ack === 'function') ack({ ok: true, callId: call.callId, state: 'ended' });
     });
 
@@ -12354,6 +12446,8 @@ async function createApp(options = {}) {
       cleanupCall(call);
       queueCallCancel(otherId, call, 'disconnect');
       await updateCallRow(call, wasRinging ? 'missed' : 'ended', true);
+      await insertCallEventMessage(call.callerId, call.calleeId, call.kind,
+        wasRinging ? (userId === call.callerId ? 'cancelled' : 'missed') : 'answered', call);
       io.to(`user:${otherId}`).emit(
         'call:ended',
         callPayload(call, userId, { reason: 'disconnect' })

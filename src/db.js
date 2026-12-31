@@ -151,7 +151,8 @@ const BASE_SCHEMA_SQL = `
       recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       text TEXT NOT NULL,
       is_read BOOLEAN NOT NULL DEFAULT false,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      call_event TEXT
     );
     CREATE TABLE IF NOT EXISTS notifications (
       id SERIAL PRIMARY KEY,
@@ -185,7 +186,9 @@ const BASE_SCHEMA_SQL = `
       kind TEXT NOT NULL,
       status TEXT NOT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-      ended_at TIMESTAMPTZ
+      ended_at TIMESTAMPTZ,
+      answered_at TIMESTAMPTZ,
+      duration_sec INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_stories_expires ON stories(expires_at);
     CREATE INDEX IF NOT EXISTS idx_calls_caller_created ON calls(caller_id, created_at DESC);
@@ -242,6 +245,11 @@ const MIGRATIONS_SQL = `
     -- New columns on existing tables (cover photo, reel media/views,
     -- group notifications). media/groups must exist before these FKs.
     ALTER TABLE users ADD COLUMN IF NOT EXISTS cover_url TEXT;
+    -- 0.01.167: group chat media/file attachments (gallery sheet).
+    ALTER TABLE group_messages ADD COLUMN IF NOT EXISTS attachment_url TEXT;
+    ALTER TABLE group_messages ADD COLUMN IF NOT EXISTS attachment_name TEXT;
+    ALTER TABLE group_messages ADD COLUMN IF NOT EXISTS attachment_type TEXT;
+    -- 0.01.167 call-event columns: see BEST_EFFORT_MIGRATION_SQL below.
     -- Editable profile sections (intro/pinned, personal, work,
     -- education, hobbies, interests, travel, links, contact) as one
     -- sanitized JSON document; each section carries its own privacy
@@ -945,6 +953,17 @@ const MIGRATIONS_SQL = `
 // would fail and must not stop the server booting (app-level checks
 // still enforce the rules; an admin can clean duplicates and the
 // index will be created on the next boot).
+// 0.01.167: call event cards. These ALTERs target base-schema tables
+// (messages/calls) that a simulated old-schema test DB may not have
+// yet, so they run best-effort like the partial indexes: on the real
+// live DB both tables exist and the columns are added; a failure is
+// logged, never fatal to boot.
+const BEST_EFFORT_MIGRATION_SQL = [
+  'ALTER TABLE messages ADD COLUMN IF NOT EXISTS call_event TEXT',
+  'ALTER TABLE calls ADD COLUMN IF NOT EXISTS answered_at TIMESTAMPTZ',
+  'ALTER TABLE calls ADD COLUMN IF NOT EXISTS duration_sec INTEGER',
+];
+
 const PARTIAL_INDEX_SQL = [
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_trxid_unique
      ON payment_requests(trxid) WHERE status <> 'rejected'`,
@@ -956,6 +975,13 @@ const PARTIAL_INDEX_SQL = [
 
 async function applyMigrations(query) {
   await query(MIGRATIONS_SQL);
+  for (const sql of BEST_EFFORT_MIGRATION_SQL) {
+    try {
+      await query(sql);
+    } catch (err) {
+      console.warn('[rivo] best-effort migration skipped:', err.message);
+    }
+  }
   for (const sql of PARTIAL_INDEX_SQL) {
     try {
       await query(sql);
