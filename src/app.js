@@ -11752,6 +11752,24 @@ async function createApp(options = {}) {
     return res.json({ settings, ...settings });
   }));
 
+  // Admin: send a real DM from a labelled AI member (e.g. oxy.ai)
+  // to one user, for live tests/support. Uses sendMessage so the
+  // message row, notification, FCM and background wake all fire.
+  app.post('/api/admin/ai-message', auth, requireAdmin, wrap(async (req, res) => {
+    const username = typeof req.body.username === 'string' ? req.body.username.trim().replace(/^@/, '') : '';
+    const aiKey = typeof req.body.aiKey === 'string' && req.body.aiKey ? req.body.aiKey : 'oxy';
+    const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+    if (!username || text.length < 1 || text.length > 2000) {
+      return fail(res, 400, 'VALIDATION', 'username and text (1-2000) required');
+    }
+    const ai = (await query('SELECT * FROM users WHERE ai_key = $1', [aiKey])).rows[0];
+    if (!ai) return fail(res, 404, 'NOT_FOUND', 'AI member not found');
+    const target = (await query('SELECT * FROM users WHERE lower(username) = lower($1)', [username])).rows[0];
+    if (!target || target.banned || target.is_ai) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    const message = await sendMessage(ai.id, target.id, text);
+    return res.json({ ok: true, messageId: message.id, createdAt: message.createdAt, from: ai.username, to: target.username });
+  }));
+
   app.post('/api/admin/announcement', auth, requireAdmin, wrap(async (req, res) => {
     const title = typeof req.body.title === 'string' ? req.body.title.trim() : '';
     const body = typeof req.body.body === 'string' ? req.body.body.trim() : '';
