@@ -2234,9 +2234,9 @@ async function main() {
 
     // Subscription + settings + app version.
     r = await req('GET', '/api/app-version');
-    check('app-version defaults (code 156, name 0.01.155, apkUrl update redirect)',
-      r.status === 200 && r.data.latestVersionCode === 156
-      && r.data.latestVersionName === '0.01.155'
+    check('app-version defaults (code 162, name 0.01.161, apkUrl update redirect)',
+      r.status === 200 && r.data.latestVersionCode === 162
+      && r.data.latestVersionName === '0.01.161'
       && r.data.apkUrl === 'https://rivo-server-r5sl.onrender.com/api/update.apk'
       && r.data.forceUpdate === false);
     // Device block: record on login, admin list/block, any account
@@ -4431,8 +4431,8 @@ async function main() {
       check('badge user first post', r.status === 201);
       r = await req('GET', '/api/me/badges', { token: bTok });
       const byId = Object.fromEntries((r.data.badges || []).map((b) => [b.id, b]));
-      check('badges catalog 60, hard targets: 1 post earns nothing',
-        r.status === 200 && r.data.badges.length === 60
+      check('badges catalog 86, hard targets: 1 post earns nothing',
+        r.status === 200 && r.data.badges.length === 86
         && byId['manager'].staff === true && byId['national-manager'].staff === true
         && byId.vip.premium === true && byId['crown-royal'].iconUrl === '/badges/crown-royal.png'
         && byId['first-post'].status === 'locked' && byId['first-post'].target === 50
@@ -4529,7 +4529,7 @@ async function main() {
         && /image\/png/.test(mgrIcon.headers.get('content-type') || ''));
       // Avatar decoration: premium choose/remove, original catalog
       r = await req('GET', '/api/me/premium-stickers', { token: bTok });
-      check('avatar decorations catalog', r.data.avatarDecorations.length === 12
+      check('avatar decorations catalog', r.data.avatarDecorations.length >= 77
         && r.data.avatarDecorations[0].id === 'hanging-ghost');
       r = await req('POST', '/api/me/avatar-decoration',
         { token: bTok, body: { decoration: 'hanging-ghost' } });
@@ -4595,10 +4595,10 @@ async function main() {
       r = await req('GET', '/api/admin/profile-stickers', { token: boss.token });
       check('admin sticker list custom + builtin',
         r.status === 200 && r.data.customStickers.length === 2
-        && r.data.builtinStickers.length === 12);
+        && r.data.builtinStickers.length >= 77);
       r = await req('GET', '/api/me/premium-stickers', { token: bTok });
       check('custom stickers in app catalog',
-        r.data.avatarDecorations.length === 14
+        r.data.avatarDecorations.length >= 79
         && r.data.avatarDecorations.some((d) => d.id === blinkStickerId));
       r = await req('POST', '/api/me/avatar-decoration',
         { token: bTok, body: { decoration: royalStickerId } });
@@ -4909,6 +4909,338 @@ async function main() {
         r = await req('GET', `/api/stories/${storyId155}/viewers`, { token: palTok2 });
         check('story viewers owner-only', r.status === 403);
       }
+    }
+
+    // ---------- 0.01.156 complete settings ----------
+    {
+      const owner = await registerVerified({ name: 'Set Owner', username: 'setowner',
+        email: 'setowner@example.com', password: 'setowner-password-1' });
+      const other = await registerVerified({ name: 'Set Other', username: 'setother',
+        email: 'setother@example.com', password: 'setother-password-1' });
+      const oTok = owner.data.token; const oId = owner.data.user.id;
+      const xTok = other.data.token;
+      r = await req('GET', '/api/settings', { token: oTok });
+      check('settings defaults loaded', r.status === 200
+        && r.data.settings.whoCanComment === 'everyone'
+        && r.data.settings.notifAll === true);
+      r = await req('PUT', '/api/settings', { token: oTok,
+        body: { settings: { whoCanComment: 'nobody', followersVisibility: 'nobody',
+          whoCanMessage: 'nobody', whoCanShare: 'nobody', notifLikes: false,
+          language: 'bn', fontSize: 'large' } } });
+      check('settings saved to database', r.status === 200
+        && r.data.settings.whoCanComment === 'nobody');
+      r = await req('GET', '/api/settings', { token: oTok });
+      check('settings persist on reload', r.data.settings.language === 'bn'
+        && r.data.settings.fontSize === 'large');
+      r = await req('PUT', '/api/settings', { token: oTok,
+        body: { settings: { bogusKey: true } } });
+      check('unknown setting rejected', r.status === 400);
+      r = await req('PUT', '/api/settings', { token: oTok,
+        body: { settings: { whoCanComment: 'aliens' } } });
+      check('invalid audience rejected', r.status === 400);
+      r = await req('POST', '/api/posts', { token: oTok,
+        body: { caption: 'settings post', imageUrl: 'https://example.com/s.jpg' } });
+      const setPostId = r.data.post.id;
+      r = await req('POST', `/api/posts/${setPostId}/comments`,
+        { token: xTok, body: { text: 'hello' } });
+      check('comments off blocks other user', r.status === 403);
+      r = await req('POST', `/api/posts/${setPostId}/repost`,
+        { token: xTok, body: {} });
+      check('share off blocks other user', r.status === 403);
+      r = await req('GET', `/api/users/${oId}/followers`, { token: xTok });
+      check('followers list hidden', r.status === 403);
+      r = await req('POST', '/api/messages', { token: xTok,
+        body: { recipientId: oId, text: 'hi there' } });
+      check('message permission blocks new chat', r.status === 403);
+      // notification category off: like creates no notification
+      await req('PUT', '/api/settings', { token: oTok,
+        body: { settings: { whoCanComment: 'everyone' } } });
+      r = await req('POST', `/api/posts/${setPostId}/like`, { token: xTok, body: {} });
+      const likeStatus = r.status;
+      r = await req('GET', '/api/notifications', { token: oTok });
+      check('like notification category off', likeStatus === 200
+        && !(r.data.notifications || []).some((n) => n.type === 'like'));
+      // tag review
+      await req('PUT', '/api/settings', { token: oTok,
+        body: { settings: { tagReview: true } } });
+      r = await req('POST', '/api/posts', { token: xTok,
+        body: { caption: 'hi @setowner', imageUrl: 'https://example.com/t.jpg' } });
+      check('tag post created', r.status === 201);
+      r = await req('GET', '/api/me/tag-reviews', { token: oTok });
+      check('tag review pending created', r.status === 200
+        && r.data.reviews.some((x) => x.status === 'pending'));
+      const reviewId = r.data.reviews[0].id;
+      r = await req('POST', `/api/me/tag-reviews/${reviewId}/approve`,
+        { token: oTok, body: {} });
+      check('tag review approve', r.status === 200 && r.data.status === 'approved');
+      // restricted + activity + history
+      r = await req('POST', `/api/users/${other.data.user.id}/restrict`,
+        { token: oTok, body: {} });
+      check('restrict user', r.status === 200);
+      r = await req('GET', '/api/me/restricted', { token: oTok });
+      check('restricted list', r.data.users.some((u) => u.id === other.data.user.id));
+      await req('POST', '/api/me/search-history', { token: oTok, body: { query: 'rivo' } });
+      r = await req('GET', '/api/me/activity', { token: oTok });
+      check('activity log has posts+searches', r.status === 200
+        && r.data.posts.length >= 1 && r.data.searches.some((s) => s.query === 'rivo'));
+      r = await req('DELETE', '/api/me/search-history', { token: oTok });
+      check('clear search history', r.status === 200);
+      // admin settings refusal for normal user
+      r = await req('GET', '/api/admin/settings', { token: oTok });
+      check('admin settings refused for normal user', r.status === 403);
+      // deactivate + login reactivates
+      r = await req('POST', '/api/me/deactivate', { token: xTok,
+        body: { password: 'setother-password-1' } });
+      check('deactivate account', r.status === 200);
+      r = await req('GET', '/api/me', { token: xTok });
+      check('deactivated token blocked', r.status === 401);
+      r = await req('POST', '/api/auth/login', { body: {
+        email: 'setother@example.com', password: 'setother-password-1' } });
+      check('login reactivates deactivated', r.status === 200 && Boolean(r.data.token));
+    }
+
+    // ---------- 0.01.157 badge categories/houses/custom ----------
+    {
+      const bu2 = await registerVerified({ name: 'House User', username: 'houseuser',
+        email: 'houseuser@example.com', password: 'houseuser-password-1' });
+      const hTok = bu2.data.token;
+      r = await req('GET', '/api/me/badges', { token: hTok });
+      check('badge categories present', r.data.badges.some((b) => b.category === 'community')
+        && r.data.badges.some((b) => b.id === 'legendary' && b.rarity === 'legendary')
+        && r.data.badges.some((b) => b.id === 'daily-active'));
+      r = await req('POST', '/api/me/badge-house', { token: hTok, body: { house: 'house-bravery' } });
+      check('choose house', r.status === 200);
+      r = await req('POST', '/api/badges/house-bravery/claim', { token: hTok, body: {} });
+      check('claim house badge', r.status === 200);
+      r = await req('PUT', '/api/settings', { token: hTok,
+        body: { settings: { badgeShowInChat: false, badgeOrder: 'name' } } });
+      check('badge settings saved', r.status === 200 && r.data.settings.badgeOrder === 'name');
+      r = await req('GET', '/api/me/badge-history', { token: hTok });
+      check('badge history collection', r.status === 200
+        && r.data.collection.some((c) => c.badgeId === 'house-bravery'));
+      r = await req('POST', '/api/admin/custom-badges', { token: hTok,
+        body: { name: 'Nope Badge' } });
+      check('custom badge create refused non-admin', r.status === 403);
+      r = await req('POST', '/api/admin/custom-badges', { token: boss.token,
+        body: { name: 'Test Event Badge', description: 'Event badge',
+          category: 'special', rarity: 'epic', color: '#ec4899' } });
+      check('admin creates custom badge', r.status === 201);
+      const customId = r.data.badge.id;
+      r = await req('POST', `/api/admin/custom-badges/${customId}/assign`,
+        { token: boss.token, body: { userId: bu2.data.user.id, durationDays: 30 } });
+      check('admin assigns custom badge with expiry', r.status === 200 && Boolean(r.data.expiresAt));
+      r = await req('POST', `/api/badges/${customId}/claim`, { token: hTok, body: {} });
+      check('claim custom badge', r.status === 200);
+      r = await req('DELETE', `/api/admin/custom-badges/${customId}`, { token: boss.token });
+      check('admin deletes custom badge', r.status === 200);
+    }
+
+
+    // ---------- 0.01.158 decoration shop/animated ----------
+    {
+      const du = await registerVerified({ name: 'Deco User', username: 'decouser',
+        email: 'decouser@example.com', password: 'decouser-password-1' });
+      const dTok = du.data.token;
+      r = await req('GET', '/api/decorations', { token: dTok });
+      check('decoration catalog 65 new + 12 existing', r.status === 200
+        && r.data.decorations.length >= 77);
+      check('decoration counts 10/10/13/12/10/10',
+        ['basic','premium','animated','gaming','seasonal','special'].map((c) =>
+          r.data.decorations.filter((d) => d.category === c).length).join(',') === '10,10,13,12,10,10');
+      const freeDeco = r.data.decorations.find((d) => d.category === 'basic' && !d.premiumOnly);
+      const premiumDeco = r.data.decorations.find((d) => d.category === 'premium' && d.premiumOnly);
+      r = await req('POST', '/api/me/avatar-decoration', { token: dTok, body: { decoration: freeDeco.id } });
+      check('free decoration equip', r.status === 200
+        && r.data.user.avatarDecoration.id === freeDeco.id);
+      r = await req('GET', '/api/decorations', { token: dTok });
+      check('decoration persists DB', r.data.current === freeDeco.id);
+      r = await req('POST', '/api/me/avatar-decoration', { token: dTok, body: { decoration: premiumDeco.id } });
+      check('premium decoration refused without premium', r.status === 403);
+      r = await req('POST', `/api/admin/decorations/${premiumDeco.id}/assign`,
+        { token: dTok, body: { userId: du.data.user.id } });
+      check('decoration admin assign refused normal user', r.status === 403);
+      r = await req('POST', `/api/admin/decorations/${premiumDeco.id}/assign`,
+        { token: boss.token, body: { userId: du.data.user.id, durationDays: 30 } });
+      check('admin assigns decoration with duration', r.status === 200 && Boolean(r.data.expiresAt));
+      r = await req('POST', '/api/me/avatar-decoration', { token: dTok, body: { decoration: premiumDeco.id } });
+      check('admin-granted premium decoration equip', r.status === 200
+        && r.data.user.avatarDecoration.id === premiumDeco.id);
+      r = await req('POST', `/api/decorations/${freeDeco.id}/favorite`, { token: dTok, body: {} });
+      check('decoration favorite toggle', r.status === 200 && r.data.favorite === true);
+      r = await req('PUT', '/api/settings', { token: dTok,
+        body: { settings: { decoSpeed: 'fast', decoSize: 'large', decoAnim: false } } });
+      check('decoration animation settings saved', r.status === 200
+        && r.data.settings.decoSpeed === 'fast' && r.data.settings.decoAnim === false);
+      r = await req('GET', '/api/admin/decorations/stats', { token: boss.token });
+      check('decoration usage stats', r.status === 200 && r.data.usage.length >= 2);
+    }
+
+
+    // ---------- 0.01.159 animated avatar creator ----------
+    {
+      const au = await registerVerified({ name: 'Anim User', username: 'animuser',
+        email: 'animuser@example.com', password: 'animuser-password-1' });
+      const dTok = au.data.token;
+      r = await req('POST', '/api/admin/animated-avatars', { token: dTok,
+        body: { name: 'Nope' } });
+      check('animated avatar create refused non-admin', r.status === 403);
+      r = await req('POST', '/api/admin/animated-avatars', { token: boss.token,
+        body: { name: 'Test Ghost', description: 'animated', category: 'animated',
+          premiumOnly: false, status: 'draft', originalUrl: '/api/media/1?t=x',
+          settings: { eyes: [{ x: 0.4, y: 0.45 }, { x: 0.6, y: 0.45 }] } } });
+      check('animated avatar draft saved', r.status === 201 && r.data.avatar.status === 'draft');
+      const animId = r.data.avatar.id;
+      r = await req('PATCH', `/api/admin/animated-avatars/${animId}`, { token: boss.token,
+        body: { status: 'published' } });
+      check('publish without export refused', r.status === 400);
+      r = await req('PATCH', `/api/admin/animated-avatars/${animId}`, { token: boss.token,
+        body: { status: 'published', animatedUrl: '/api/media/2?t=y', format: 'apng' } });
+      check('animated avatar published', r.status === 200
+        && r.data.avatar.stickerId === 'anim-avatar-' + animId);
+      r = await req('GET', '/api/decorations', { token: dTok });
+      check('published animated avatar in shop catalog',
+        r.data.decorations.some((d) => d.id === 'anim-avatar-' + animId));
+      r = await req('POST', '/api/me/avatar-decoration', { token: dTok,
+        body: { decoration: 'anim-avatar-' + animId } });
+      check('free animated avatar equip', r.status === 200
+        && r.data.user.avatarDecoration.id === 'anim-avatar-' + animId);
+      r = await req('PATCH', `/api/admin/animated-avatars/${animId}`, { token: boss.token,
+        body: { status: 'unpublished' } });
+      check('animated avatar unpublish', r.status === 200);
+      r = await req('DELETE', `/api/admin/animated-avatars/${animId}`, { token: boss.token });
+      check('animated avatar delete', r.status === 200);
+    }
+
+
+    // ---------- 0.01.160 FCM token/status ----------
+    {
+      const fu = await registerVerified({ name: 'Fcm User', username: 'fcmuser',
+        email: 'fcmuser@example.com', password: 'fcmuser-password-1' });
+      const dTok = fu.data.token;
+      r = await req('GET', '/api/fcm/status', { token: dTok });
+      check('fcm status honest unconfigured', r.status === 200
+        && r.data.configured === false && r.data.fallback === 'long-poll');
+      r = await req('POST', '/api/fcm/token', { token: dTok,
+        body: { token: 'test-fcm-token-1234567890abcdef', platform: 'android' } });
+      check('fcm token registered', r.status === 200);
+      r = await req('GET', '/api/fcm/status', { token: dTok });
+      check('fcm token in status', r.data.tokenRegistered === true && r.data.tokens === 1);
+      r = await req('POST', '/api/fcm/token', { token: dTok, body: { token: 'short' } });
+      check('fcm bad token refused', r.status === 400);
+      r = await req('DELETE', '/api/fcm/token', { token: dTok,
+        body: { token: 'test-fcm-token-1234567890abcdef' } });
+      check('fcm token removed', r.status === 200);
+      r = await req('GET', '/api/fcm/status', { token: dTok });
+      check('fcm token gone', r.data.tokenRegistered === false);
+    }
+
+
+    // ---------- 0.01.161 coin shop ----------
+    {
+      const su = await registerVerified({ name: 'Shop User', username: 'shopuser',
+        email: 'shopuser@example.com', password: 'shopuser-password-1' });
+      const sTok = su.data.token;
+      r = await req('GET', '/api/shop?category=featured', { token: sTok });
+      check('shop seeded featured items', r.status === 200 && r.data.items.length > 0
+        && r.data.balance === 0);
+      r = await req('GET', '/api/shop?category=decorations', { token: sTok });
+      check('shop decorations seeded', r.data.items.length >= 40);
+      const freeItem = r.data.items.find((i) => i.priceCoins === 0);
+      const paidItem = r.data.items.find((i) => i.priceCoins >= 300);
+      r = await req('POST', '/api/shop/purchase', { token: sTok, body: { itemId: paidItem.id } });
+      check('purchase insufficient coins refused', r.status === 402);
+      r = await req('POST', '/api/coins/daily', { token: sTok, body: {} });
+      check('daily coins claimed', r.status === 200 && r.data.balance === 20);
+      r = await req('POST', '/api/coins/daily', { token: sTok, body: {} });
+      check('daily coins second claim refused', r.status === 409);
+      r = await req('POST', '/api/shop/purchase', { token: sTok, body: { itemId: freeItem.id } });
+      check('free item claimed', r.status === 200 && r.data.balance === 20);
+      r = await req('POST', '/api/shop/purchase', { token: sTok, body: { itemId: freeItem.id } });
+      check('duplicate purchase refused', r.status === 409);
+      r = await req('POST', '/api/shop/equip', { token: sTok,
+        body: { itemId: freeItem.id, equip: true } });
+      check('equip free decoration', r.status === 200
+        && r.data.user.avatarDecoration.id === freeItem.equipId);
+      r = await req('POST', '/api/admin/coins/grant', { token: sTok,
+        body: { userId: su.data.user.id, amount: 1000 } });
+      check('coin grant refused non-admin', r.status === 403);
+      r = await req('POST', '/api/admin/coins/grant', { token: boss.token,
+        body: { userId: su.data.user.id, amount: 1000, note: 'test' } });
+      check('admin grants coins', r.status === 200 && r.data.balance === 1020);
+      r = await req('POST', '/api/shop/purchase', { token: sTok, body: { itemId: paidItem.id } });
+      check('paid purchase deducts atomically', r.status === 200
+        && r.data.balance === 1020 - paidItem.priceCoins);
+      r = await req('GET', '/api/coins', { token: sTok });
+      check('coin ledger recorded', r.data.transactions.some((t) => t.type === 'purchase')
+        && r.data.transactions.some((t) => t.type === 'admin_grant'));
+      // coin gifting user-to-user
+      const gu = await registerVerified({ name: 'Gift User', username: 'giftuser',
+        email: 'giftuser@example.com', password: 'giftuser-password-1' });
+      const balBefore = r.data.balance;
+      r = await req('POST', '/api/coins/gift', { token: sTok,
+        body: { username: 'giftuser', amount: 100, message: 'hi' } });
+      check('coin gift transfer', r.status === 200 && r.data.balance === balBefore - 100);
+      r = await req('GET', '/api/coins', { token: gu.data.token });
+      check('coin gift received + ledger', r.data.balance === 100
+        && r.data.transactions[0].type === 'gift_received');
+      r = await req('POST', '/api/coins/gift', { token: sTok,
+        body: { username: 'giftuser', amount: 950 } });
+      check('coin gift daily limit', r.status === 429);
+      r = await req('POST', '/api/coins/gift', { token: gu.data.token,
+        body: { username: 'shopuser', amount: 500 } });
+      check('coin gift insufficient', r.status === 402);
+      // admin item gift + duplicate prevention
+      r = await req('GET', '/api/shop?category=banner', { token: sTok });
+      const banner = r.data.items[0];
+      r = await req('POST', '/api/admin/shop/gift', { token: boss.token,
+        body: { username: 'giftuser', itemId: banner.id, message: 'enjoy' } });
+      check('admin gifts item no deduction', r.status === 200);
+      r = await req('POST', '/api/admin/shop/gift', { token: boss.token,
+        body: { username: 'giftuser', itemId: banner.id } });
+      check('duplicate gift prevented', r.status === 409);
+      r = await req('GET', '/api/inventory', { token: gu.data.token });
+      check('gift in inventory', r.data.items.some((i) => i.id === banner.id
+        && i.source === 'gift'));
+      r = await req('POST', '/api/shop/equip', { token: gu.data.token,
+        body: { itemId: banner.id, equip: true } });
+      check('equip banner applies cover', r.status === 200
+        && String(r.data.user.coverUrl).startsWith('gradient:'));
+      // ban / revoke / restore
+      r = await req('POST', '/api/admin/shop/ban', { token: boss.token,
+        body: { username: 'giftuser', itemId: banner.id, action: 'ban', reason: 'test' } });
+      check('admin bans item', r.status === 200);
+      r = await req('POST', '/api/shop/equip', { token: gu.data.token,
+        body: { itemId: banner.id, equip: true } });
+      check('revoked item cannot equip', r.status === 403);
+      r = await req('POST', '/api/admin/shop/ban', { token: boss.token,
+        body: { username: 'giftuser', itemId: banner.id, action: 'restore' } });
+      check('admin restores item', r.status === 200);
+      r = await req('POST', '/api/shop/equip', { token: gu.data.token,
+        body: { itemId: banner.id, equip: true } });
+      check('restored item equips again', r.status === 200);
+      // admin video background item free + equip
+      r = await req('POST', '/api/admin/shop/items', { token: boss.token,
+        body: { name: 'Test Video BG', category: 'backgrounds', priceCoins: 0,
+          equipType: 'banner_video', videoUrl: '/api/media/9?t=z', status: 'published' } });
+      check('admin creates free video background', r.status === 201);
+      const vidItem = r.data.item;
+      r = await req('POST', '/api/shop/purchase', { token: gu.data.token,
+        body: { itemId: vidItem.id } });
+      check('free video background claimed', r.status === 200);
+      r = await req('POST', '/api/shop/equip', { token: gu.data.token,
+        body: { itemId: vidItem.id, equip: true } });
+      check('video background equips on profile', r.status === 200
+        && r.data.user.profileBgVideo === '/api/media/9?t=z');
+      // coin request approve
+      r = await req('POST', '/api/coins/request', { token: gu.data.token,
+        body: { amount: 50 } });
+      check('coin request created', r.status === 201);
+      const reqId = r.data.requestId;
+      r = await req('POST', `/api/admin/coins/requests/${reqId}/decide`,
+        { token: boss.token, body: { approve: true } });
+      check('coin request approved', r.status === 200);
+      r = await req('GET', '/api/coins', { token: gu.data.token });
+      check('approved coins added', r.data.balance === 150);
     }
 
     console.log(`\n[smoke] ALL ${passed} CHECKS PASSED`);
