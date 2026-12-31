@@ -186,8 +186,8 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 164,
-  latestVersionName: '0.01.163',
+  latestVersionCode: 165,
+  latestVersionName: '0.01.164',
   // Own redirect endpoint: resolves whichever release asset name was
   // actually uploaded (rivo.apk or rivo-<version>.apk), so an asset
   // naming mismatch can never break in-app update downloads again.
@@ -4579,6 +4579,16 @@ async function createApp(options = {}) {
     });
   }
   app.get('/logo.png', serveLogo);
+  // Rivo Coin icon (src/coin.png, user-supplied blue pixel-R coin).
+  app.get('/coin.png', (req, res) => {
+    const coinPath = path.join(__dirname, 'coin.png');
+    fs.stat(coinPath, (err, stat) => {
+      if (err || !stat.isFile()) return res.status(404).type('text/plain').send('Coin icon not deployed yet.');
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.sendFile(coinPath);
+    });
+  });
   app.get('/favicon.png', serveLogo);
   app.get('/favicon.ico', serveLogo);
   // Embedded bold fonts (OFL Inter + Noto Sans Bengali, same files as

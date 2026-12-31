@@ -587,6 +587,7 @@
     .caption { max-width: 200px; }
     .person .nm { max-width: 150px; }
   }
+.coinIcon{width:22px;height:22px;border-radius:50%;object-fit:cover;vertical-align:-6px;margin-right:6px}
 </style>
 </head>
 <body>
@@ -1044,7 +1045,7 @@
 
     <section id="tab-shop" class="hidden">
       <div class="card" style="margin-bottom:16px">
-        <h2 style="font-size:20px;font-weight:800;margin-bottom:6px">Coin Shop management</h2>
+        <h2 style="font-size:20px;font-weight:800;margin-bottom:6px"><img class="coinIcon" src="/coin.png" alt="">Coin Shop management</h2>
         <p class="muted">Create items for the Rivo Coin Shop. Price 0 = free. Upload image/GIF or a video background (profile/chat) — it previews autoplay muted loop in the shop.</p>
         <div class="settings-grid">
           <div><label for="shopName">Item name</label><input id="shopName" type="text" maxlength="80"></div>
@@ -1069,7 +1070,7 @@
             <option value="chat_bg">Chat background</option>
             <option value="sticker_pack">Sticker pack</option>
             <option value="emoji_pack">Emoji pack</option></select></div>
-          <div><label for="shopPrice">Price (Rivo coins, 0 = free)</label><input id="shopPrice" type="number" min="0" value="0"></div>
+          <div><label for="shopPrice"><img class="coinIcon" src="/coin.png" alt="">Price (Rivo coins, 0 = free)</label><input id="shopPrice" type="number" min="0" value="0"></div>
           <div><label for="shopEquipId">Equip ID / value (decoration id, badge id, colour, gradient)</label><input id="shopEquipId" type="text"></div>
           <div><label for="shopFile">Image / GIF / video file</label><input id="shopFile" type="file" accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm"></div>
           <div><label for="shopStatus">Status</label><select id="shopStatus">
@@ -1088,15 +1089,15 @@
         </div>
       </div>
       <div class="card" style="margin-bottom:16px">
-        <b>Coins, gifts and item bans</b>
+        <b><img class="coinIcon" src="/coin.png" alt="">Coins, gifts and item bans</b>
         <div class="settings-grid" style="margin-top:10px">
           <div><label for="shopUser">User (username / ID / email)</label><input id="shopUser" type="text"></div>
-          <div><label for="shopCoinAmount">Coins (+ grant / − deduct)</label><input id="shopCoinAmount" type="number" value="100"></div>
+          <div><label for="shopCoinAmount"><img class="coinIcon" src="/coin.png" alt="">Coins (+ grant / − deduct)</label><input id="shopCoinAmount" type="number" value="100"></div>
           <div><label for="shopGiftItem">Item ID (gift / ban)</label><input id="shopGiftItem" type="number"></div>
           <div><label for="shopGiftMsg">Gift message / ban reason</label><input id="shopGiftMsg" type="text"></div>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
-          <button id="shopGrantCoins" type="button">Grant / deduct coins</button>
+          <button id="shopGrantCoins" type="button"><img class="coinIcon" src="/coin.png" alt="">Grant / deduct coins</button>
           <button id="shopGiftBtn" type="button">Gift item (no coin deduction)</button>
           <button id="shopBanBtn" type="button">Ban + revoke item</button>
           <button id="shopRestoreBtn" type="button">Restore item</button>
@@ -3826,7 +3827,7 @@ function loadShopAdmin() {
         ? '<video src="' + esc(i.videoUrl) + '" autoplay muted loop playsinline style="width:100%;height:80px;object-fit:cover;border-radius:10px"></video>'
         : i.imageUrl ? '<img src="' + esc(i.imageUrl) + '" alt="" style="width:72px;height:72px;object-fit:contain">' : '';
       return '<div class="sticker-item">' + media + '<b>#' + i.id + ' ' + esc(i.name) + '</b>'
-        + '<div class="muted">' + esc(i.category) + ' · ' + i.priceCoins + ' coins · '
+        + '<div class="muted">' + esc(i.category) + ' · <img class="coinIcon" src="/coin.png" alt="">' + i.priceCoins + ' coins · '
         + esc(i.status) + ' · owners ' + i.owners + (i.exclusive ? ' · exclusive' : '') + '</div>'
         + '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">'
         + '<button type="button" data-shop-edit="' + i.id + '">Edit</button>'
@@ -3844,7 +3845,7 @@ function loadShopAdmin() {
     $('shopRequests').innerHTML = '<b>Coin requests</b>' + (pending.length
       ? pending.map(function (r) {
           return '<div style="display:flex;gap:8px;align-items:center;margin-top:8px">'
-            + '<span style="flex:1">@' + esc(r.username) + ' wants ' + r.amount + ' coins</span>'
+            + '<span style="flex:1">@' + esc(r.username) + ' wants <img class="coinIcon" src="/coin.png" alt="">' + r.amount + ' coins</span>'
             + '<button type="button" data-coin-approve="' + r.id + '">Approve</button>'
             + '<button type="button" data-coin-reject="' + r.id + '">Reject</button></div>';
         }).join('')
