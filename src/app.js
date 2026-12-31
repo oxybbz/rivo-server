@@ -186,8 +186,8 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 166,
-  latestVersionName: '0.01.165',
+  latestVersionCode: 167,
+  latestVersionName: '0.01.166',
   // Own redirect endpoint: resolves whichever release asset name was
   // actually uploaded (rivo.apk or rivo-<version>.apk), so an asset
   // naming mismatch can never break in-app update downloads again.
@@ -424,6 +424,10 @@ function publicUser(row, { includeEmail = false } = {}) {
   if (row.followers_count !== undefined) user.followersCount = Number(row.followers_count);
   if (row.following_count !== undefined) user.followingCount = Number(row.following_count);
   if (row.is_following !== undefined) user.isFollowing = Boolean(row.is_following);
+  if (row.follows_me !== undefined) {
+    user.followsMe = Boolean(row.follows_me);
+    user.isFriend = Boolean(user.isFollowing && user.followsMe);
+  }
   if (row.is_muted !== undefined) user.isMuted = Boolean(row.is_muted);
   return user;
 }
@@ -6759,7 +6763,8 @@ async function createApp(options = {}) {
       COALESCE(pc.c, 0) AS posts_count,
       (COALESCE(fer.c, 0) + COALESCE(u.demo_followers, 0)) AS followers_count,
       COALESCE(fing.c, 0) AS following_count,
-      (mf.follower_id IS NOT NULL) AS is_following
+      (mf.follower_id IS NOT NULL) AS is_following,
+      (fm.follower_id IS NOT NULL) AS follows_me
     FROM users u
     LEFT JOIN (
       SELECT p2.user_id, COUNT(DISTINCT p2.id) AS c FROM posts p2
@@ -6774,7 +6779,8 @@ async function createApp(options = {}) {
     ) pc ON pc.user_id = u.id
     LEFT JOIN (SELECT following_id, COUNT(*) AS c FROM follows GROUP BY following_id) fer ON fer.following_id = u.id
     LEFT JOIN (SELECT follower_id, COUNT(*) AS c FROM follows GROUP BY follower_id) fing ON fing.follower_id = u.id
-    LEFT JOIN follows mf ON mf.follower_id = $ME AND mf.following_id = u.id`;
+    LEFT JOIN follows mf ON mf.follower_id = $ME AND mf.following_id = u.id
+    LEFT JOIN follows fm ON fm.follower_id = u.id AND fm.following_id = $ME`;
 
   app.get('/api/me', auth, wrap(async (req, res) => {
     const sql = `${profileSelect.replaceAll('$ME', '$2')} WHERE u.id = $1`;
@@ -6969,6 +6975,15 @@ async function createApp(options = {}) {
     return res.json({ user });
   }));
 
+  async function followFlags(meId, targetId, following, requested) {
+    const { rows } = await query(
+      'SELECT follower_id FROM follows WHERE follower_id = $1 AND following_id = $2',
+      [targetId, meId]
+    );
+    const followsMe = rows.length > 0;
+    return { following, requested, followsMe, isFriend: Boolean(following && followsMe) };
+  }
+
   app.post('/api/users/:id/follow', auth, wrap(async (req, res) => {
     const targetId = parseId(req.params.id);
     if (!targetId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
@@ -6979,7 +6994,7 @@ async function createApp(options = {}) {
       return fail(res, 403, 'BLOCKED', 'You cannot follow this user');
     }
     const already = await query('SELECT follower_id FROM follows WHERE follower_id = $1 AND following_id = $2', [req.userId, targetId]);
-    if (already.rows[0]) return res.json({ following: true, requested: false });
+    if (already.rows[0]) return res.json(await followFlags(req.userId, targetId, true, false));
     if (!(await settingAllows(targetId, req.userId, 'whoCanFollow'))) {
       return fail(res, 403, 'FOLLOW_NOT_ALLOWED', 'This user does not allow new followers');
     }
@@ -6991,7 +7006,7 @@ async function createApp(options = {}) {
         `INSERT INTO follow_requests (requester_id, target_id) VALUES ($1, $2)
          ON CONFLICT DO NOTHING RETURNING requester_id`, [req.userId, targetId]);
       if (ins.rows.length > 0) await notify(targetId, req.userId, 'follow_request');
-      return res.json({ following: false, requested: true });
+      return res.json(await followFlags(req.userId, targetId, false, true));
     }
     const { rows } = await query(
       `INSERT INTO follows (follower_id, following_id) VALUES ($1, $2)
@@ -7007,7 +7022,7 @@ async function createApp(options = {}) {
         [targetId, req.userId]
       );
     }
-    return res.json({ following: true, requested: false });
+    return res.json(await followFlags(req.userId, targetId, true, false));
   }));
 
   app.delete('/api/users/:id/follow', auth, wrap(async (req, res) => {
@@ -7015,7 +7030,7 @@ async function createApp(options = {}) {
     if (!targetId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
     await query('DELETE FROM follows WHERE follower_id = $1 AND following_id = $2', [req.userId, targetId]);
     await query('DELETE FROM follow_requests WHERE requester_id = $1 AND target_id = $2', [req.userId, targetId]);
-    return res.json({ following: false, requested: false });
+    return res.json(await followFlags(req.userId, targetId, false, false));
   }));
 
   // ---------- Blocks ----------
@@ -7102,6 +7117,7 @@ async function createApp(options = {}) {
          (COALESCE(fer.c, 0) + COALESCE(u.demo_followers, 0)) AS followers_count,
          COALESCE(fing.c, 0) AS following_count,
          false AS is_following,
+         (fm.follower_id IS NOT NULL) AS follows_me,
          COALESCE(mut.c, 0) AS mutual_count
        FROM users u
        LEFT JOIN (
@@ -7117,6 +7133,7 @@ async function createApp(options = {}) {
        ) pc ON pc.user_id = u.id
        LEFT JOIN (SELECT following_id, COUNT(*) AS c FROM follows GROUP BY following_id) fer ON fer.following_id = u.id
        LEFT JOIN (SELECT follower_id, COUNT(*) AS c FROM follows GROUP BY follower_id) fing ON fing.follower_id = u.id
+       LEFT JOIN follows fm ON fm.follower_id = u.id AND fm.following_id = $1
        LEFT JOIN (
          SELECT f2.following_id AS uid, COUNT(*) AS c
          FROM follows f1
@@ -9226,9 +9243,11 @@ async function createApp(options = {}) {
     const { rows } = await query(
       `SELECT u.*,
          (f.following_id IS NOT NULL) AS is_following,
+         (fm.follower_id IS NOT NULL) AS follows_me,
          (fc.contact_id IS NOT NULL) AS is_favorite
        FROM users u
        LEFT JOIN follows f ON f.follower_id = $1 AND f.following_id = u.id
+       LEFT JOIN follows fm ON fm.follower_id = u.id AND fm.following_id = $1
        LEFT JOIN favorite_contacts fc ON fc.user_id = $1 AND fc.contact_id = u.id
        WHERE u.id <> $1 AND COALESCE(u.banned, false) = false
          AND u.id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = $1)
@@ -9710,8 +9729,12 @@ async function createApp(options = {}) {
     params.push(limit, offset);
     const { rows } = await query(
       `SELECT n.*, u.name AS actor_name, u.username AS actor_username, u.avatar_url AS actor_avatar_url,
-         u.is_admin AS actor_is_admin, u.verified_until AS actor_verified_until
+         u.is_admin AS actor_is_admin, u.verified_until AS actor_verified_until,
+         (mf.follower_id IS NOT NULL) AS actor_is_following,
+         (fm.follower_id IS NOT NULL) AS actor_follows_me
        FROM notifications n JOIN users u ON u.id = n.actor_id
+       LEFT JOIN follows mf ON mf.follower_id = $1 AND mf.following_id = u.id
+       LEFT JOIN follows fm ON fm.follower_id = u.id AND fm.following_id = $1
        WHERE n.user_id = $1${cursorSql}
        ORDER BY n.created_at DESC, n.id DESC
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -9747,6 +9770,9 @@ async function createApp(options = {}) {
             username: r.actor_username, is_admin: r.actor_is_admin,
             verified_until: r.actor_verified_until,
           }),
+          isFollowing: Boolean(r.actor_is_following),
+          followsMe: Boolean(r.actor_follows_me),
+          isFriend: Boolean(r.actor_is_following && r.actor_follows_me),
         },
       })),
     });
