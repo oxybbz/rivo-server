@@ -1697,6 +1697,19 @@ async function main() {
       && announcement.text.includes('Rivo update')
       && announcement.text.includes('New features are live')
       && announcement.actor.username === 'bossadmin');
+    r = await req('POST', '/api/admin/ai-message', {
+      token: boss.token,
+      body: { username: 'victim', aiKey: 'oxy', text: 'Hi! Ami Oxy. Rivo test message' },
+    });
+    check('admin ai-message sends DM from oxy.ai',
+      r.status === 200 && r.data.from === 'oxy.ai' && Boolean(r.data.messageId));
+    r = await req('GET', '/api/notifications', { token: victim.token });
+    check('ai-message creates message notification',
+      r.data.notifications.some((n) => n.type === 'message' && n.actor.username === 'oxy.ai'));
+    r = await req('POST', '/api/admin/ai-message', {
+      token: victim.token, body: { username: 'victim', text: 'nope' },
+    });
+    check('non-admin ai-message refused', r.status === 403);
     await req('POST', `/api/admin/users/${plain.user.id}/ban`, {
       token: boss.token, body: { banned: false },
     });
