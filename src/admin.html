@@ -641,6 +641,14 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="7"/><path d="M12 2v3M5 5l2 2M19 5l-2 2"/><circle cx="9.5" cy="12" r=".6" fill="currentColor"/><circle cx="14.5" cy="12" r=".6" fill="currentColor"/><path d="M9.5 16c1.5 1.2 3.5 1.2 5 0"/></svg>
         <span class="nav-label">Profile stickers</span>
       </button>
+      <button type="button" data-tab="animavatar">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="10" r="6"/><path d="M9.5 10h.01M14.5 10h.01M9 13.5c1 1 5 1 6 0M5 21c1-2.5 4-4 7-4s6 1.5 7 4"/></svg>
+        <span class="nav-label">AI Avatar</span>
+      </button>
+      <button type="button" data-tab="shop">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v10M15 9.5c-.6-1-1.7-1.5-3-1.5-1.7 0-3 .9-3 2.2 0 3 6 1.6 6 4.1 0 1.3-1.3 2.2-3 2.2-1.3 0-2.4-.5-3-1.5"/></svg>
+        <span class="nav-label">Coin Shop</span>
+      </button>
       <button type="button" data-tab="comments">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5z"/></svg>
         <span class="nav-label">Comments</span>
@@ -971,6 +979,135 @@
         <b>Built-in stickers</b>
         <p class="muted" style="margin:6px 0 12px">These 12 come with Rivo and cannot be edited or deleted.</p>
         <div class="sticker-list" id="builtinStickerList"></div>
+      </div>
+    </section>
+
+    <section id="tab-animavatar" class="hidden">
+      <div class="card" style="margin-bottom:16px">
+        <h2 style="font-size:20px;font-weight:800;margin-bottom:6px">AI Animated Avatar Creator</h2>
+        <p class="muted" style="margin-bottom:14px">Upload a character PNG/JPG/WebP. Background removal runs in this browser (AI model downloads once, ~40 MB). Then tap the two eye positions, preview the idle animation, export animated APNG/GIF and publish to the decoration shop. Drafts are saved on the server as soon as you upload, so nothing is lost.</p>
+        <div class="settings-grid">
+          <div><label for="aaName">Name</label><input id="aaName" type="text" maxlength="60" placeholder="e.g. Pink Ghost"></div>
+          <div><label for="aaDesc">Description</label><input id="aaDesc" type="text" maxlength="300"></div>
+          <div><label for="aaCategory">Category</label><select id="aaCategory">
+            <option value="animated">Animated</option><option value="special">Special</option>
+            <option value="gaming">Gaming</option><option value="seasonal">Seasonal</option></select></div>
+          <div><label class="ad-check"><input id="aaPremium" type="checkbox"> Premium only (off = free)</label></div>
+          <div><label for="aaFile">Character image</label><input id="aaFile" type="file" accept="image/png,image/jpeg,image/webp">
+            <div class="muted" id="aaUploadState" style="font-size:12.5px;margin-top:4px"></div></div>
+          <div><label for="aaTolerance">Manual tolerance (fallback cleanup)</label>
+            <input id="aaTolerance" type="range" min="0" max="120" value="36"></div>
+        </div>
+        <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:14px">
+          <div><b>Before</b><br><img id="aaBefore" alt="" style="width:220px;height:220px;object-fit:contain;background:repeating-conic-gradient(#333 0 25%,#222 0 50%) 0 0/24px 24px;border-radius:16px"></div>
+          <div><b>After (tap eyes here)</b><br>
+            <canvas id="aaCanvas" width="440" height="440" style="width:220px;height:220px;background:repeating-conic-gradient(#333 0 25%,#222 0 50%) 0 0/24px 24px;border-radius:16px;touch-action:none"></canvas>
+            <div class="muted" id="aaEyeState" style="font-size:12.5px">Eyes: not set — tap left eye, then right eye.</div></div>
+          <div><b>Animation preview</b><br>
+            <canvas id="aaPreview" width="440" height="440" style="width:220px;height:220px;background:#111;border-radius:50%"></canvas></div>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px;align-items:center">
+          <button id="aaRemoveBg" class="primary" type="button">Remove background (AI)</button>
+          <button id="aaBrushErase" type="button">Brush: erase</button>
+          <button id="aaBrushRestore" type="button">Brush: restore</button>
+          <button id="aaBrushOff" type="button">Brush off (tap eyes)</button>
+          <button id="aaToleranceApply" type="button">Apply tolerance cleanup</button>
+          <span class="muted" id="aaBgState"></span>
+        </div>
+        <div class="settings-grid" style="margin-top:14px">
+          <div><label for="aaSpeed">Speed</label><input id="aaSpeed" type="range" min="40" max="220" value="100"></div>
+          <div><label for="aaDuration">Loop seconds</label><input id="aaDuration" type="range" min="2" max="8" value="4"></div>
+          <div><label class="ad-check"><input id="aaFloat" type="checkbox" checked> Float</label>
+               <label class="ad-check"><input id="aaBreath" type="checkbox" checked> Breathing</label>
+               <label class="ad-check"><input id="aaSway" type="checkbox" checked> Sway</label>
+               <label class="ad-check"><input id="aaGlow" type="checkbox" checked> Soft glow</label>
+               <label class="ad-check"><input id="aaBlink" type="checkbox" checked> Eye blink</label>
+               <label class="ad-check"><input id="aaLoop" type="checkbox" checked> Loop</label></div>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px;align-items:center">
+          <button id="aaPlayPause" type="button">Pause preview</button>
+          <button id="aaRegenerate" type="button">Regenerate</button>
+          <button id="aaReset" type="button">Reset</button>
+          <button id="aaExportApng" class="primary" type="button">Export APNG + publish draft</button>
+          <button id="aaExportGif" type="button">Export GIF + publish draft</button>
+          <button id="aaSaveDraft" type="button">Save draft</button>
+          <span class="muted" id="aaResult"></span>
+        </div>
+      </div>
+      <div class="card">
+        <div class="toolbar"><b style="flex:1">Animated avatars</b>
+          <button id="aaRefresh" type="button">Refresh</button></div>
+        <div class="sticker-list" id="aaList"></div>
+        <div id="aaEmpty" class="empty hidden">No animated avatars yet.</div>
+      </div>
+    </section>
+
+    <section id="tab-shop" class="hidden">
+      <div class="card" style="margin-bottom:16px">
+        <h2 style="font-size:20px;font-weight:800;margin-bottom:6px">Coin Shop management</h2>
+        <p class="muted">Create items for the Rivo Coin Shop. Price 0 = free. Upload image/GIF or a video background (profile/chat) — it previews autoplay muted loop in the shop.</p>
+        <div class="settings-grid">
+          <div><label for="shopName">Item name</label><input id="shopName" type="text" maxlength="80"></div>
+          <div><label for="shopDesc">Description</label><input id="shopDesc" type="text" maxlength="400"></div>
+          <div><label for="shopCategory">Category</label><select id="shopCategory">
+            <option value="avatar">Avatar</option><option value="banner">Profile Banner</option>
+            <option value="effects">Profile Effects</option><option value="decorations">Decorations</option>
+            <option value="appearance">Appearance</option><option value="badges">Badges</option>
+            <option value="chat">Chat</option><option value="stickers">Stickers &amp; Emojis</option>
+            <option value="backgrounds">Video Backgrounds</option><option value="special">Special</option></select></div>
+          <div><label for="shopEquipType">Equip type</label><select id="shopEquipType">
+            <option value="banner_video">Profile video background</option>
+            <option value="chat_bg_video">Chat video background</option>
+            <option value="banner">Profile banner (image/gradient)</option>
+            <option value="decoration">Avatar decoration</option>
+            <option value="animated_avatar">Animated avatar</option>
+            <option value="profile_effect">Profile effect</option>
+            <option value="name_color">Name colour</option>
+            <option value="profile_bg">Profile background</option>
+            <option value="badge">Badge</option>
+            <option value="chat_theme">Chat theme</option>
+            <option value="chat_bg">Chat background</option>
+            <option value="sticker_pack">Sticker pack</option>
+            <option value="emoji_pack">Emoji pack</option></select></div>
+          <div><label for="shopPrice">Price (Rivo coins, 0 = free)</label><input id="shopPrice" type="number" min="0" value="0"></div>
+          <div><label for="shopEquipId">Equip ID / value (decoration id, badge id, colour, gradient)</label><input id="shopEquipId" type="text"></div>
+          <div><label for="shopFile">Image / GIF / video file</label><input id="shopFile" type="file" accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm"></div>
+          <div><label for="shopStatus">Status</label><select id="shopStatus">
+            <option value="published">Published</option><option value="hidden">Hidden</option>
+            <option value="archived">Archived</option></select></div>
+          <div><label for="shopLimited">Limited until (optional)</label><input id="shopLimited" type="datetime-local"></div>
+          <div><label for="shopLimit">Purchase limit (optional)</label><input id="shopLimit" type="number" min="1"></div>
+          <div><label class="ad-check"><input id="shopPremium" type="checkbox"> Premium only</label>
+               <label class="ad-check"><input id="shopFeatured" type="checkbox"> Featured</label>
+               <label class="ad-check"><input id="shopExclusive" type="checkbox"> Exclusive (hidden, gift only)</label></div>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px;align-items:center">
+          <button id="shopSave" class="primary" type="button">Create item</button>
+          <button id="shopCancel" type="button" class="hidden">Cancel edit</button>
+          <span class="muted" id="shopResult"></span>
+        </div>
+      </div>
+      <div class="card" style="margin-bottom:16px">
+        <b>Coins, gifts and item bans</b>
+        <div class="settings-grid" style="margin-top:10px">
+          <div><label for="shopUser">User (username / ID / email)</label><input id="shopUser" type="text"></div>
+          <div><label for="shopCoinAmount">Coins (+ grant / − deduct)</label><input id="shopCoinAmount" type="number" value="100"></div>
+          <div><label for="shopGiftItem">Item ID (gift / ban)</label><input id="shopGiftItem" type="number"></div>
+          <div><label for="shopGiftMsg">Gift message / ban reason</label><input id="shopGiftMsg" type="text"></div>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
+          <button id="shopGrantCoins" type="button">Grant / deduct coins</button>
+          <button id="shopGiftBtn" type="button">Gift item (no coin deduction)</button>
+          <button id="shopBanBtn" type="button">Ban + revoke item</button>
+          <button id="shopRestoreBtn" type="button">Restore item</button>
+          <span class="muted" id="shopActionResult"></span>
+        </div>
+        <div id="shopRequests" style="margin-top:14px"></div>
+      </div>
+      <div class="card">
+        <div class="toolbar"><b style="flex:1">Shop items</b>
+          <button id="shopRefresh" type="button">Refresh</button></div>
+        <div class="sticker-list" id="shopList"></div>
       </div>
     </section>
 
@@ -1467,6 +1604,8 @@ var PAGE_TITLES = {
   music: ['Music', 'Licensed tracks available in the app library.'],
   ads: ['Ads', 'Create and manage ads shown in the app, labelled "Ad".'],
   stickers: ['Profile stickers', 'Make stickers users put on their profile pic.'],
+  animavatar: ['AI Animated Avatar', 'Create animated avatars with AI background removal.'],
+  shop: ['Coin Shop', 'Shop items, coins, gifts and item bans.'],
   settings: ['Settings', 'Panel theme, blue-tick price, payment numbers and app version.'],
   comments: ['Comments', 'Search and remove comments.'],
   audit: ['Audit log', 'Every admin action, recorded.'],
@@ -1487,7 +1626,7 @@ $('tabs').addEventListener('click', function (e) {
   Array.prototype.forEach.call($('tabs').children, function (b) {
     b.classList.toggle('active', b === btn);
   });
-  ['dashboard', 'users', 'posts', 'groups', 'payments', 'reports', 'music', 'ads', 'stickers', 'comments', 'devices', 'audit', 'settings', 'announce'].forEach(function (name) {
+  ['dashboard', 'users', 'posts', 'groups', 'payments', 'reports', 'music', 'ads', 'stickers', 'animavatar', 'shop', 'comments', 'devices', 'audit', 'settings', 'announce'].forEach(function (name) {
     $('tab-' + name).classList.toggle('hidden', name !== tab);
   });
   updatePageHead(tab);
@@ -1500,6 +1639,8 @@ $('tabs').addEventListener('click', function (e) {
   if (tab === 'music') loadMusic();
   if (tab === 'ads') loadAds();
   if (tab === 'stickers') loadProfileStickers();
+  if (tab === 'animavatar') loadAnimAvatars();
+  if (tab === 'shop') loadShopAdmin();
   if (tab === 'comments') loadComments();
   if (tab === 'devices') loadDevices();
   if (tab === 'audit') loadAudit();
@@ -3299,6 +3440,519 @@ if (darkSchemeQuery) {
   else if (darkSchemeQuery.addListener) darkSchemeQuery.addListener(onSchemeChange);
 }
 applyTheme(false);
+
+/* ---------- AI Animated Avatar Creator ---------- */
+var aa = { id: null, originalUrl: null, img: null, cutout: null, eyes: [],
+  brush: null, playing: true, seed: Math.random() * 10, raf: 0, start: 0 };
+function aaState(id, text) { $(id).textContent = text; }
+function aaFileToBase64(file) {
+  return new Promise(function (resolve, reject) {
+    var r = new FileReader();
+    r.onload = function () { resolve(String(r.result).split(',')[1]); };
+    r.onerror = reject; r.readAsDataURL(file);
+  });
+}
+function aaBlobToBase64(blob) {
+  return new Promise(function (resolve, reject) {
+    var r = new FileReader();
+    r.onload = function () { resolve(String(r.result).split(',')[1]); };
+    r.onerror = reject; r.readAsDataURL(blob);
+  });
+}
+function aaUploadBlob(blob, mime) {
+  return aaBlobToBase64(blob).then(function (b64) {
+    return api('POST', '/api/media', { kind: 'image', mimeType: mime, dataBase64: b64 });
+  });
+}
+function aaDrawCutout() {
+  var c = $('aaCanvas'), ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+  if (aa.cutout) ctx.drawImage(aa.cutout, 0, 0, c.width, c.height);
+  aa.eyes.forEach(function (e) {
+    ctx.strokeStyle = '#22c55e'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(e.x * c.width, e.y * c.height, 14, 0, 7); ctx.stroke();
+  });
+}
+function aaSettings() {
+  return { eyes: aa.eyes, speed: Number($('aaSpeed').value),
+    duration: Number($('aaDuration').value), float: $('aaFloat').checked,
+    breath: $('aaBreath').checked, sway: $('aaSway').checked,
+    glow: $('aaGlow').checked, blink: $('aaBlink').checked, loop: $('aaLoop').checked };
+}
+function aaPayload(status) {
+  return { name: $('aaName').value.trim() || 'Animated avatar',
+    description: $('aaDesc').value, category: $('aaCategory').value,
+    premiumOnly: $('aaPremium').checked, status: status || 'draft',
+    originalUrl: aa.originalUrl, settings: aaSettings() };
+}
+function aaSaveDraft(status, extra) {
+  var body = Object.assign(aaPayload(status), extra || {});
+  var req = aa.id ? api('PATCH', '/api/admin/animated-avatars/' + aa.id, body)
+    : api('POST', '/api/admin/animated-avatars', body);
+  return req.then(function (d) { aa.id = d.avatar.id; return d.avatar; });
+}
+$('aaFile').addEventListener('change', function () {
+  var file = $('aaFile').files[0]; if (!file) return;
+  aaState('aaUploadState', 'Uploading original (draft saved on server)...');
+  aaUploadBlob(file, file.type).then(function (d) {
+    aa.originalUrl = d.url;
+    $('aaBefore').src = URL.createObjectURL(file);
+    var img = new Image();
+    img.onload = function () {
+      aa.img = img;
+      var c = document.createElement('canvas'); c.width = 440; c.height = 440;
+      var scale = Math.min(440 / img.width, 440 / img.height);
+      var w = img.width * scale, h = img.height * scale;
+      c.getContext('2d').drawImage(img, (440 - w) / 2, (440 - h) / 2, w, h);
+      aa.cutout = c; aa.eyes = []; aaDrawCutout(); aaStartPreview();
+    };
+    img.src = URL.createObjectURL(file);
+    return aaSaveDraft('draft');
+  }).then(function () {
+    aaState('aaUploadState', 'Original saved as draft #' + aa.id + '. Now remove background.');
+  }).catch(function (e) { aaState('aaUploadState', 'Upload failed: ' + e.message + ' — retry.'); });
+});
+$('aaRemoveBg').addEventListener('click', function () {
+  var file = $('aaFile').files[0];
+  if (!file && !aa.originalUrl) { aaState('aaBgState', 'Upload an image first.'); return; }
+  aaState('aaBgState', 'Loading AI model (first time downloads ~40 MB)...');
+  import('https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.7.0/+esm')
+    .then(function (mod) {
+      aaState('aaBgState', 'Removing background...');
+      var source = file || aa.originalUrl;
+      return mod.removeBackground(source, {
+        progress: function (key, current, total) {
+          if (total) aaState('aaBgState', 'Model ' + Math.round(current / total * 100) + '%');
+        } });
+    }).then(function (blob) {
+      var img = new Image();
+      img.onload = function () {
+        var c = document.createElement('canvas'); c.width = 440; c.height = 440;
+        var scale = Math.min(440 / img.width, 440 / img.height);
+        var w = img.width * scale, h = img.height * scale;
+        c.getContext('2d').drawImage(img, (440 - w) / 2, (440 - h) / 2, w, h);
+        aa.cutout = c; aaDrawCutout(); aaStartPreview();
+        aaState('aaBgState', 'Background removed. Tap the two eyes, fix edges with brush if needed.');
+        return aaUploadBlob(blob, 'image/png');
+      };
+      img.src = URL.createObjectURL(blob);
+      return null;
+    }).then(function (d) {
+      if (d) return aaSaveDraft('draft', { cutoutUrl: d.url });
+    }).catch(function (e) {
+      aaState('aaBgState', 'AI background removal failed (' + e.message
+        + '). Check internet and press Remove background again, or use tolerance cleanup + brush. No fake result was saved.');
+    });
+});
+$('aaToleranceApply').addEventListener('click', function () {
+  if (!aa.cutout) return;
+  var tol = Number($('aaTolerance').value);
+  var c = aa.cutout, ctx = c.getContext('2d');
+  var data = ctx.getImageData(0, 0, c.width, c.height), px = data.data;
+  var corners = [0, (c.width - 1) * 4, (c.height - 1) * c.width * 4,
+    ((c.height - 1) * c.width + c.width - 1) * 4];
+  var bg = [0, 1, 2].map(function (i) {
+    return corners.reduce(function (a, o) { return a + px[o + i]; }, 0) / 4; });
+  for (var i = 0; i < px.length; i += 4) {
+    var dist = Math.abs(px[i] - bg[0]) + Math.abs(px[i + 1] - bg[1]) + Math.abs(px[i + 2] - bg[2]);
+    if (dist < tol * 3) px[i + 3] = 0;
+    else if (dist < tol * 4.5) px[i + 3] = Math.min(px[i + 3], 140);
+  }
+  ctx.putImageData(data, 0, 0); aaDrawCutout();
+  aaState('aaBgState', 'Tolerance cleanup applied. Brush can fix edges.');
+});
+$('aaBrushErase').addEventListener('click', function () { aa.brush = 'erase'; });
+$('aaBrushRestore').addEventListener('click', function () { aa.brush = 'restore'; });
+$('aaBrushOff').addEventListener('click', function () { aa.brush = null; });
+$('aaCanvas').addEventListener('pointerdown', function (e) {
+  var rect = e.target.getBoundingClientRect();
+  var x = (e.clientX - rect.left) / rect.width, y = (e.clientY - rect.top) / rect.height;
+  if (aa.brush && aa.cutout) {
+    var ctx = aa.cutout.getContext('2d');
+    ctx.save();
+    if (aa.brush === 'erase') ctx.globalCompositeOperation = 'destination-out';
+    ctx.beginPath(); ctx.arc(x * 440, y * 440, 26, 0, 7);
+    if (aa.brush === 'restore' && aa.img) {
+      ctx.clip();
+      var scale = Math.min(440 / aa.img.width, 440 / aa.img.height);
+      var w = aa.img.width * scale, h = aa.img.height * scale;
+      ctx.drawImage(aa.img, (440 - w) / 2, (440 - h) / 2, w, h);
+    } else { ctx.fill(); }
+    ctx.restore(); aaDrawCutout(); return;
+  }
+  if (aa.eyes.length >= 2) aa.eyes = [];
+  aa.eyes.push({ x: x, y: y });
+  aaState('aaEyeState', 'Eyes: ' + aa.eyes.length + '/2 set'
+    + (aa.eyes.length === 2 ? ' — blink will use these.' : ' — tap the other eye.'));
+  aaDrawCutout();
+});
+function aaFrame(ctx, size, t) {
+  var s = aaSettings();
+  var speed = s.speed / 100;
+  var phase = t * speed;
+  ctx.clearRect(0, 0, size, size);
+  if (!aa.cutout) return;
+  var floatY = s.float ? Math.sin(phase * 2) * size * 0.018 : 0;
+  var breath = s.breath ? 1 + Math.sin(phase * 2 + 0.6) * 0.016 : 1;
+  var sway = s.sway ? Math.sin(phase * 1.4) * 0.022 : 0;
+  ctx.save();
+  ctx.translate(size / 2, size / 2 + floatY);
+  ctx.rotate(sway); ctx.scale(breath, breath);
+  if (s.glow) { ctx.shadowColor = 'rgba(168,85,247,.85)'; ctx.shadowBlur = size * 0.06; }
+  ctx.drawImage(aa.cutout, -size / 2, -size / 2, size, size);
+  ctx.shadowBlur = 0;
+  if (s.blink && aa.eyes.length === 2) {
+    var cycle = (phase + aa.seed) % 3.4;
+    var close = cycle < 0.22 ? Math.sin(cycle / 0.22 * Math.PI) : 0;
+    if (close > 0.02) {
+      ctx.fillStyle = 'rgba(30,20,25,.92)';
+      aa.eyes.forEach(function (e) {
+        var ex = (e.x - 0.5) * size, ey = (e.y - 0.5) * size;
+        ctx.beginPath();
+        ctx.ellipse(ex, ey, size * 0.045, size * 0.045 * close, 0, 0, 7);
+        ctx.fill();
+      });
+    }
+  }
+  ctx.restore();
+}
+function aaStartPreview() {
+  cancelAnimationFrame(aa.raf); aa.start = performance.now();
+  var step = function (now) {
+    if (aa.playing) aaFrame($('aaPreview').getContext('2d'), 440, (now - aa.start) / 1000);
+    aa.raf = requestAnimationFrame(step);
+  };
+  aa.raf = requestAnimationFrame(step);
+}
+$('aaPlayPause').addEventListener('click', function () {
+  aa.playing = !aa.playing;
+  $('aaPlayPause').textContent = aa.playing ? 'Pause preview' : 'Play preview';
+});
+$('aaRegenerate').addEventListener('click', function () {
+  aa.seed = Math.random() * 10; aa.start = performance.now(); aaStartPreview();
+});
+$('aaReset').addEventListener('click', function () {
+  aa.eyes = []; aa.seed = Math.random() * 10;
+  $('aaSpeed').value = 100; $('aaDuration').value = 4;
+  aaDrawCutout(); aaState('aaEyeState', 'Eyes reset — tap left eye, then right eye.');
+});
+$('aaSaveDraft').addEventListener('click', function () {
+  aaSaveDraft('draft').then(function () {
+    aaState('aaResult', 'Draft saved (#' + aa.id + ').'); loadAnimAvatars();
+  }).catch(function (e) { aaState('aaResult', e.message); });
+});
+/* APNG encoder: full-frame PNGs -> acTL/fcTL/fdAT */
+var aaCrcTable = null;
+function aaCrc32(bytes) {
+  if (!aaCrcTable) {
+    aaCrcTable = [];
+    for (var n = 0; n < 256; n++) {
+      var c = n;
+      for (var k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      aaCrcTable[n] = c >>> 0;
+    }
+  }
+  var crc = 0xffffffff;
+  for (var i = 0; i < bytes.length; i++) crc = aaCrcTable[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+function aaChunk(type, data) {
+  var out = new Uint8Array(12 + data.length);
+  var view = new DataView(out.buffer);
+  view.setUint32(0, data.length);
+  for (var i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8);
+  view.setUint32(8 + data.length, aaCrc32(out.subarray(4, 8 + data.length)));
+  return out;
+}
+function aaPngParts(bytes) {
+  var parts = { ihdr: null, idat: [] }, off = 8;
+  while (off < bytes.length) {
+    var len = new DataView(bytes.buffer, bytes.byteOffset + off).getUint32(0);
+    var type = String.fromCharCode(bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]);
+    var data = bytes.subarray(off + 8, off + 8 + len);
+    if (type === 'IHDR') parts.ihdr = data;
+    if (type === 'IDAT') parts.idat.push(data);
+    off += 12 + len;
+  }
+  return parts;
+}
+function aaEncodeApng(frames, delayMs) {
+  var seq = 0, chunks = [new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])];
+  var first = aaPngParts(frames[0]);
+  chunks.push(aaChunk('IHDR', first.ihdr));
+  var actl = new Uint8Array(8), av = new DataView(actl.buffer);
+  av.setUint32(0, frames.length); av.setUint32(4, 0);
+  chunks.push(aaChunk('acTL', actl));
+  frames.forEach(function (frameBytes, idx) {
+    var parts = aaPngParts(frameBytes);
+    var fctl = new Uint8Array(26), fv = new DataView(fctl.buffer);
+    fv.setUint32(0, seq++);
+    fv.setUint32(4, 320); fv.setUint32(8, 320);
+    fv.setUint32(12, 0); fv.setUint32(16, 0);
+    fv.setUint16(20, delayMs); fv.setUint16(22, 1000);
+    fctl[24] = 0; fctl[25] = 0;
+    chunks.push(aaChunk('fcTL', fctl));
+    parts.idat.forEach(function (idat) {
+      if (idx === 0) { chunks.push(aaChunk('IDAT', idat)); }
+      else {
+        var fdat = new Uint8Array(4 + idat.length);
+        new DataView(fdat.buffer).setUint32(0, seq++);
+        fdat.set(idat, 4);
+        chunks.push(aaChunk('fdAT', fdat));
+      }
+    });
+  });
+  chunks.push(aaChunk('IEND', new Uint8Array(0)));
+  return new Blob(chunks, { type: 'image/png' });
+}
+function aaCaptureFrames(count, size) {
+  var canvas = document.createElement('canvas');
+  canvas.width = size; canvas.height = size;
+  var ctx = canvas.getContext('2d');
+  var duration = Number($('aaDuration').value);
+  var frames = [];
+  var chain = Promise.resolve();
+  for (var i = 0; i < count; i++) {
+    (function (i) {
+      chain = chain.then(function () {
+        aaFrame(ctx, size, i / count * duration);
+        return new Promise(function (resolve) {
+          canvas.toBlob(function (blob) {
+            blob.arrayBuffer().then(function (buf) {
+              frames.push(new Uint8Array(buf)); resolve();
+            });
+          }, 'image/png');
+        });
+      });
+    })(i);
+  }
+  return chain.then(function () { return frames; });
+}
+function aaExport(format) {
+  if (!aa.cutout) { aaState('aaResult', 'Upload an image first.'); return; }
+  aaState('aaResult', 'Rendering frames...');
+  var count = 24, duration = Number($('aaDuration').value);
+  var delayMs = Math.round(duration * 1000 / count);
+  aaCaptureFrames(count, 320).then(function (frames) {
+    if (format === 'apng') {
+      return { blob: aaEncodeApng(frames, delayMs), mime: 'image/png', format: 'apng' };
+    }
+    return import('https://cdn.jsdelivr.net/npm/gifenc@1.0.3/+esm').then(function (mod) {
+      var gif = mod.GIFEncoder();
+      var canvas = document.createElement('canvas'); canvas.width = 320; canvas.height = 320;
+      var ctx = canvas.getContext('2d');
+      for (var i = 0; i < count; i++) {
+        aaFrame(ctx, 320, i / count * duration);
+        var data = ctx.getImageData(0, 0, 320, 320).data;
+        var palette = mod.quantize(data, 256, { format: 'rgba4444' });
+        var index = mod.applyPalette(data, palette, 'rgba4444');
+        gif.writeFrame(index, 320, 320, { palette: palette, delay: delayMs,
+          transparent: true, transparentIndex: 0 });
+      }
+      gif.finish();
+      return { blob: new Blob([gif.bytes()], { type: 'image/gif' }),
+        mime: 'image/gif', format: 'gif' };
+    });
+  }).then(function (out) {
+    aaState('aaResult', 'Uploading ' + out.format.toUpperCase() + ' (' +
+      Math.round(out.blob.size / 1024) + ' KB)...');
+    var thumbCanvas = document.createElement('canvas');
+    thumbCanvas.width = 160; thumbCanvas.height = 160;
+    aaFrame(thumbCanvas.getContext('2d'), 160, 0.4);
+    return Promise.all([
+      aaUploadBlob(out.blob, out.mime),
+      new Promise(function (resolve) {
+        thumbCanvas.toBlob(function (b) { resolve(aaUploadBlob(b, 'image/png')); }, 'image/png');
+      })]).then(function (ups) {
+        return aaSaveDraft('pending', { animatedUrl: ups[0].url,
+          thumbnailUrl: ups[1].url, format: out.format });
+      });
+  }).then(function () {
+    aaState('aaResult', 'Exported and saved as pending review. Approve/publish it in the list below.');
+    loadAnimAvatars();
+  }).catch(function (e) {
+    aaState('aaResult', 'Export failed: ' + e.message + ' — draft is kept, press export again to retry.');
+  });
+}
+$('aaExportApng').addEventListener('click', function () { aaExport('apng'); });
+$('aaExportGif').addEventListener('click', function () { aaExport('gif'); });
+function loadAnimAvatars() {
+  api('GET', '/api/admin/animated-avatars').then(function (d) {
+    $('aaEmpty').classList.toggle('hidden', d.avatars.length > 0);
+    $('aaList').innerHTML = d.avatars.map(function (a) {
+      var img = a.thumbnailUrl || a.animatedUrl || a.originalUrl || '';
+      return '<div class="sticker-item">'
+        + (img ? '<img src="' + esc(img) + '" alt="" style="width:72px;height:72px;object-fit:contain">' : '')
+        + '<b>' + esc(a.name) + '</b><div class="muted">' + esc(a.status) + ' · '
+        + esc(a.category) + ' · ' + (a.premiumOnly ? 'Premium' : 'Free')
+        + (a.format ? ' · ' + esc(a.format.toUpperCase()) : '') + '</div>'
+        + '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">'
+        + '<button type="button" data-aa-publish="' + a.id + '">Approve + publish</button>'
+        + '<button type="button" data-aa-unpublish="' + a.id + '">Unpublish</button>'
+        + '<button type="button" data-aa-reject="' + a.id + '">Reject</button>'
+        + '<button type="button" data-aa-delete="' + a.id + '">Delete</button>'
+        + '</div></div>';
+    }).join('');
+  }).catch(function (e) { aaState('aaResult', e.message); });
+}
+$('aaRefresh').addEventListener('click', loadAnimAvatars);
+$('aaList').addEventListener('click', function (e) {
+  var pub = e.target.getAttribute('data-aa-publish');
+  var unp = e.target.getAttribute('data-aa-unpublish');
+  var rej = e.target.getAttribute('data-aa-reject');
+  var del = e.target.getAttribute('data-aa-delete');
+  var done = function () { loadAnimAvatars(); };
+  if (pub) api('PATCH', '/api/admin/animated-avatars/' + pub, { status: 'published' }).then(done);
+  if (unp) api('PATCH', '/api/admin/animated-avatars/' + unp, { status: 'unpublished' }).then(done);
+  if (rej) api('PATCH', '/api/admin/animated-avatars/' + rej, { status: 'rejected' }).then(done);
+  if (del && confirm('Delete this animated avatar?')) {
+    api('DELETE', '/api/admin/animated-avatars/' + del).then(done);
+  }
+});
+
+/* ---------- Coin Shop management ---------- */
+var shopEditId = null;
+function shopUserBody() {
+  var v = $('shopUser').value.trim();
+  if (v.indexOf('@') > 0 && v.indexOf('.') > 0) return { email: v };
+  if (/^\d+$/.test(v)) return { userId: Number(v) };
+  return { username: v.replace(/^@/, '') };
+}
+function loadShopAdmin() {
+  api('GET', '/api/admin/shop/items').then(function (d) {
+    $('shopList').innerHTML = d.items.map(function (i) {
+      var media = i.videoUrl
+        ? '<video src="' + esc(i.videoUrl) + '" autoplay muted loop playsinline style="width:100%;height:80px;object-fit:cover;border-radius:10px"></video>'
+        : i.imageUrl ? '<img src="' + esc(i.imageUrl) + '" alt="" style="width:72px;height:72px;object-fit:contain">' : '';
+      return '<div class="sticker-item">' + media + '<b>#' + i.id + ' ' + esc(i.name) + '</b>'
+        + '<div class="muted">' + esc(i.category) + ' · ' + i.priceCoins + ' coins · '
+        + esc(i.status) + ' · owners ' + i.owners + (i.exclusive ? ' · exclusive' : '') + '</div>'
+        + '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">'
+        + '<button type="button" data-shop-edit="' + i.id + '">Edit</button>'
+        + '<button type="button" data-shop-toggle="' + i.id + '" data-status="'
+        + (i.status === 'published' ? 'hidden' : 'published') + '">'
+        + (i.status === 'published' ? 'Unpublish' : 'Publish') + '</button>'
+        + '<button type="button" data-shop-archive="' + i.id + '">Archive</button>'
+        + '<button type="button" data-shop-delete="' + i.id + '">Delete</button>'
+        + '</div></div>';
+    }).join('');
+    window._shopItems = d.items;
+  }).catch(function (e) { $('shopResult').textContent = e.message; });
+  api('GET', '/api/admin/coins/requests').then(function (d) {
+    var pending = d.requests.filter(function (r) { return r.status === 'pending'; });
+    $('shopRequests').innerHTML = '<b>Coin requests</b>' + (pending.length
+      ? pending.map(function (r) {
+          return '<div style="display:flex;gap:8px;align-items:center;margin-top:8px">'
+            + '<span style="flex:1">@' + esc(r.username) + ' wants ' + r.amount + ' coins</span>'
+            + '<button type="button" data-coin-approve="' + r.id + '">Approve</button>'
+            + '<button type="button" data-coin-reject="' + r.id + '">Reject</button></div>';
+        }).join('')
+      : '<div class="muted">No pending requests.</div>');
+  }).catch(function () {});
+}
+$('shopRefresh').addEventListener('click', loadShopAdmin);
+$('shopSave').addEventListener('click', function () {
+  var file = $('shopFile').files[0];
+  var upload = Promise.resolve({});
+  if (file) {
+    var isVideo = file.type.indexOf('video/') === 0;
+    upload = aaUploadBlob(file, file.type).catch(function () {
+      // /api/media image kind is admin-only; video kind for mp4/webm
+      return aaBlobToBase64(file).then(function (b64) {
+        return api('POST', '/api/media', { kind: isVideo ? 'video' : 'image',
+          mimeType: file.type, dataBase64: b64 });
+      });
+    }).then(function (d) {
+      return isVideo ? { videoUrl: d.url } : { imageUrl: d.url };
+    });
+  }
+  upload.then(function (media) {
+    var body = Object.assign({
+      name: $('shopName').value, description: $('shopDesc').value,
+      category: $('shopCategory').value, equipType: $('shopEquipType').value,
+      priceCoins: Number($('shopPrice').value || 0),
+      equipId: $('shopEquipId').value || null, status: $('shopStatus').value,
+      premiumOnly: $('shopPremium').checked, featured: $('shopFeatured').checked,
+      exclusive: $('shopExclusive').checked,
+      limitedUntil: $('shopLimited').value || null,
+      purchaseLimit: $('shopLimit').value ? Number($('shopLimit').value) : null,
+    }, media);
+    return shopEditId
+      ? api('PATCH', '/api/admin/shop/items/' + shopEditId, body)
+      : api('POST', '/api/admin/shop/items', body);
+  }).then(function () {
+    $('shopResult').textContent = shopEditId ? 'Item updated.' : 'Item created.';
+    shopEditId = null; $('shopSave').textContent = 'Create item';
+    $('shopCancel').classList.add('hidden');
+    loadShopAdmin();
+  }).catch(function (e) { $('shopResult').textContent = e.message; });
+});
+$('shopCancel').addEventListener('click', function () {
+  shopEditId = null; $('shopSave').textContent = 'Create item';
+  $('shopCancel').classList.add('hidden');
+});
+$('shopList').addEventListener('click', function (e) {
+  var edit = e.target.getAttribute('data-shop-edit');
+  var toggle = e.target.getAttribute('data-shop-toggle');
+  var archive = e.target.getAttribute('data-shop-archive');
+  var del = e.target.getAttribute('data-shop-delete');
+  if (edit) {
+    var i = (window._shopItems || []).find(function (x) { return x.id === Number(edit); });
+    if (!i) return;
+    shopEditId = i.id;
+    $('shopName').value = i.name; $('shopDesc').value = i.description || '';
+    $('shopCategory').value = i.category; $('shopEquipType').value = i.equipType;
+    $('shopPrice').value = i.priceCoins; $('shopEquipId').value = i.equipId || '';
+    $('shopStatus').value = i.status; $('shopPremium').checked = i.premiumOnly;
+    $('shopFeatured').checked = i.featured; $('shopExclusive').checked = i.exclusive;
+    $('shopSave').textContent = 'Save item';
+    $('shopCancel').classList.remove('hidden');
+    window.scrollTo(0, 0);
+  }
+  if (toggle) api('PATCH', '/api/admin/shop/items/' + toggle,
+    { status: e.target.getAttribute('data-status') }).then(loadShopAdmin);
+  if (archive) api('DELETE', '/api/admin/shop/items/' + archive).then(loadShopAdmin);
+  if (del && confirm('Delete this shop item permanently?')) {
+    api('DELETE', '/api/admin/shop/items/' + del + '?hard=1').then(loadShopAdmin);
+  }
+});
+$('shopGrantCoins').addEventListener('click', function () {
+  var body = shopUserBody();
+  // grant endpoint needs userId; resolve username/email via gift target search is server-side for gift/ban,
+  // so for coins require numeric ID or use gift flow message.
+  if (!body.userId) {
+    $('shopActionResult').textContent = 'Enter numeric user ID for coin grant/deduct.';
+    return;
+  }
+  api('POST', '/api/admin/coins/grant', { userId: body.userId,
+    amount: Number($('shopCoinAmount').value || 0), note: $('shopGiftMsg').value })
+    .then(function (d) { $('shopActionResult').textContent = 'Balance now ' + d.balance; })
+    .catch(function (e) { $('shopActionResult').textContent = e.message; });
+});
+$('shopGiftBtn').addEventListener('click', function () {
+  api('POST', '/api/admin/shop/gift', Object.assign(shopUserBody(),
+    { itemId: Number($('shopGiftItem').value), message: $('shopGiftMsg').value }))
+    .then(function (d) { $('shopActionResult').textContent = 'Gifted ' + d.gifted + ' to @' + d.to.username; })
+    .catch(function (e) { $('shopActionResult').textContent = e.message; });
+});
+function shopBan(action) {
+  api('POST', '/api/admin/shop/ban', Object.assign(shopUserBody(),
+    { itemId: Number($('shopGiftItem').value), action: action,
+      reason: $('shopGiftMsg').value }))
+    .then(function () { $('shopActionResult').textContent = 'Done: ' + action; })
+    .catch(function (e) { $('shopActionResult').textContent = e.message; });
+}
+$('shopBanBtn').addEventListener('click', function () { shopBan('ban'); });
+$('shopRestoreBtn').addEventListener('click', function () { shopBan('restore'); });
+$('shopRequests').addEventListener('click', function (e) {
+  var approve = e.target.getAttribute('data-coin-approve');
+  var reject = e.target.getAttribute('data-coin-reject');
+  if (approve) api('POST', '/api/admin/coins/requests/' + approve + '/decide',
+    { approve: true }).then(loadShopAdmin);
+  if (reject) api('POST', '/api/admin/coins/requests/' + reject + '/decide',
+    { approve: false }).then(loadShopAdmin);
+});
 
 /* Boot */
 if (token) enterPanel();

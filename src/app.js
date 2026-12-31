@@ -186,8 +186,8 @@ const SETTINGS_DEFAULTS = {
   binancePayId: '',
   usdtAddress: '',
   usdtNetwork: 'TRC20',
-  latestVersionCode: 156,
-  latestVersionName: '0.01.155',
+  latestVersionCode: 162,
+  latestVersionName: '0.01.161',
   // Own redirect endpoint: resolves whichever release asset name was
   // actually uploaded (rivo.apk or rivo-<version>.apk), so an asset
   // naming mismatch can never break in-app update downloads again.
@@ -264,6 +264,7 @@ function nameStickerFor(row) {
 // memory so publicUser() stays synchronous; it is loaded on boot and
 // refreshed after every admin create/edit/delete.
 let customProfileStickers = [];
+const ownedDecoSet = new Set(); // userId:decoId unexpired grants (display gate)
 let customProfileStickerById = {};
 function profileStickerShape(row) {
   if (!row) return null;
@@ -289,8 +290,10 @@ function profileStickerShape(row) {
 function builtinProfileStickers() {
   return AVATAR_DECORATIONS.map((d) => ({
     ...d, imageUrl: null, position: d.kind === 'frame' ? 'frame' : 'top',
-    size: 100, animation: d.kind === 'frame' ? 'spin' : 'bob',
-    premiumOnly: true, active: true, sortOrder: 0, custom: false,
+    size: 100, animation: d.animated ? 'spin' : (d.kind === 'frame' ? 'spin' : 'bob'),
+    category: d.category || 'classic', effect: d.effect || d.kind,
+    premiumOnly: d.premiumOnly !== undefined ? d.premiumOnly : true,
+    active: true, sortOrder: 0, custom: false,
   }));
 }
 function allProfileStickers({ activeOnly = true } = {}) {
@@ -307,7 +310,8 @@ function avatarDecorationFor(row) {
   if (!row || !row.avatar_decoration) return null;
   const deco = profileStickerById(row.avatar_decoration);
   if (!deco || deco.active === false) return null;
-  if (deco.premiumOnly !== false && !isPremiumUser(row)) return null;
+  if (deco.premiumOnly !== false && !isPremiumUser(row)
+      && !row._decoOwned && !ownedDecoSet.has(row.id + ':' + deco.id)) return null;
   return deco;
 }
 const PROFILE_STICKER_KINDS = ['frame', 'hanging', 'top', 'sides', 'sparkle', 'image'];
@@ -384,6 +388,10 @@ function publicUser(row, { includeEmail = false } = {}) {
     bio: row.bio || '',
     avatarUrl: row.avatar_url || null,
     coverUrl: row.cover_url || null,
+    profileEffect: row.profile_effect || null,
+    nameColor: row.name_color || null,
+    profileBg: row.profile_bg || null,
+    profileBgVideo: row.profile_bg_video || null,
     verified: isVerifiedUser(row),
     premium: isPremiumUser(row),
     nameSticker: nameStickerFor(row),
@@ -2437,6 +2445,10 @@ async function createApp(options = {}) {
     return customProfileStickers;
   }
   await refreshProfileStickers();
+  await query(`SELECT user_id, deco_id FROM user_decorations
+      WHERE expires_at IS NULL OR expires_at > now()`)
+    .then(({ rows }) => rows.forEach((r) => ownedDecoSet.add(r.user_id + ':' + r.deco_id)))
+    .catch(() => {});
 
   /**
    * Try to store upload bytes in S3. Returns the object key, or null
@@ -2621,6 +2633,9 @@ async function createApp(options = {}) {
     if (user.banned) {
       return { status: 401, code: 'ACCOUNT_BANNED', message: 'This account has been banned' };
     }
+    if (user.deactivated) {
+      return { status: 401, code: 'ACCOUNT_DEACTIVATED', message: 'This account is deactivated. Sign in again to reactivate.' };
+    }
     const tokenVersion = payload.tv === undefined ? 0 : Number(payload.tv);
     if (tokenVersion !== Number(user.token_version || 0)) {
       return { status: 401, code: 'TOKEN_REVOKED', message: 'Session expired, please log in again' };
@@ -2708,6 +2723,7 @@ async function createApp(options = {}) {
   }
 
   async function auth(req, res, next) {
+    // (deactivated check happens after the user row is loaded below)
     try {
       const header = req.headers.authorization || '';
       const token = header.startsWith('Bearer ') ? header.slice(7) : null;
@@ -3155,12 +3171,100 @@ async function createApp(options = {}) {
     return rows[0] || null;
   }
 
+
+  // ---------- 0.01.161 FCM push (data messages, high priority) ----------
+  // Configured only when FIREBASE_SERVICE_ACCOUNT_JSON is set in the
+  // server environment. Without it every send is a no-op and the
+  // long-poll fallback keeps working; status endpoints say so honestly.
+  let fcmAccessToken = null; let fcmAccessTokenExp = 0;
+  function fcmServiceAccount() {
+    try {
+      const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && parsed.client_email && parsed.private_key && parsed.project_id
+        ? parsed : null;
+    } catch { return null; }
+  }
+  function fcmConfigured() { return Boolean(fcmServiceAccount()); }
+  function fcmPayload(token, data, collapseKey) {
+    return { message: { token, data,
+      android: { priority: 'HIGH', collapse_key: collapseKey || undefined,
+        ttl: '45s' } } };
+  }
+  async function fcmOAuthToken(sa) {
+    if (fcmAccessToken && Date.now() < fcmAccessTokenExp - 60000) return fcmAccessToken;
+    const now = Math.floor(Date.now() / 1000);
+    const enc = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+    const unsigned = enc({ alg: 'RS256', typ: 'JWT' }) + '.' + enc({
+      iss: sa.client_email, sub: sa.client_email,
+      aud: 'https://oauth2.googleapis.com/token',
+      scope: 'https://www.googleapis.com/auth/firebase.messaging',
+      iat: now, exp: now + 3600 });
+    const signature = crypto.createSign('RSA-SHA256').update(unsigned)
+      .sign(sa.private_key).toString('base64url');
+    const res = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion: unsigned + '.' + signature }) });
+    if (!res.ok) throw new Error('FCM OAuth failed ' + res.status);
+    const body = await res.json();
+    fcmAccessToken = body.access_token;
+    fcmAccessTokenExp = Date.now() + (body.expires_in || 3600) * 1000;
+    return fcmAccessToken;
+  }
+  async function sendFcmToUser(userId, data, dedupeKey) {
+    const sa = fcmServiceAccount();
+    if (!sa) return { sent: 0, configured: false };
+    try {
+      if (dedupeKey) {
+        const claim = await query(
+          'INSERT INTO fcm_sent (dedupe_key) VALUES ($1) ON CONFLICT DO NOTHING RETURNING dedupe_key',
+          [dedupeKey]);
+        if (!claim.rows[0]) return { sent: 0, deduped: true, configured: true };
+      }
+      const { rows } = await query(
+        'SELECT token FROM fcm_tokens WHERE user_id = $1', [userId]);
+      if (!rows.length) return { sent: 0, configured: true };
+      const access = await fcmOAuthToken(sa);
+      let sent = 0;
+      for (const row of rows) {
+        const res = await fetch(
+          `https://fcm.googleapis.com/v1/projects/${sa.project_id}/messages:send`, {
+            method: 'POST',
+            headers: { Authorization: 'Bearer ' + access,
+              'Content-Type': 'application/json' },
+            body: JSON.stringify(fcmPayload(row.token, data, dedupeKey)) });
+        if (res.ok) sent += 1;
+        else if (res.status === 404 || res.status === 400) {
+          await query('DELETE FROM fcm_tokens WHERE token = $1', [row.token]).catch(() => {});
+        }
+      }
+      return { sent, configured: true };
+    } catch { return { sent: 0, configured: true, error: true }; }
+  }
+
   async function notify(userId, actorId, type, postId = null, messageId = null, groupId = null, extra = {}) {
     // Self-notifications are suppressed, except when explicitly allowed
     // (an admin approving their own subscription still gets told).
     if (Number(userId) === Number(actorId) && !extra.allowSelf) return null;
     const recipientRow = await getUserById(userId);
     if (recipientRow && recipientRow.is_ai) return null; // AI members need no notifications
+    // 0.01.156: recipient notification settings are enforced here so
+    // every notification type obeys them, whoever created it.
+    let notifSettings = null;
+    try { notifSettings = await getUserSettings(userId); } catch { notifSettings = null; }
+    if (notifSettings) {
+      const cat = { like: 'notifLikes', reaction: 'notifLikes', comment: 'notifComments',
+        comment_like: 'notifComments', follow: 'notifFollows', follow_request: 'notifFollows',
+        follow_accepted: 'notifFollows', message: 'notifMessages', group_message: 'notifGroups',
+        group_mention: 'notifGroups', mention: 'notifTags', tag_review: 'notifTags',
+        story_like: 'notifStories', story_reply: 'notifStories', live: 'notifLive',
+        repost: 'notifLikes' }[type];
+      if (notifSettings.notifAll === false) return null;
+      if (cat && notifSettings[cat] === false) return null;
+      if (notifSettings.quietMode) return null;
+    }
     const { rows } = await query(
       `INSERT INTO notifications (user_id, actor_id, type, post_id, message_id, group_id, title, body, text, badge_id)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
@@ -3185,7 +3289,29 @@ async function createApp(options = {}) {
       createdAt: row.created_at,
       actor: publicUser(actor),
     };
-    io.to(`user:${userId}`).emit('notification:new', payload);
+    // Quiet hours: the notification is saved for later, but no live
+    // ping (and therefore no sound/vibration) is sent right now.
+    let quiet = false;
+    if (notifSettings && notifSettings.quietHoursOn) {
+      const now = new Date(); const cur = now.getHours() * 60 + now.getMinutes();
+      const toMin = (t) => { const [h, m] = String(t).split(':').map(Number); return h * 60 + m; };
+      const a = toMin(notifSettings.quietStart); const b = toMin(notifSettings.quietEnd);
+      quiet = a <= b ? (cur >= a && cur < b) : (cur >= a || cur < b);
+    }
+    if (notifSettings && notifSettings.notifPreview === false) { payload.body = null; payload.text = null; }
+    if (!quiet) io.to(`user:${userId}`).emit('notification:new', payload);
+    if (!quiet && ['message', 'group_message', 'group_mention', 'message_request'].includes(type)) {
+      const preview = notifSettings && notifSettings.notifPreview === false
+        ? 'New message' : (extra.text || extra.body || 'New message');
+      sendFcmToUser(userId, { rivoType: 'message', event: JSON.stringify({
+        type, messageId: messageId ? Number(messageId) : Number(row.id),
+        notificationId: Number(row.id), groupId: groupId ? Number(groupId) : 0,
+        groupName: extra.groupName || '', preview: String(preview).slice(0, 300),
+        mentionEveryone: Boolean(extra.mentionEveryone),
+        sender: actor ? { id: Number(actor.id), name: actor.name,
+          username: actor.username, avatarUrl: actor.avatar_url || null } : null }) },
+        'msg:' + row.id).catch(() => {});
+    }
     return payload;
   }
 
@@ -3210,6 +3336,21 @@ async function createApp(options = {}) {
     for (const row of rows) {
       const targetId = Number(row.id);
       if (targetId === Number(actorId)) continue;
+      // 0.01.156: mention/tag permission + tag review of the target.
+      const targetSettings = await getUserSettings(targetId).catch(() => null);
+      if (targetSettings) {
+        if (!(await audienceAllows(targetId, actorId, targetSettings.whoCanMention))) continue;
+        if (!(await audienceAllows(targetId, actorId, targetSettings.whoCanTag))) continue;
+        if (targetSettings.tagReview && postId) {
+          await query(
+            `INSERT INTO tag_reviews (post_id, tagged_user_id, tagger_id, status)
+             VALUES ($1, $2, $3, 'pending')
+             ON CONFLICT (post_id, tagged_user_id) DO NOTHING`,
+            [postId, targetId, actorId]).catch(() => {});
+          await notify(targetId, actorId, 'tag_review', postId);
+          continue;
+        }
+      }
       // Never notify across a block in either direction.
       if (await isBlockedEither(actorId, targetId)) continue;
       // Only notify people who may actually view the content.
@@ -3300,6 +3441,203 @@ async function createApp(options = {}) {
       );
     }
     return getSettings();
+  }
+
+
+  // ---------- 0.01.156: complete per-user settings ----------
+  // Allowlist schema: every key the app may store, with type/values/
+  // default. Unknown keys or invalid values are rejected, never saved.
+  const AUD = ['everyone', 'followers', 'friends', 'nobody'];
+  const POST_AUD = ['public', 'followers', 'close', 'private'];
+  const USER_SETTINGS_SCHEMA = {
+    // account / profile
+    country: { t: 'str', d: '', max: 60 }, language: { t: 'enum', v: ['en', 'bn'], d: 'en' },
+    memorialContact: { t: 'str', d: '', max: 60 }, memorialAction: { t: 'enum', v: ['none', 'memorialize', 'delete'], d: 'none' },
+    profileMusic: { t: 'bool', d: true }, featuredPhotos: { t: 'bool', d: true },
+    searchEngineVisible: { t: 'bool', d: true }, profilePreview: { t: 'bool', d: true },
+    // privacy audiences (enforced server-side)
+    whoCanSeePosts: { t: 'enum', v: POST_AUD, d: 'public' },
+    defaultPostAudience: { t: 'enum', v: POST_AUD, d: 'public' },
+    storyAudience: { t: 'enum', v: POST_AUD, d: 'public' },
+    reelAudience: { t: 'enum', v: POST_AUD, d: 'public' },
+    friendsListVisibility: { t: 'enum', v: AUD, d: 'everyone' },
+    followersVisibility: { t: 'enum', v: AUD, d: 'everyone' },
+    followingVisibility: { t: 'enum', v: AUD, d: 'everyone' },
+    whoCanSeePhone: { t: 'enum', v: AUD, d: 'nobody' },
+    whoCanSeeEmail: { t: 'enum', v: AUD, d: 'nobody' },
+    whoCanLookUp: { t: 'enum', v: AUD, d: 'everyone' },
+    whoCanSendFriendRequests: { t: 'enum', v: AUD, d: 'everyone' },
+    whoCanFollow: { t: 'enum', v: AUD, d: 'everyone' },
+    whoCanTag: { t: 'enum', v: AUD, d: 'everyone' },
+    whoCanMention: { t: 'enum', v: AUD, d: 'everyone' },
+    whoCanComment: { t: 'enum', v: AUD, d: 'everyone' },
+    whoCanShare: { t: 'enum', v: AUD, d: 'everyone' },
+    whoCanMessage: { t: 'enum', v: AUD, d: 'everyone' },
+    profileLock: { t: 'bool', d: false }, hideLastSeen: { t: 'bool', d: false },
+    hideOnline: { t: 'bool', d: false }, readReceipts: { t: 'bool', d: true },
+    typingIndicator: { t: 'bool', d: true }, tagReview: { t: 'bool', d: false },
+    tagSuggestions: { t: 'bool', d: true }, taggedPostsVisibility: { t: 'enum', v: AUD, d: 'everyone' },
+    likeVisibility: { t: 'bool', d: true }, hideLikeCounts: { t: 'bool', d: false },
+    // posts / story / reels / video
+    postScheduling: { t: 'bool', d: true }, commentControl: { t: 'bool', d: true },
+    shareControl: { t: 'bool', d: true }, storyReplies: { t: 'bool', d: true },
+    storyReactions: { t: 'bool', d: true }, storyArchive: { t: 'bool', d: true },
+    hideStoryFrom: { t: 'ids', d: [] }, reelsAutoplay: { t: 'bool', d: true },
+    reelsQuality: { t: 'enum', v: ['auto', 'hd', 'data'], d: 'auto' },
+    reelsDownload: { t: 'bool', d: false }, reelsRemix: { t: 'bool', d: true },
+    reelsCaptions: { t: 'bool', d: false }, reelsSpeed: { t: 'enum', v: ['0.5', '1', '1.5', '2'], d: '1' },
+    videoAutoplay: { t: 'enum', v: ['always', 'wifi', 'data', 'never'], d: 'wifi' },
+    videoQuality: { t: 'enum', v: ['auto', 'hd', 'data'], d: 'auto' },
+    videoMuteDefault: { t: 'bool', d: true }, videoCaptions: { t: 'bool', d: false },
+    subtitleLanguage: { t: 'enum', v: ['en', 'bn'], d: 'en' },
+    videoSpeed: { t: 'enum', v: ['0.5', '1', '1.5', '2'], d: '1' },
+    pictureInPicture: { t: 'bool', d: true }, uploadQuality: { t: 'enum', v: ['auto', 'hd', 'data'], d: 'auto' },
+    // feed preferences
+    feedOrder: { t: 'enum', v: ['recent', 'favorites'], d: 'recent' },
+    suggestedPosts: { t: 'bool', d: true }, feedFavorites: { t: 'ids', d: [] },
+    feedHiddenUsers: { t: 'ids', d: [] }, feedSnoozed: { t: 'snooze', d: {} },
+    notInterestedPosts: { t: 'ids', d: [] }, showMoreUsers: { t: 'ids', d: [] },
+    showLessUsers: { t: 'ids', d: [] },
+    // notifications
+    notifAll: { t: 'bool', d: true }, notifLikes: { t: 'bool', d: true },
+    notifComments: { t: 'bool', d: true }, notifFollows: { t: 'bool', d: true },
+    notifMessages: { t: 'bool', d: true }, notifGroups: { t: 'bool', d: true },
+    notifTags: { t: 'bool', d: true }, notifStories: { t: 'bool', d: true },
+    notifReels: { t: 'bool', d: true }, notifLive: { t: 'bool', d: true },
+    notifEmail: { t: 'bool', d: true }, notifSound: { t: 'bool', d: true },
+    notifVibration: { t: 'bool', d: true }, notifPreview: { t: 'bool', d: true },
+    notifSoundName: { t: 'enum', v: ['default', 'pop', 'chime', 'silent'], d: 'default' },
+    quietHoursOn: { t: 'bool', d: false }, quietStart: { t: 'time', d: '23:00' },
+    quietEnd: { t: 'time', d: '07:00' },
+    // messaging / chat customization
+    messageRequests: { t: 'bool', d: true }, disappearingDefault: { t: 'enum', v: ['0', '1', '24', '168'], d: '0' },
+    chatTheme: { t: 'str', d: '', max: 40 }, chatWallpaper: { t: 'str', d: '', max: 300 },
+    messageBoxStyle: { t: 'str', d: '', max: 40 }, chatBgVideo: { t: 'str', d: '', max: 500 },
+    stickerPack: { t: 'str', d: '', max: 40 }, emojiPack: { t: 'str', d: '', max: 40 },
+    bubbleStyle: { t: 'enum', v: ['round', 'square', 'pill'], d: 'round' },
+    messageColor: { t: 'str', d: '', max: 20 }, chatTextSize: { t: 'enum', v: ['small', 'normal', 'large'], d: 'normal' },
+    screenshotProtection: { t: 'bool', d: false },
+    // location / language / accessibility
+    locationServices: { t: 'bool', d: false }, locationHistory: { t: 'bool', d: false },
+    locationSharing: { t: 'bool', d: false }, preciseLocation: { t: 'bool', d: false },
+    locationRecommendations: { t: 'bool', d: false },
+    translationLanguage: { t: 'enum', v: ['en', 'bn'], d: 'bn' },
+    autoTranslation: { t: 'bool', d: false }, fontSize: { t: 'enum', v: ['small', 'normal', 'large', 'xl'], d: 'normal' },
+    highContrast: { t: 'bool', d: false }, reduceAnimations: { t: 'bool', d: false },
+    animations: { t: 'bool', d: true }, altText: { t: 'bool', d: true },
+    // media & storage / app
+    photoUploadQuality: { t: 'enum', v: ['auto', 'hd', 'data'], d: 'auto' },
+    dataSaver: { t: 'bool', d: false }, mediaAutoDownload: { t: 'enum', v: ['always', 'wifi', 'never'], d: 'wifi' },
+    savePhotosToDevice: { t: 'bool', d: false }, saveVideosToDevice: { t: 'bool', d: false },
+    themeMode: { t: 'enum', v: ['dark', 'light', 'system', 'custom'], d: 'dark' },
+    themeName: { t: 'str', d: 'dark', max: 40 }, customTheme: { t: 'obj', d: null },
+    autoUpdate: { t: 'bool', d: true }, backgroundActivity: { t: 'bool', d: true },
+    // wellbeing
+    dailyLimitMinutes: { t: 'num', d: 0, min: 0, max: 1440 },
+    timeReminder: { t: 'bool', d: false }, quietMode: { t: 'bool', d: false },
+    sleepMode: { t: 'bool', d: false },
+    // ads / professional
+    adPersonalization: { t: 'bool', d: true }, hideAdvertisers: { t: 'ids', d: [] },
+    professionalMode: { t: 'bool', d: false }, brandedContent: { t: 'bool', d: false },
+    // groups / pages (Rivo groups; no separate Pages)
+    groupNotifications: { t: 'bool', d: true }, groupInvitations: { t: 'bool', d: true },
+    badgeShow: { t: 'bool', d: true }, badgeShowInChat: { t: 'bool', d: true },
+    badgeVisibility: { t: 'enum', v: AUD, d: 'everyone' },
+    badgeOrder: { t: 'str', d: 'rarity', max: 20 },
+    badgeNotifications: { t: 'bool', d: true },
+    badgeHouse: { t: 'str', d: '', max: 30 },
+    decoAnim: { t: 'bool', d: true }, decoSpeed: { t: 'enum', v: ['slow','normal','fast'], d: 'normal' },
+    decoSize: { t: 'enum', v: ['small','normal','large'], d: 'normal' },
+    decoPosition: { t: 'enum', v: ['around','top','bottom'], d: 'around' },
+    decoVisibility: { t: 'bool', d: true }, decoRecent: { t: 'str', d: '[]', max: 500 },
+  };
+  function defaultUserSettings() {
+    const out = {};
+    for (const [k, spec] of Object.entries(USER_SETTINGS_SCHEMA)) {
+      out[k] = Array.isArray(spec.d) ? [] : (spec.d && typeof spec.d === 'object' ? {} : spec.d);
+    }
+    return out;
+  }
+  function validateUserSettings(input) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return { error: 'settings must be an object' };
+    const out = {};
+    for (const [k, v] of Object.entries(input)) {
+      const spec = USER_SETTINGS_SCHEMA[k];
+      if (!spec) return { error: `unknown setting: ${k}` };
+      if (spec.t === 'bool') { if (typeof v !== 'boolean') return { error: `${k} must be true or false` }; out[k] = v; }
+      else if (spec.t === 'enum') { if (!spec.v.includes(v)) return { error: `${k} must be one of: ${spec.v.join(', ')}` }; out[k] = v; }
+      else if (spec.t === 'str') { if (typeof v !== 'string' || v.length > (spec.max || 100)) return { error: `${k} is not valid` }; out[k] = v; }
+      else if (spec.t === 'num') { const n = Number(v); if (!Number.isFinite(n) || n < spec.min || n > spec.max) return { error: `${k} is out of range` }; out[k] = n; }
+      else if (spec.t === 'time') { if (!/^\d{2}:\d{2}$/.test(String(v))) return { error: `${k} must be HH:MM` }; out[k] = v; }
+      else if (spec.t === 'ids') {
+        if (!Array.isArray(v) || v.length > 300 || v.some((x) => !Number.isInteger(Number(x)) || Number(x) <= 0)) return { error: `${k} must be a list of ids` };
+        out[k] = [...new Set(v.map(Number))];
+      } else if (spec.t === 'snooze') {
+        if (!v || typeof v !== 'object' || Array.isArray(v)) return { error: `${k} is not valid` };
+        const clean = {};
+        for (const [uid, until] of Object.entries(v).slice(0, 300)) {
+          if (/^\d+$/.test(uid) && Number.isFinite(Number(until))) clean[uid] = Number(until);
+        }
+        out[k] = clean;
+      } else if (spec.t === 'obj') {
+        if (v !== null && (typeof v !== 'object' || Array.isArray(v) || JSON.stringify(v).length > 400000)) return { error: `${k} is not valid` };
+        out[k] = v;
+      }
+    }
+    return { value: out };
+  }
+  async function getUserSettings(userId) {
+    const { rows } = await query('SELECT settings FROM user_settings WHERE user_id = $1', [userId]);
+    let stored = rows[0] ? rows[0].settings : {};
+    if (typeof stored === 'string') { try { stored = JSON.parse(stored); } catch { stored = {}; } }
+    const checked = validateUserSettings(stored || {});
+    return { ...defaultUserSettings(), ...(checked.value || {}) };
+  }
+  async function saveUserSettings(userId, patch) {
+    const current = await getUserSettings(userId);
+    const next = { ...current, ...patch };
+    await query(
+      `INSERT INTO user_settings (user_id, settings, updated_at) VALUES ($1, $2, now())
+       ON CONFLICT (user_id) DO UPDATE SET settings = EXCLUDED.settings, updated_at = now()`,
+      [userId, JSON.stringify(next)]
+    );
+    // Mirror the switches that already have user columns so every
+    // existing screen keeps agreeing with the new settings hub.
+    await query(
+      `UPDATE users SET hide_last_seen = $1, read_receipts = $2,
+         is_private = CASE WHEN $3 THEN true ELSE is_private END,
+         hide_like_counts = $4 WHERE id = $5`,
+      [Boolean(next.hideLastSeen), next.readReceipts !== false,
+       Boolean(next.profileLock), Boolean(next.hideLikeCounts), userId]
+    ).catch(() => {});
+    return next;
+  }
+  /** Audience check: may actorId do the thing owner's setting controls? */
+  async function audienceAllows(ownerId, actorId, audience) {
+    if (Number(ownerId) === Number(actorId)) return true;
+    if (!audience || audience === 'everyone' || audience === 'public') return true;
+    if (audience === 'nobody' || audience === 'private') return false;
+    if (audience === 'followers') {
+      const { rows } = await query(
+        'SELECT follower_id FROM follows WHERE follower_id = $1 AND following_id = $2',
+        [actorId, ownerId]);
+      return rows.length > 0;
+    }
+    if (audience === 'friends' || audience === 'close') {
+      const a = await query('SELECT follower_id FROM follows WHERE follower_id = $1 AND following_id = $2', [actorId, ownerId]);
+      const b = await query('SELECT follower_id FROM follows WHERE follower_id = $1 AND following_id = $2', [ownerId, actorId]);
+      if (a.rows.length > 0 && b.rows.length > 0) return true;
+      if (audience === 'close') {
+        const cf = await query('SELECT friend_id FROM close_friends WHERE user_id = $1 AND friend_id = $2', [ownerId, actorId]);
+        return cf.rows.length > 0;
+      }
+      return false;
+    }
+    return true;
+  }
+  async function settingAllows(ownerId, actorId, key) {
+    const s = await getUserSettings(ownerId);
+    return audienceAllows(ownerId, actorId, s[key]);
   }
 
   /**
@@ -3854,10 +4192,10 @@ async function createApp(options = {}) {
         // @everyone notifies every member even if they muted the
         // sender/group (Messenger behaviour); blocks still respected.
         await notify(member.id, senderId, 'group_mention', null, null, group.id,
-          { text: messagePreview(text), title: mentionEveryone ? 'everyone' : 'mention' });
+          { text: messagePreview(text), title: mentionEveryone ? 'everyone' : 'mention', groupName: group.name, mentionEveryone });
       } else {
         await notify(member.id, senderId, 'group_message', null, null, group.id,
-          { text: messagePreview(text) });
+          { text: messagePreview(text), groupName: group.name });
       }
       wakeMessageWaiters(member.id);
     }
@@ -3885,6 +4223,15 @@ async function createApp(options = {}) {
     if (sockets && sockets.size > 0) return true;
     const seen = lastSeenAt.get(Number(userId));
     return Boolean(seen && Date.now() - seen < PRESENCE_GRACE_MS);
+  }
+  function presenceState(userId, row) {
+    const sockets = onlineSockets.get(Number(userId));
+    if (sockets && sockets.size > 0) return 'online';
+    const seen = Math.max(lastSeenAt.get(Number(userId)) || 0,
+      row && row.last_seen_at ? new Date(row.last_seen_at).getTime() : 0);
+    if (seen && Date.now() - seen < PRESENCE_GRACE_MS) return 'online';
+    if (seen && Date.now() - seen < 15 * 60 * 1000) return 'away';
+    return 'offline';
   }
   function isRecentlyActive(userId, row) {
     if (isUserOnline(userId)) return true;
@@ -3982,6 +4329,8 @@ async function createApp(options = {}) {
       createdAt: Date.now(),
       expiresAt: Date.now() + (event.type === 'incoming' ? 50000 : 60000),
     };
+    sendFcmToUser(uid, { rivoType: 'call', event: JSON.stringify(full) },
+      'call:' + full.type + ':' + full.callId).catch(() => {});
     const waiters = pendingCallWaiters.get(uid);
     if (waiters && waiters.size) {
       // Deliver to every device currently long-polling; do not also
@@ -4297,7 +4646,7 @@ async function createApp(options = {}) {
       return Number(rows[0] && rows[0].c || 0);
     };
     const [posts, reels, followers, following, comments, likesReceived,
-      stories, groupsCreated, groupOwnerDays, mutualFriends, messagesSent] =
+      stories, groupsCreated, groupOwnerDays, mutualFriends, messagesSent, activeDays, voiceMinutes] =
       await Promise.all([
         one('SELECT COUNT(*) AS c FROM posts WHERE user_id = $1'),
         one("SELECT COUNT(*) AS c FROM posts WHERE user_id = $1 AND media_type = 'reel'"),
@@ -4318,6 +4667,9 @@ async function createApp(options = {}) {
              JOIN follows f2 ON f2.follower_id = f1.following_id AND f2.following_id = f1.follower_id
              WHERE f1.follower_id = $1`),
         one('SELECT COUNT(*) AS c FROM messages WHERE sender_id = $1'),
+        one(`SELECT COUNT(DISTINCT DATE(created_at)) AS c FROM sessions WHERE user_id = $1`).catch(() => 0),
+        one(`SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (ended_at - created_at)) / 60), 0) AS c
+             FROM calls WHERE (caller_id = $1 OR callee_id = $1) AND ended_at IS NOT NULL`).catch(() => 0),
       ]);
     const accountDays = userRow.created_at
       ? Math.floor((Date.now() - new Date(userRow.created_at).getTime()) / 86400e3) : 0;
@@ -4325,6 +4677,7 @@ async function createApp(options = {}) {
       posts, reels, followers, // demo followers never count toward badges
       following, comments, likesReceived, stories, groupsCreated,
       groupOwnerDays, mutualFriends, messagesSent,
+      activeDays, voiceMinutes: Math.floor(voiceMinutes),
       accountDays, earlyMember: Number(id) <= 10 ? 1 : 0,
       early50: Number(id) <= 5 ? 1 : 0,
       verified: isVerifiedUser(userRow) ? 1 : 0,
@@ -4416,11 +4769,26 @@ async function createApp(options = {}) {
     const byId = Object.fromEntries(rows.map((r) => [r.badge_id, r]));
     const stats = withStats ? await badgeStats(userRow) : null;
     const hidden = new Set(badgeVisibilityOf(userRow).hiddenBadges);
-    return BADGES.map((b) => ({
+    const builtIn = BADGES.map((b) => ({
       ...publicBadge(b,
         byId[b.id] && byId[b.id].status !== 'taken' ? byId[b.id] : null, stats),
       hidden: hidden.has(b.id),
     }));
+    try {
+      const { rows: custom } = await query(
+        'SELECT * FROM custom_badges WHERE active = true ORDER BY created_at');
+      for (const c of custom) {
+        const row = byId[c.id] && byId[c.id].status !== 'taken' ? byId[c.id] : null;
+        builtIn.push({ id: c.id, name: c.name, description: c.description,
+          iconUrl: c.icon_url || '/badges/superstar.svg', colors: [c.color, c.color, c.color],
+          staff: false, premium: false, category: c.category, rarity: c.rarity,
+          status: row ? row.status : 'locked',
+          earnedAt: row ? row.earned_at : null, claimedAt: row ? row.claimed_at : null,
+          expiresAt: row ? row.expires_at : null,
+          progress: null, target: null, hidden: hidden.has(c.id), custom: true });
+      }
+    } catch { /* custom badges table optional on very old DBs */ }
+    return builtIn;
   }
 
   app.get('/badges/:name', (req, res) => {
@@ -4506,7 +4874,14 @@ async function createApp(options = {}) {
   }));
 
   app.post('/api/badges/:badgeId/claim', auth, wrap(async (req, res) => {
-    const badge = BADGE_BY_ID[String(req.params.badgeId || '')];
+    let badge = BADGE_BY_ID[String(req.params.badgeId || '')];
+    if (!badge) {
+      const { rows: cb } = await query('SELECT * FROM custom_badges WHERE id = $1',
+        [String(req.params.badgeId || '')]).catch(() => ({ rows: [] }));
+      if (cb[0]) badge = { id: cb[0].id, name: cb[0].name, description: cb[0].description,
+        colors: [cb[0].color, cb[0].color, cb[0].color], category: cb[0].category,
+        rarity: cb[0].rarity, icon: 'svg', symbol: 'star' };
+    }
     if (!badge) return fail(res, 404, 'NOT_FOUND', 'Badge not found');
     await evaluateBadges(req.userId);
     const { rows } = await query(
@@ -4523,7 +4898,11 @@ async function createApp(options = {}) {
       }
       return fail(res, 403, 'BADGE_LOCKED', 'You have not earned this badge yet');
     }
-    return res.json({ ok: true, badge: publicBadge(badge, rows[0]) });
+    // Coin reward for earning a badge (once, on first claim).
+    const coinReward = await coinChange(query, req.userId, 50, 'badge_reward',
+      'badge:' + badge.id, badge.name + ' badge reward', null).catch(() => null);
+    return res.json({ ok: true, badge: publicBadge(badge, rows[0]),
+      coinReward: 50, coinBalance: coinReward });
   }));
 
   // Pin ONE claimed badge beside the name (or null to remove).
@@ -4595,9 +4974,18 @@ async function createApp(options = {}) {
         return fail(res, 400, 'VALIDATION', 'Unknown profile sticker');
       }
       if (deco.premiumOnly !== false && !isPremiumUser(me)) {
-        return fail(res, 403, 'PREMIUM_REQUIRED',
-          'This profile sticker is a Premium feature. Get the blue tick to unlock it.');
+        const owned = await query(
+          `SELECT deco_id FROM user_decorations WHERE user_id = $1 AND deco_id = $2
+             AND (expires_at IS NULL OR expires_at > now())`, [req.userId, deco.id])
+          .catch(() => ({ rows: [] }));
+        if (!owned.rows[0]) {
+          return fail(res, 403, 'PREMIUM_REQUIRED',
+            'This decoration is Premium. Get the blue tick or an admin grant to unlock it.');
+        }
       }
+      await query(`INSERT INTO deco_usage (deco_id, uses) VALUES ($1, 1)
+        ON CONFLICT (deco_id) DO UPDATE SET uses = deco_usage.uses + 1, updated_at = now()`,
+        [deco.id]).catch(() => {});
     }
     const { rows } = await query(
       'UPDATE users SET avatar_decoration = $1 WHERE id = $2 RETURNING *',
@@ -4645,6 +5033,726 @@ async function createApp(options = {}) {
     return res.json({ ok: true, user: publicUser(rows[0], { includeEmail: true }) });
   }));
 
+
+  // 0.01.161 decoration shop / collection / favorites / admin assign.
+  app.get('/api/decorations', auth, wrap(async (req, res) => {
+    const me = await getUserById(req.userId);
+    const owned = await query(
+      `SELECT deco_id, source, expires_at FROM user_decorations WHERE user_id = $1
+         AND (expires_at IS NULL OR expires_at > now())`, [req.userId]).catch(() => ({ rows: [] }));
+    const favs = await query('SELECT deco_id FROM deco_favorites WHERE user_id = $1',
+      [req.userId]).catch(() => ({ rows: [] }));
+    const usage = await query('SELECT deco_id, uses FROM deco_usage').catch(() => ({ rows: [] }));
+    const ownedIds = new Set(owned.rows.map((r) => r.deco_id));
+    const favIds = new Set(favs.rows.map((r) => r.deco_id));
+    const uses = Object.fromEntries(usage.rows.map((r) => [r.deco_id, Number(r.uses)]));
+    const premium = isPremiumUser(me);
+    return res.json({ ok: true, premium, current: me.avatar_decoration || null,
+      decorations: allProfileStickers().map((d) => ({ ...d,
+        owned: ownedIds.has(d.id) || d.premiumOnly === false || premium,
+        favorite: favIds.has(d.id), uses: uses[d.id] || 0 })) });
+  }));
+  app.post('/api/decorations/:id/favorite', auth, wrap(async (req, res) => {
+    const deco = profileStickerById(String(req.params.id));
+    if (!deco) return fail(res, 404, 'NOT_FOUND', 'Decoration not found');
+    const cur = await query('SELECT deco_id FROM deco_favorites WHERE user_id = $1 AND deco_id = $2',
+      [req.userId, deco.id]);
+    if (cur.rows[0]) {
+      await query('DELETE FROM deco_favorites WHERE user_id = $1 AND deco_id = $2', [req.userId, deco.id]);
+      return res.json({ ok: true, favorite: false });
+    }
+    await query('INSERT INTO deco_favorites (user_id, deco_id) VALUES ($1,$2) ON CONFLICT DO NOTHING',
+      [req.userId, deco.id]);
+    return res.json({ ok: true, favorite: true });
+  }));
+  app.post('/api/admin/decorations/:id/assign', auth, requireAdmin, wrap(async (req, res) => {
+    const deco = profileStickerById(String(req.params.id));
+    if (!deco) return fail(res, 404, 'NOT_FOUND', 'Decoration not found');
+    const targetId = parseId(req.body.userId);
+    if (!targetId) return fail(res, 400, 'VALIDATION', 'userId is required');
+    const days = Number(req.body.durationDays || 0);
+    const expires = days > 0 ? new Date(Date.now() + days * 86400e3).toISOString() : null;
+    if (req.body.remove) {
+      await query('DELETE FROM user_decorations WHERE user_id = $1 AND deco_id = $2', [targetId, deco.id]);
+      ownedDecoSet.delete(targetId + ':' + deco.id);
+      return res.json({ ok: true, removed: true });
+    }
+    await query(`INSERT INTO user_decorations (user_id, deco_id, source, expires_at)
+      VALUES ($1,$2,'admin',$3) ON CONFLICT (user_id, deco_id)
+      DO UPDATE SET source='admin', expires_at=EXCLUDED.expires_at`, [targetId, deco.id, expires]);
+    ownedDecoSet.add(targetId + ':' + deco.id);
+    await notify(targetId, req.userId, 'badge', null, null, null,
+      { title: `New decoration: ${deco.name}`, body: 'Open Avatar decorations to equip it.' });
+    return res.json({ ok: true, expiresAt: expires });
+  }));
+
+  // ---------- 0.01.161 AI Animated Avatar Creator (admin) ----------
+  const animAvatarShape = (r) => ({
+    id: Number(r.id), name: r.name, description: r.description || '',
+    category: r.category || 'animated', premiumOnly: Boolean(r.premium_only),
+    status: r.status, originalUrl: r.original_url, cutoutUrl: r.cutout_url,
+    animatedUrl: r.animated_url, thumbnailUrl: r.thumbnail_url,
+    format: r.format, settings: r.settings || {},
+    stickerId: r.sticker_id, createdAt: r.created_at, updatedAt: r.updated_at,
+  });
+  async function syncAnimAvatarSticker(row) {
+    const stickerId = 'anim-avatar-' + row.id;
+    if (row.status === 'published' && row.animated_url) {
+      await query(`INSERT INTO profile_stickers
+          (id, name, kind, colors, image_url, position, size, animation, premium_only, active, sort_order, created_by)
+        VALUES ($1,$2,'image','["#a855f7","#6366f1","#ec4899"]',$3,'center',135,'none',$4,TRUE,-10,$5)
+        ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, image_url=EXCLUDED.image_url,
+          premium_only=EXCLUDED.premium_only, active=TRUE, updated_at=now()`,
+        [stickerId, row.name, row.animated_url, Boolean(row.premium_only), row.created_by]);
+    } else {
+      await query('UPDATE profile_stickers SET active=FALSE, updated_at=now() WHERE id=$1',
+        [stickerId]).catch(() => {});
+    }
+    await query('UPDATE animated_avatars SET sticker_id=$1 WHERE id=$2', [stickerId, row.id]);
+    await query(`INSERT INTO shop_items
+        (slug, name, description, category, price_coins, premium_only, status,
+         image_url, effect, equip_type, equip_id)
+      VALUES ($1,$2,$3,'avatar',$4,$5,$6,$7,'animated','animated_avatar',$8)
+      ON CONFLICT (slug) DO UPDATE SET name=EXCLUDED.name,
+        description=EXCLUDED.description, premium_only=EXCLUDED.premium_only,
+        status=EXCLUDED.status, image_url=EXCLUDED.image_url, updated_at=now()`,
+      ['anim-avatar-' + row.id, row.name, row.description || 'Animated avatar',
+       row.premium_only ? 500 : 0, Boolean(row.premium_only),
+       row.status === 'published' ? 'published' : 'hidden',
+       row.thumbnail_url || row.animated_url, stickerId]).catch(() => {});
+    await refreshProfileStickers();
+    return stickerId;
+  }
+  app.get('/api/admin/animated-avatars', auth, requireAdmin, wrap(async (req, res) => {
+    const { rows } = await query('SELECT * FROM animated_avatars ORDER BY updated_at DESC, id DESC LIMIT 200');
+    return res.json({ ok: true, avatars: rows.map(animAvatarShape) });
+  }));
+  app.post('/api/admin/animated-avatars', auth, requireAdmin, wrap(async (req, res) => {
+    const b = req.body || {};
+    const name = String(b.name || '').trim().slice(0, 60);
+    if (!name) return fail(res, 400, 'VALIDATION', 'name is required');
+    const status = ['draft', 'pending', 'published', 'rejected', 'unpublished'].includes(b.status)
+      ? b.status : 'draft';
+    const { rows } = await query(`INSERT INTO animated_avatars
+        (name, description, category, premium_only, status, original_url, cutout_url,
+         animated_url, thumbnail_url, format, settings, created_by)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+      [name, String(b.description || '').slice(0, 300), String(b.category || 'animated').slice(0, 40),
+       Boolean(b.premiumOnly), status, b.originalUrl || null, b.cutoutUrl || null,
+       b.animatedUrl || null, b.thumbnailUrl || null,
+       ['apng', 'gif', 'webp'].includes(b.format) ? b.format : null,
+       JSON.stringify(b.settings || {}), req.userId]);
+    const stickerId = await syncAnimAvatarSticker(rows[0]);
+    return res.status(201).json({ ok: true, avatar: { ...animAvatarShape(rows[0]), stickerId } });
+  }));
+  app.patch('/api/admin/animated-avatars/:id', auth, requireAdmin, wrap(async (req, res) => {
+    const id = parseId(req.params.id);
+    const b = req.body || {};
+    const cur = await query('SELECT * FROM animated_avatars WHERE id=$1', [id]);
+    if (!cur.rows[0]) return fail(res, 404, 'NOT_FOUND', 'Animated avatar not found');
+    const r = cur.rows[0];
+    const status = ['draft', 'pending', 'published', 'rejected', 'unpublished'].includes(b.status)
+      ? b.status : r.status;
+    if (status === 'published' && !(b.animatedUrl || r.animated_url)) {
+      return fail(res, 400, 'VALIDATION', 'Export the animation before publishing');
+    }
+    const { rows } = await query(`UPDATE animated_avatars SET
+        name=$2, description=$3, category=$4, premium_only=$5, status=$6,
+        original_url=$7, cutout_url=$8, animated_url=$9, thumbnail_url=$10,
+        format=$11, settings=$12, updated_at=now() WHERE id=$1 RETURNING *`,
+      [id, String(b.name || r.name).trim().slice(0, 60),
+       String(b.description !== undefined ? b.description : r.description || '').slice(0, 300),
+       String(b.category || r.category).slice(0, 40),
+       b.premiumOnly !== undefined ? Boolean(b.premiumOnly) : r.premium_only,
+       status, b.originalUrl || r.original_url, b.cutoutUrl || r.cutout_url,
+       b.animatedUrl || r.animated_url, b.thumbnailUrl || r.thumbnail_url,
+       ['apng', 'gif', 'webp'].includes(b.format) ? b.format : r.format,
+       JSON.stringify(b.settings || r.settings || {})]);
+    const stickerId = await syncAnimAvatarSticker(rows[0]);
+    return res.json({ ok: true, avatar: { ...animAvatarShape(rows[0]), stickerId } });
+  }));
+  app.delete('/api/admin/animated-avatars/:id', auth, requireAdmin, wrap(async (req, res) => {
+    const id = parseId(req.params.id);
+    await query('DELETE FROM profile_stickers WHERE id=$1', ['anim-avatar-' + id]).catch(() => {});
+    const { rows } = await query('DELETE FROM animated_avatars WHERE id=$1 RETURNING id', [id]);
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Animated avatar not found');
+    await refreshProfileStickers();
+    return res.json({ ok: true, deleted: true });
+  }));
+
+
+  // ---------- 0.01.161 FCM token registration / status ----------
+  app.post('/api/fcm/token', auth, wrap(async (req, res) => {
+    const token = String(req.body.token || '').trim();
+    if (token.length < 20 || token.length > 4096) {
+      return fail(res, 400, 'VALIDATION', 'token is required');
+    }
+    await query(`INSERT INTO fcm_tokens (token, user_id, platform)
+      VALUES ($1,$2,$3) ON CONFLICT (token)
+      DO UPDATE SET user_id=EXCLUDED.user_id, platform=EXCLUDED.platform, updated_at=now()`,
+      [token, req.userId, String(req.body.platform || 'android').slice(0, 20)]);
+    return res.json({ ok: true, configured: fcmConfigured() });
+  }));
+  app.delete('/api/fcm/token', auth, wrap(async (req, res) => {
+    await query('DELETE FROM fcm_tokens WHERE token = $1 AND user_id = $2',
+      [String(req.body.token || ''), req.userId]);
+    return res.json({ ok: true });
+  }));
+  app.get('/api/fcm/status', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      'SELECT COUNT(*) AS c FROM fcm_tokens WHERE user_id = $1', [req.userId]);
+    return res.json({ ok: true, configured: fcmConfigured(),
+      tokenRegistered: Number(rows[0].c) > 0, tokens: Number(rows[0].c),
+      fallback: 'long-poll' });
+  }));
+
+
+  // ---------- 0.01.161 Rivo Coin Shop ----------
+  const SHOP_CATEGORIES = ['featured', 'avatar', 'banner', 'effects', 'decorations',
+    'appearance', 'badges', 'chat', 'stickers', 'backgrounds', 'special'];
+  async function coinBalance(userId, q = query) {
+    const { rows } = await q(
+      'SELECT balance FROM coin_balances WHERE user_id = $1', [userId]);
+    return rows[0] ? Number(rows[0].balance) : 0;
+  }
+  async function coinChange(q, userId, delta, type, ref, note, actorId) {
+    await q(`INSERT INTO coin_balances (user_id, balance) VALUES ($1, 0)
+      ON CONFLICT (user_id) DO NOTHING`, [userId]);
+    const { rows } = await q(
+      `UPDATE coin_balances SET balance = balance + $2, updated_at = now()
+       WHERE user_id = $1 AND balance + $2 >= 0 RETURNING balance`,
+      [userId, delta]);
+    if (!rows[0]) return null;
+    const after = Number(rows[0].balance);
+    await q(`INSERT INTO coin_transactions
+        (user_id, delta, balance_after, type, ref, note, actor_id)
+      VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [userId, delta, after, type, ref || null, note || null, actorId || null]);
+    return after;
+  }
+  const shopItemShape = (r, inv) => ({
+    id: Number(r.id), slug: r.slug, name: r.name, description: r.description,
+    category: r.category, priceCoins: Number(r.price_coins),
+    premiumOnly: Boolean(r.premium_only), status: r.status,
+    featured: Boolean(r.featured), limitedUntil: r.limited_until,
+    purchaseLimit: r.purchase_limit, exclusive: Boolean(r.exclusive),
+    imageUrl: r.image_url, videoUrl: r.video_url, effect: r.effect,
+    colors: r.colors ? JSON.parse(r.colors) : null,
+    equipType: r.equip_type, equipId: r.equip_id,
+    owned: Boolean(inv), equipped: Boolean(inv && inv.equipped),
+    source: inv ? inv.source : null, revoked: Boolean(inv && inv.revoked),
+  });
+  async function seedShopItems() {
+    const items = [];
+    const decoPrice = { basic: 0, seasonal: 50, premium: 300, animated: 400,
+      gaming: 350, special: 500, classic: 250 };
+    for (const d of AVATAR_DECORATIONS) {
+      items.push({ slug: 'deco-' + d.id, name: d.name,
+        description: (d.category || 'classic') + ' avatar decoration',
+        category: d.category === 'animated' ? 'avatar' : 'decorations',
+        price: decoPrice[d.category || 'classic'] ?? 250,
+        premium: Boolean(d.premiumOnly), featured: Boolean(d.featured),
+        effect: d.effect || d.kind, colors: d.colors,
+        equipType: 'decoration', equipId: d.id });
+    }
+    const grad = (a, b, c) => `linear-gradient(135deg,${a},${b},${c})`;
+    [['Galaxy Banner', grad('#312e81', '#7c3aed', '#ec4899'), 300, 'banner'],
+     ['Sunset Banner', grad('#7c2d12', '#ea580c', '#facc15'), 200, 'banner'],
+     ['Ocean Banner', grad('#082f49', '#0284c7', '#22d3ee'), 200, 'banner'],
+     ['Forest Banner', grad('#052e16', '#16a34a', '#a3e635'), 150, 'banner'],
+     ['Royal Banner', grad('#3b0764', '#a855f7', '#f59e0b'), 500, 'banner'],
+     ['Animated Aurora Banner', grad('#0f172a', '#0ea5e9', '#a855f7'), 600, 'banner-animated'],
+     ['Animated Fire Banner', grad('#450a0a', '#dc2626', '#f97316'), 600, 'banner-animated'],
+     ['Pink Dream Banner', grad('#500724', '#ec4899', '#f9a8d4'), 250, 'banner'],
+    ].forEach(([name, g, price, kind], i) => items.push({
+      slug: 'banner-' + i, name, description: 'Profile banner',
+      category: 'banner', price, premium: price >= 500, featured: i === 0,
+      effect: kind, colors: null, equipType: 'banner', equipId: g }));
+    [['Neon Effect', 'neon', 400], ['Fire Effect', 'fire', 500],
+     ['Lightning Effect', 'lightning', 500], ['Galaxy Effect', 'galaxy', 600],
+     ['Rainbow Effect', 'rainbow', 450], ['Golden Effect', 'gold', 700],
+     ['Ice Effect', 'ice', 400], ['Pink Glow Effect', 'pink', 350],
+    ].forEach(([name, fx, price]) => items.push({
+      slug: 'effect-' + fx, name, description: 'Animated profile effect',
+      category: 'effects', price, premium: true, featured: fx === 'galaxy',
+      effect: fx, colors: null, equipType: 'profile_effect', equipId: fx }));
+    [['Gold Name', '#f59e0b', 300], ['Pink Name', '#ec4899', 200],
+     ['Cyan Name', '#22d3ee', 200], ['Purple Name', '#a855f7', 250],
+     ['Green Name', '#22c55e', 150], ['Red Name', '#ef4444', 200],
+     ['Rainbow Name', 'rainbow', 600], ['Diamond Name', '#a5f3fc', 500],
+    ].forEach(([name, color, price]) => items.push({
+      slug: 'namecolor-' + name.split(' ')[0].toLowerCase(), name,
+      description: 'Name colour on your profile', category: 'appearance',
+      price, premium: price >= 500, effect: color, colors: null,
+      equipType: 'name_color', equipId: color }));
+    [['Midnight Profile', grad('#020617', '#1e293b', '#334155'), 250],
+     ['Purple Profile', grad('#2e1065', '#6d28d9', '#db2777'), 300],
+     ['Ocean Profile', grad('#082f49', '#0369a1', '#2dd4bf'), 250],
+    ].forEach(([name, g, price], i) => items.push({
+      slug: 'profilebg-' + i, name, description: 'Profile background',
+      category: 'appearance', price, effect: g, colors: null,
+      equipType: 'profile_bg', equipId: g }));
+    [['exclusive', 1000], ['event', 600], ['tournament', 800],
+     ['special-contributor', 900], ['partner', 1500], ['supporter', 500],
+    ].forEach(([badgeId, price]) => {
+      const badge = BADGES.find((b) => b.id === badgeId);
+      if (badge) items.push({ slug: 'badge-' + badgeId, name: badge.name + ' Badge',
+        description: badge.description, category: 'badges', price,
+        premium: true, featured: badgeId === 'exclusive', effect: badge.symbol,
+        colors: badge.colors, equipType: 'badge', equipId: badgeId });
+    });
+    [['Blurple Chat Theme', 'blurple', 250], ['Pink Chat Theme', 'pink', 200],
+     ['Galaxy Chat Theme', 'galaxy', 400], ['Forest Chat Theme', 'forest', 200],
+     ['Sunset Chat Theme', 'sunset', 250], ['Midnight Chat Theme', 'midnight', 300],
+    ].forEach(([name, theme, price]) => items.push({
+      slug: 'chattheme-' + theme, name, description: 'Chat theme',
+      category: 'chat', price, effect: theme, colors: null,
+      equipType: 'chat_theme', equipId: theme }));
+    [['Bubble Message Box', 'bubble', 200], ['Glass Message Box', 'glass', 300],
+     ['Neon Message Box', 'neon', 350], ['Rounded Message Box', 'rounded', 150],
+    ].forEach(([name, style, price]) => items.push({
+      slug: 'msgbox-' + style, name, description: 'Message box style',
+      category: 'chat', price, effect: style, colors: null,
+      equipType: 'message_box', equipId: style }));
+    [['Galaxy Chat Background', grad('#0f172a', '#312e81', '#7c3aed'), 300],
+     ['Pink Chat Background', grad('#500724', '#9d174d', '#ec4899'), 200],
+     ['Ocean Chat Background', grad('#082f49', '#075985', '#22d3ee'), 200],
+    ].forEach(([name, g, price], i) => items.push({
+      slug: 'chatbg-' + i, name, description: 'Chat background',
+      category: 'chat', price, effect: g, colors: null,
+      equipType: 'chat_bg', equipId: g }));
+    [['Ghost Sticker Pack', 'ghost', 250], ['Cat Sticker Pack', 'cat', 250],
+     ['Fire Emoji Pack', 'fire', 200], ['Heart Emoji Pack', 'heart', 200],
+     ['Star Emoji Pack', 'star', 150], ['Animated Emoji Pack', 'animated', 400],
+    ].forEach(([name, pack, price]) => items.push({
+      slug: 'pack-' + pack, name, description: 'Stickers & emojis for chat',
+      category: 'stickers', price, effect: pack, colors: null,
+      equipType: name.includes('Emoji') ? 'emoji_pack' : 'sticker_pack',
+      equipId: pack }));
+    for (const it of items) {
+      await query(`INSERT INTO shop_items
+          (slug, name, description, category, price_coins, premium_only, featured,
+           effect, colors, equip_type, equip_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+        ON CONFLICT (slug) DO NOTHING`,
+        [it.slug, it.name, it.description, it.category, it.price,
+         Boolean(it.premium), Boolean(it.featured), it.effect || null,
+         it.colors ? JSON.stringify(it.colors) : null, it.equipType, it.equipId])
+        .catch(() => {});
+    }
+  }
+  seedShopItems().catch(() => {});
+
+  app.get('/api/shop', auth, wrap(async (req, res) => {
+    const category = String(req.query.category || 'all');
+    const { rows } = await query(
+      `SELECT i.*, inv.source, inv.equipped, inv.revoked,
+              (inv.user_id IS NOT NULL) AS owned_row
+       FROM shop_items i
+       LEFT JOIN user_inventory inv ON inv.item_id = i.id AND inv.user_id = $1
+       WHERE i.status = 'published' AND i.exclusive = false
+       ORDER BY i.featured DESC, i.sort_order, i.price_coins, i.id`, [req.userId]);
+    let items = rows.map((r) => shopItemShape(r,
+      r.owned_row ? { source: r.source, equipped: r.equipped, revoked: r.revoked } : null));
+    if (category === 'featured') items = items.filter((i) => i.featured);
+    else if (category !== 'all') items = items.filter((i) => i.category === category);
+    return res.json({ ok: true, balance: await coinBalance(req.userId),
+      categories: SHOP_CATEGORIES, items });
+  }));
+  app.get('/api/coins', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT * FROM coin_transactions WHERE user_id = $1 ORDER BY id DESC LIMIT 100`,
+      [req.userId]);
+    const daily = await query(
+      `SELECT id FROM coin_transactions WHERE user_id = $1 AND type = 'daily_login'
+         AND created_at >= $2 LIMIT 1`, [req.userId, new Date(new Date().setHours(0,0,0,0)).toISOString()]);
+    return res.json({ ok: true, balance: await coinBalance(req.userId),
+      dailyClaimed: Boolean(daily.rows[0]),
+      transactions: rows.map((r) => ({ id: Number(r.id), delta: Number(r.delta),
+        balanceAfter: Number(r.balance_after), type: r.type, ref: r.ref,
+        note: r.note, createdAt: r.created_at })) });
+  }));
+  app.post('/api/coins/daily', auth, wrap(async (req, res) => {
+    const daily = await query(
+      `SELECT id FROM coin_transactions WHERE user_id = $1 AND type = 'daily_login'
+         AND created_at >= $2 LIMIT 1`, [req.userId, new Date(new Date().setHours(0,0,0,0)).toISOString()]);
+    if (daily.rows[0]) return fail(res, 409, 'ALREADY_CLAIMED', 'Daily coins already claimed today');
+    const after = await coinChange(query, req.userId, 20, 'daily_login', null,
+      'Daily login reward', null);
+    return res.json({ ok: true, balance: after, earned: 20 });
+  }));
+  app.post('/api/coins/request', auth, wrap(async (req, res) => {
+    const amount = Math.floor(Number(req.body.amount || 0));
+    if (amount < 1 || amount > 100000) return fail(res, 400, 'VALIDATION', 'amount is not valid');
+    const { rows } = await query(
+      `INSERT INTO coin_requests (user_id, amount, note) VALUES ($1,$2,$3) RETURNING id`,
+      [req.userId, amount, String(req.body.note || '').slice(0, 200)]);
+    return res.status(201).json({ ok: true, requestId: Number(rows[0].id),
+      note: 'Admin will review. Coins are not added until approved.' });
+  }));
+  app.post('/api/coins/gift', auth, wrap(async (req, res) => {
+    const amount = Math.floor(Number(req.body.amount || 0));
+    if (amount < 1 || amount > 10000) return fail(res, 400, 'VALIDATION', 'amount must be 1-10000');
+    let target = null;
+    if (req.body.username) {
+      const { rows } = await query('SELECT * FROM users WHERE lower(username) = lower($1)',
+        [String(req.body.username).replace(/^@/, '')]);
+      target = rows[0];
+    } else if (req.body.userId) target = await getUserById(parseId(req.body.userId));
+    if (!target) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    if (Number(target.id) === Number(req.userId)) {
+      return fail(res, 400, 'VALIDATION', 'You cannot gift coins to yourself');
+    }
+    const sentToday = await query(
+      `SELECT COALESCE(SUM(-delta),0) AS total FROM coin_transactions
+       WHERE user_id = $1 AND type = 'gift_sent' AND created_at >= $2`,
+      [req.userId, new Date(new Date().setHours(0,0,0,0)).toISOString()]);
+    if (Number(sentToday.rows[0].total) + amount > 1000) {
+      return fail(res, 429, 'DAILY_LIMIT', 'Daily coin gift limit is 1000 coins');
+    }
+    const message = String(req.body.message || '').slice(0, 200);
+    const result = await withTransaction(async (q) => {
+      const after = await coinChange(q, req.userId, -amount, 'gift_sent',
+        'user:' + target.id, message, target.id);
+      if (after === null) return null;
+      await coinChange(q, target.id, amount, 'gift_received',
+        'user:' + req.userId, message, req.userId);
+      return after;
+    });
+    if (result === null) return fail(res, 402, 'INSUFFICIENT_COINS', 'Not enough coins');
+    await notify(target.id, req.userId, 'badge', null, null, null,
+      { title: `You received ${amount} Rivo coins`,
+        body: message || 'Open Coin Shop to see your balance.' }).catch(() => {});
+    return res.json({ ok: true, balance: result, gifted: amount,
+      to: { id: Number(target.id), username: target.username } });
+  }));
+  app.post('/api/shop/purchase', auth, wrap(async (req, res) => {
+    const itemId = parseId(req.body.itemId);
+    const { rows } = await query('SELECT * FROM shop_items WHERE id = $1', [itemId]);
+    const item = rows[0];
+    if (!item || item.status !== 'published') return fail(res, 404, 'NOT_FOUND', 'Item not available');
+    if (item.limited_until && new Date(item.limited_until) < new Date()) {
+      return fail(res, 410, 'EXPIRED', 'This limited item is no longer available');
+    }
+    const ban = await query(
+      'SELECT 1 FROM item_bans WHERE user_id = $1 AND item_id = $2 AND active = true',
+      [req.userId, itemId]);
+    if (ban.rows[0]) return fail(res, 403, 'ITEM_BANNED', 'You cannot buy this item');
+    const owned = await query(
+      'SELECT * FROM user_inventory WHERE user_id = $1 AND item_id = $2',
+      [req.userId, itemId]);
+    if (owned.rows[0] && !owned.rows[0].revoked) {
+      return fail(res, 409, 'ALREADY_OWNED', 'You already own this item');
+    }
+    if (item.purchase_limit) {
+      const sold = await query(
+        'SELECT COUNT(*) AS c FROM user_inventory WHERE item_id = $1', [itemId]);
+      if (Number(sold.rows[0].c) >= Number(item.purchase_limit)) {
+        return fail(res, 410, 'SOLD_OUT', 'This item is sold out');
+      }
+    }
+    const price = Number(item.price_coins);
+    const result = await withTransaction(async (q) => {
+      const after = await coinChange(q, req.userId, -price, 'purchase',
+        'item:' + item.id, item.name, null);
+      if (after === null) return null;
+      await q(`INSERT INTO user_inventory (user_id, item_id, source, revoked, revoke_reason)
+        VALUES ($1,$2,$3,false,NULL)
+        ON CONFLICT (user_id, item_id) DO UPDATE SET source=EXCLUDED.source,
+          revoked=false, revoke_reason=NULL`,
+        [req.userId, itemId, price === 0 ? 'free' : 'purchase']);
+      if (item.equip_type === 'decoration') {
+        await q(`INSERT INTO user_decorations (user_id, deco_id, source)
+          VALUES ($1,$2,'shop') ON CONFLICT (user_id, deco_id) DO NOTHING`,
+          [req.userId, item.equip_id]).catch(() => {});
+        ownedDecoSet.add(req.userId + ':' + item.equip_id);
+      }
+      return after;
+    });
+    if (result === null) return fail(res, 402, 'INSUFFICIENT_COINS', 'Not enough coins');
+    return res.json({ ok: true, balance: result, item: shopItemShape(item,
+      { source: price === 0 ? 'free' : 'purchase', equipped: false }) });
+  }));
+  app.get('/api/inventory', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT i.*, inv.source, inv.equipped, inv.revoked, inv.created_at AS owned_at
+       FROM user_inventory inv JOIN shop_items i ON i.id = inv.item_id
+       WHERE inv.user_id = $1 ORDER BY inv.created_at DESC`, [req.userId]);
+    return res.json({ ok: true, balance: await coinBalance(req.userId),
+      items: rows.map((r) => ({ ...shopItemShape(r,
+        { source: r.source, equipped: r.equipped, revoked: r.revoked }),
+        ownedAt: r.owned_at })) });
+  }));
+  app.post('/api/shop/equip', auth, wrap(async (req, res) => {
+    const itemId = parseId(req.body.itemId);
+    const equip = req.body.equip !== false;
+    const { rows } = await query(
+      `SELECT i.*, inv.revoked FROM user_inventory inv
+       JOIN shop_items i ON i.id = inv.item_id
+       WHERE inv.user_id = $1 AND inv.item_id = $2`, [req.userId, itemId]);
+    const item = rows[0];
+    if (!item) return fail(res, 404, 'NOT_FOUND', 'You do not own this item');
+    if (item.revoked) return fail(res, 403, 'REVOKED', 'This item was revoked by admin');
+    const meRow = await getUserById(req.userId);
+    if (equip) {
+      await query(`UPDATE user_inventory SET equipped = false
+        WHERE user_id = $1 AND item_id IN
+          (SELECT id FROM shop_items WHERE equip_type = $2)`,
+        [req.userId, item.equip_type]);
+    }
+    await query('UPDATE user_inventory SET equipped = $3 WHERE user_id = $1 AND item_id = $2',
+      [req.userId, itemId, equip]);
+    const v = equip ? item.equip_id : null;
+    if (item.equip_type === 'decoration' || item.equip_type === 'animated_avatar') {
+      await query('UPDATE users SET avatar_decoration = $1 WHERE id = $2', [v, req.userId]);
+    } else if (item.equip_type === 'banner') {
+      await query('UPDATE users SET cover_url = $1 WHERE id = $2',
+        [equip ? 'gradient:' + item.equip_id : null, req.userId]);
+    } else if (item.equip_type === 'banner_video') {
+      await query('UPDATE users SET profile_bg_video = $1 WHERE id = $2',
+        [equip ? item.video_url : null, req.userId]);
+    } else if (item.equip_type === 'profile_effect') {
+      await query('UPDATE users SET profile_effect = $1 WHERE id = $2', [v, req.userId]);
+    } else if (item.equip_type === 'name_color') {
+      await query('UPDATE users SET name_color = $1 WHERE id = $2', [v, req.userId]);
+    } else if (item.equip_type === 'profile_bg') {
+      await query('UPDATE users SET profile_bg = $1 WHERE id = $2', [v, req.userId]);
+    } else if (item.equip_type === 'badge' && equip) {
+      await query(`INSERT INTO user_badges (user_id, badge_id, status, claimed_at)
+        VALUES ($1,$2,'claimed',now())
+        ON CONFLICT (user_id, badge_id) DO UPDATE SET status='claimed', claimed_at=now()`,
+        [req.userId, item.equip_id]).catch(() => {});
+    } else if (['chat_theme', 'message_box', 'chat_bg', 'chat_bg_video',
+        'sticker_pack', 'emoji_pack'].includes(item.equip_type)) {
+      const settings = await getUserSettings(req.userId).catch(() => ({}));
+      const key = { chat_theme: 'chatTheme', message_box: 'messageBoxStyle',
+        chat_bg: 'chatWallpaper', chat_bg_video: 'chatBgVideo',
+        sticker_pack: 'stickerPack', emoji_pack: 'emojiPack' }[item.equip_type];
+      settings[key] = equip ? (item.equip_type === 'chat_bg_video'
+        ? item.video_url : item.equip_id) : '';
+      await saveUserSettings(req.userId, settings).catch(() => {});
+    }
+    const fresh = await getUserById(req.userId);
+    return res.json({ ok: true, equipped: equip,
+      user: publicUser(fresh, { includeEmail: true }) });
+  }));
+
+  // ---------- Shop admin: items, coins, gifts, bans ----------
+  function parseShopItemInput(b, existing) {
+    const pick = (k, fb) => (b[k] === undefined ? fb : b[k]);
+    const name = String(pick('name', existing ? existing.name : '')).trim().slice(0, 80);
+    if (!name) return { error: 'name is required' };
+    const category = String(pick('category', existing ? existing.category : 'special'));
+    if (!SHOP_CATEGORIES.includes(category) || category === 'featured') {
+      return { error: 'category is not valid' };
+    }
+    const price = Math.floor(Number(pick('priceCoins',
+      existing ? existing.price_coins : 0)));
+    if (!Number.isFinite(price) || price < 0 || price > 1000000) {
+      return { error: 'priceCoins is not valid' };
+    }
+    const status = String(pick('status', existing ? existing.status : 'published'));
+    if (!['published', 'hidden', 'archived'].includes(status)) {
+      return { error: 'status is not valid' };
+    }
+    const equipType = String(pick('equipType', existing ? existing.equip_type : 'decoration'));
+    if (!['decoration', 'animated_avatar', 'banner', 'banner_video',
+        'profile_effect', 'name_color', 'profile_bg', 'badge', 'chat_theme',
+        'message_box', 'chat_bg', 'chat_bg_video', 'sticker_pack',
+        'emoji_pack'].includes(equipType)) return { error: 'equipType is not valid' };
+    return { name, category, price, status, equipType,
+      description: String(pick('description', existing ? existing.description : '')).slice(0, 400),
+      premiumOnly: Boolean(pick('premiumOnly', existing ? existing.premium_only : false)),
+      featured: Boolean(pick('featured', existing ? existing.featured : false)),
+      exclusive: Boolean(pick('exclusive', existing ? existing.exclusive : false)),
+      limitedUntil: pick('limitedUntil', existing ? existing.limited_until : null) || null,
+      purchaseLimit: pick('purchaseLimit', existing ? existing.purchase_limit : null) || null,
+      imageUrl: pick('imageUrl', existing ? existing.image_url : null) || null,
+      videoUrl: pick('videoUrl', existing ? existing.video_url : null) || null,
+      effect: pick('effect', existing ? existing.effect : null) || null,
+      equipId: pick('equipId', existing ? existing.equip_id : null) || null };
+  }
+  app.get('/api/admin/shop/items', auth, requireAdmin, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT i.*, (SELECT COUNT(*) FROM user_inventory inv WHERE inv.item_id = i.id) AS owners
+       FROM shop_items i ORDER BY i.category, i.id`);
+    return res.json({ ok: true, items: rows.map((r) => ({
+      ...shopItemShape(r, null), owners: Number(r.owners) })) });
+  }));
+  app.post('/api/admin/shop/items', auth, requireAdmin, wrap(async (req, res) => {
+    const input = parseShopItemInput(req.body || {}, null);
+    if (input.error) return fail(res, 400, 'VALIDATION', input.error);
+    const slug = 'custom-' + Date.now().toString(36) + '-'
+      + Math.random().toString(36).slice(2, 7);
+    const { rows } = await query(`INSERT INTO shop_items
+        (slug, name, description, category, price_coins, premium_only, status,
+         featured, exclusive, limited_until, purchase_limit, image_url, video_url,
+         effect, equip_type, equip_id, created_by)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING *`,
+      [slug, input.name, input.description, input.category, input.price,
+       input.premiumOnly, input.status, input.featured, input.exclusive,
+       input.limitedUntil, input.purchaseLimit, input.imageUrl, input.videoUrl,
+       input.effect, input.equipType, input.equipId, req.userId]);
+    return res.status(201).json({ ok: true, item: shopItemShape(rows[0], null) });
+  }));
+  app.patch('/api/admin/shop/items/:id', auth, requireAdmin, wrap(async (req, res) => {
+    const id = parseId(req.params.id);
+    const cur = await query('SELECT * FROM shop_items WHERE id = $1', [id]);
+    if (!cur.rows[0]) return fail(res, 404, 'NOT_FOUND', 'Item not found');
+    const input = parseShopItemInput(req.body || {}, cur.rows[0]);
+    if (input.error) return fail(res, 400, 'VALIDATION', input.error);
+    const { rows } = await query(`UPDATE shop_items SET name=$2, description=$3,
+        category=$4, price_coins=$5, premium_only=$6, status=$7, featured=$8,
+        exclusive=$9, limited_until=$10, purchase_limit=$11, image_url=$12,
+        video_url=$13, effect=$14, equip_type=$15, equip_id=$16, updated_at=now()
+      WHERE id=$1 RETURNING *`,
+      [id, input.name, input.description, input.category, input.price,
+       input.premiumOnly, input.status, input.featured, input.exclusive,
+       input.limitedUntil, input.purchaseLimit, input.imageUrl, input.videoUrl,
+       input.effect, input.equipType, input.equipId]);
+    return res.json({ ok: true, item: shopItemShape(rows[0], null) });
+  }));
+  app.delete('/api/admin/shop/items/:id', auth, requireAdmin, wrap(async (req, res) => {
+    const id = parseId(req.params.id);
+    if (req.query.hard === '1') {
+      await query('DELETE FROM shop_items WHERE id = $1', [id]);
+      return res.json({ ok: true, deleted: true });
+    }
+    await query("UPDATE shop_items SET status='archived', updated_at=now() WHERE id=$1", [id]);
+    return res.json({ ok: true, archived: true });
+  }));
+  app.post('/api/admin/coins/grant', auth, requireAdmin, wrap(async (req, res) => {
+    const targetId = parseId(req.body.userId);
+    const amount = Math.floor(Number(req.body.amount || 0));
+    if (!targetId || !amount || Math.abs(amount) > 1000000) {
+      return fail(res, 400, 'VALIDATION', 'userId and non-zero amount required');
+    }
+    const after = await coinChange(query, targetId, amount,
+      amount > 0 ? 'admin_grant' : 'admin_deduct', null,
+      String(req.body.note || '').slice(0, 200), req.userId);
+    if (after === null) return fail(res, 402, 'INSUFFICIENT_COINS', 'Balance too low to deduct');
+    if (amount > 0) await notify(targetId, req.userId, 'badge', null, null, null,
+      { title: `You received ${amount} Rivo coins`, body: 'From Rivo admin.' }).catch(() => {});
+    return res.json({ ok: true, balance: after });
+  }));
+  app.get('/api/admin/coins/requests', auth, requireAdmin, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT r.*, u.username, u.name FROM coin_requests r
+       JOIN users u ON u.id = r.user_id ORDER BY r.id DESC LIMIT 100`);
+    return res.json({ ok: true, requests: rows.map((r) => ({
+      id: Number(r.id), userId: Number(r.user_id), username: r.username,
+      name: r.name, amount: Number(r.amount), note: r.note, status: r.status,
+      createdAt: r.created_at })) });
+  }));
+  app.post('/api/admin/coins/requests/:id/decide', auth, requireAdmin, wrap(async (req, res) => {
+    const id = parseId(req.params.id);
+    const approve = Boolean(req.body.approve);
+    const { rows } = await query(
+      `UPDATE coin_requests SET status=$2, decided_by=$3, decided_at=now()
+       WHERE id=$1 AND status='pending' RETURNING *`,
+      [id, approve ? 'approved' : 'rejected', req.userId]);
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Pending request not found');
+    if (approve) {
+      await coinChange(query, rows[0].user_id, Number(rows[0].amount),
+        'admin_grant', 'request:' + id, 'Coin request approved', req.userId);
+      await notify(rows[0].user_id, req.userId, 'badge', null, null, null,
+        { title: `You received ${rows[0].amount} Rivo coins`,
+          body: 'Your coin request was approved.' }).catch(() => {});
+    }
+    return res.json({ ok: true, status: rows[0].status });
+  }));
+  async function findGiftTarget(body) {
+    if (body.username) {
+      const { rows } = await query('SELECT * FROM users WHERE lower(username) = lower($1)',
+        [String(body.username).replace(/^@/, '')]);
+      return rows[0] || null;
+    }
+    if (body.email) {
+      const { rows } = await query('SELECT * FROM users WHERE lower(email) = lower($1)',
+        [String(body.email)]);
+      return rows[0] || null;
+    }
+    if (body.userId) return getUserById(parseId(body.userId));
+    return null;
+  }
+  app.post('/api/admin/shop/gift', auth, requireAdmin, wrap(async (req, res) => {
+    const target = await findGiftTarget(req.body || {});
+    if (!target) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    const itemId = parseId(req.body.itemId);
+    const { rows } = await query('SELECT * FROM shop_items WHERE id = $1', [itemId]);
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Item not found');
+    const owned = await query(
+      'SELECT * FROM user_inventory WHERE user_id = $1 AND item_id = $2',
+      [target.id, itemId]);
+    if (owned.rows[0] && !owned.rows[0].revoked) {
+      return fail(res, 409, 'ALREADY_OWNED', 'User already owns this item (duplicate gift prevented)');
+    }
+    await query(`INSERT INTO user_inventory (user_id, item_id, source, revoked, revoke_reason)
+      VALUES ($1,$2,'gift',false,NULL)
+      ON CONFLICT (user_id, item_id) DO UPDATE SET source='gift', revoked=false, revoke_reason=NULL`,
+      [target.id, itemId]);
+    if (rows[0].equip_type === 'decoration') {
+      await query(`INSERT INTO user_decorations (user_id, deco_id, source)
+        VALUES ($1,$2,'gift') ON CONFLICT (user_id, deco_id) DO NOTHING`,
+        [target.id, rows[0].equip_id]).catch(() => {});
+      ownedDecoSet.add(target.id + ':' + rows[0].equip_id);
+    }
+    const message = String(req.body.message || '').slice(0, 200);
+    await query(`INSERT INTO item_gifts (from_user_id, to_user_id, item_id, message)
+      VALUES ($1,$2,$3,$4)`, [req.userId, target.id, itemId, message]);
+    await notify(target.id, req.userId, 'badge', null, null, null,
+      { title: `Gift: ${rows[0].name}`,
+        body: message || 'Open Inventory in Coin Shop to equip it.' }).catch(() => {});
+    return res.json({ ok: true, gifted: rows[0].name,
+      to: { id: Number(target.id), username: target.username } });
+  }));
+  app.get('/api/admin/shop/gifts', auth, requireAdmin, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT g.*, i.name AS item_name, u.username AS to_username
+       FROM item_gifts g JOIN shop_items i ON i.id = g.item_id
+       JOIN users u ON u.id = g.to_user_id ORDER BY g.id DESC LIMIT 100`);
+    return res.json({ ok: true, gifts: rows.map((r) => ({ id: Number(r.id),
+      item: r.item_name, to: r.to_username, message: r.message,
+      createdAt: r.created_at })) });
+  }));
+  app.post('/api/admin/shop/ban', auth, requireAdmin, wrap(async (req, res) => {
+    const target = await findGiftTarget(req.body || {});
+    if (!target) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    const itemId = parseId(req.body.itemId);
+    const action = String(req.body.action || 'ban');
+    const reason = String(req.body.reason || '').slice(0, 200);
+    if (action === 'ban' || action === 'revoke') {
+      await query(`INSERT INTO item_bans (user_id, item_id, reason, active, created_by)
+        VALUES ($1,$2,$3,true,$4)
+        ON CONFLICT (user_id, item_id) DO UPDATE SET reason=EXCLUDED.reason, active=true`,
+        [target.id, itemId, reason, req.userId]);
+      await query(`UPDATE user_inventory SET revoked=true, equipped=false, revoke_reason=$3
+        WHERE user_id=$1 AND item_id=$2`, [target.id, itemId, reason]);
+    } else if (action === 'restore') {
+      await query('UPDATE item_bans SET active=false WHERE user_id=$1 AND item_id=$2',
+        [target.id, itemId]);
+      await query(`UPDATE user_inventory SET revoked=false, revoke_reason=NULL
+        WHERE user_id=$1 AND item_id=$2`, [target.id, itemId]);
+    } else return fail(res, 400, 'VALIDATION', 'action must be ban, revoke or restore');
+    await query(`INSERT INTO admin_audit_log
+        (actor_id, actor_username, action, target_type, detail)
+      VALUES ($1,$2,$3,'shop_item',$4)`,
+      [req.userId, req.user.username, 'shop_' + action,
+       JSON.stringify({ userId: Number(target.id), itemId, reason })]).catch(() => {});
+    return res.json({ ok: true, action });
+  }));
+
+  app.get('/api/admin/decorations/stats', auth, requireAdmin, wrap(async (req, res) => {
+    const usage = await query('SELECT deco_id, uses FROM deco_usage ORDER BY uses DESC LIMIT 100')
+      .catch(() => ({ rows: [] }));
+    const grants = await query(
+      `SELECT deco_id, source, COUNT(*) AS c FROM user_decorations GROUP BY deco_id, source`)
+      .catch(() => ({ rows: [] }));
+    return res.json({ ok: true,
+      usage: usage.rows.map((r) => ({ decoId: r.deco_id, uses: Number(r.uses) })),
+      grants: grants.rows.map((r) => ({ decoId: r.deco_id, source: r.source, count: Number(r.c) })) });
+  }));
+
   // Group level icon (original glow shield, tier colours). Display
   // only on groups — not a user badge, cannot be claimed or pinned.
   app.get('/group-level/:name', (req, res) => {
@@ -4653,6 +5761,103 @@ async function createApp(options = {}) {
     res.set('Cache-Control', 'public, max-age=86400');
     return res.type('image/svg+xml').send(groupLevelSvg(Number(m[1])));
   });
+
+
+  // 0.01.157: house choice, badge history, admin custom badges.
+  app.post('/api/me/badge-house', auth, wrap(async (req, res) => {
+    const house = String(req.body.house || '');
+    if (!['house-bravery', 'house-brilliance', 'house-balance'].includes(house)) {
+      return fail(res, 400, 'VALIDATION', 'Choose a house');
+    }
+    const badge = BADGE_BY_ID[house];
+    for (const other of ['house-bravery', 'house-brilliance', 'house-balance']) {
+      if (other !== house) {
+        await query(`INSERT INTO user_badges (user_id, badge_id, status, source)
+          VALUES ($1, $2, 'taken', 'house') ON CONFLICT (user_id, badge_id)
+          DO UPDATE SET status = 'taken', source = 'house'`, [req.userId, other]);
+      }
+    }
+    await grantBadge(req.userId, badge, 'house');
+    await saveUserSettings(req.userId, { badgeHouse: house });
+    await query('INSERT INTO badge_history (user_id, badge_id, action, actor_id) VALUES ($1,$2,$3,$4)',
+      [req.userId, house, 'house', req.userId]).catch(() => {});
+    return res.json({ ok: true, house });
+  }));
+  app.get('/api/me/badge-history', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT badge_id, action, created_at FROM badge_history
+       WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`, [req.userId]).catch(() => ({ rows: [] }));
+    const earned = await query(
+      `SELECT badge_id, status, source, earned_at, claimed_at, expires_at
+       FROM user_badges WHERE user_id = $1 ORDER BY earned_at DESC NULLS LAST`, [req.userId]);
+    return res.json({ ok: true,
+      history: rows.map((r) => ({ badgeId: r.badge_id, action: r.action, createdAt: r.created_at })),
+      collection: earned.rows.map((r) => ({ badgeId: r.badge_id, status: r.status,
+        source: r.source, earnedAt: r.earned_at, claimedAt: r.claimed_at, expiresAt: r.expires_at })) });
+  }));
+  app.get('/api/admin/custom-badges', auth, requireAdmin, wrap(async (req, res) => {
+    const { rows } = await query('SELECT * FROM custom_badges ORDER BY created_at DESC');
+    const counts = await query(
+      `SELECT badge_id, COUNT(*) AS c FROM user_badges
+       WHERE status IN ('claimed','claimable') GROUP BY badge_id`).catch(() => ({ rows: [] }));
+    const byId = Object.fromEntries(counts.rows.map((r) => [r.badge_id, Number(r.c)]));
+    return res.json({ badges: rows.map((r) => ({ ...r, holders: byId[r.id] || 0 })) });
+  }));
+  app.post('/api/admin/custom-badges', auth, requireAdmin, wrap(async (req, res) => {
+    const name = String(req.body.name || '').trim().slice(0, 60);
+    if (!name) return fail(res, 400, 'VALIDATION', 'name is required');
+    const id = 'custom-' + name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40)
+      + '-' + Date.now().toString(36);
+    const iconUrl = typeof req.body.iconUrl === 'string'
+      && (req.body.iconUrl.startsWith('https://') || req.body.iconUrl.startsWith('data:image/'))
+      ? req.body.iconUrl.slice(0, 900000) : null;
+    const { rows } = await query(
+      `INSERT INTO custom_badges (id, name, description, icon_url, color, category, rarity, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      [id, name, String(req.body.description || '').slice(0, 200), iconUrl,
+       String(req.body.color || '#16a34a').slice(0, 20),
+       String(req.body.category || 'special').slice(0, 30),
+       String(req.body.rarity || 'rare').slice(0, 20), req.userId]);
+    return res.status(201).json({ ok: true, badge: rows[0] });
+  }));
+  app.patch('/api/admin/custom-badges/:id', auth, requireAdmin, wrap(async (req, res) => {
+    const { rows } = await query(
+      `UPDATE custom_badges SET
+         name = COALESCE($1, name), description = COALESCE($2, description),
+         color = COALESCE($3, color), category = COALESCE($4, category),
+         rarity = COALESCE($5, rarity), active = COALESCE($6, active)
+       WHERE id = $7 RETURNING *`,
+      [req.body.name ? String(req.body.name).slice(0, 60) : null,
+       req.body.description !== undefined ? String(req.body.description).slice(0, 200) : null,
+       req.body.color || null, req.body.category || null, req.body.rarity || null,
+       typeof req.body.active === 'boolean' ? req.body.active : null, req.params.id]);
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Badge not found');
+    return res.json({ ok: true, badge: rows[0] });
+  }));
+  app.delete('/api/admin/custom-badges/:id', auth, requireAdmin, wrap(async (req, res) => {
+    await query('DELETE FROM custom_badges WHERE id = $1', [req.params.id]);
+    await query('DELETE FROM user_badges WHERE badge_id = $1', [req.params.id]);
+    return res.json({ ok: true });
+  }));
+  app.post('/api/admin/custom-badges/:id/assign', auth, requireAdmin, wrap(async (req, res) => {
+    const targetId = parseId(req.body.userId);
+    if (!targetId) return fail(res, 400, 'VALIDATION', 'userId is required');
+    const { rows: cb } = await query('SELECT * FROM custom_badges WHERE id = $1', [req.params.id]);
+    if (!cb[0]) return fail(res, 404, 'NOT_FOUND', 'Badge not found');
+    const days = Number(req.body.durationDays || 0);
+    const expires = days > 0 ? new Date(Date.now() + days * 86400e3).toISOString() : null;
+    await query(
+      `INSERT INTO user_badges (user_id, badge_id, status, source, expires_at)
+       VALUES ($1,$2,'claimable','admin',$3)
+       ON CONFLICT (user_id, badge_id) DO UPDATE SET status='claimable', source='admin', expires_at=EXCLUDED.expires_at`,
+      [targetId, req.params.id, expires]);
+    await notify(targetId, req.userId, 'badge', null, null, null,
+      { badgeId: req.params.id, title: `New badge: ${cb[0].name}`,
+        body: `${cb[0].description}. Tap Claim to add it to your profile.` });
+    await query('INSERT INTO badge_history (user_id, badge_id, action, actor_id) VALUES ($1,$2,$3,$4)',
+      [targetId, req.params.id, 'assign', req.userId]).catch(() => {});
+    return res.json({ ok: true, expiresAt: expires });
+  }));
 
   // Admin/owner badge control on another user:
   //  grant  = claimable + claim notification
@@ -5151,6 +6356,11 @@ async function createApp(options = {}) {
     }
     if (user.banned) {
       return fail(res, 403, 'ACCOUNT_BANNED', 'This account has been banned');
+    }
+    if (user.deactivated) {
+      // Signing in again reactivates a deactivated account.
+      await query('UPDATE users SET deactivated = false WHERE id = $1', [user.id]);
+      user.deactivated = false;
     }
     // Email two-step: password was correct, but no session/token yet.
     // A 6-digit code is emailed (hashed at rest, 10 minutes, 5
@@ -5721,6 +6931,12 @@ async function createApp(options = {}) {
     }
     const already = await query('SELECT follower_id FROM follows WHERE follower_id = $1 AND following_id = $2', [req.userId, targetId]);
     if (already.rows[0]) return res.json({ following: true, requested: false });
+    if (!(await settingAllows(targetId, req.userId, 'whoCanFollow'))) {
+      return fail(res, 403, 'FOLLOW_NOT_ALLOWED', 'This user does not allow new followers');
+    }
+    if (target.is_private && !(await settingAllows(targetId, req.userId, 'whoCanSendFriendRequests'))) {
+      return fail(res, 403, 'REQUEST_NOT_ALLOWED', 'This user does not accept follow requests');
+    }
     if (target.is_private) {
       const ins = await query(
         `INSERT INTO follow_requests (requester_id, target_id) VALUES ($1, $2)
@@ -5795,6 +7011,13 @@ async function createApp(options = {}) {
   }));
 
   async function followList(req, res, kind) {
+    const ownerId = parseId(req.params.id);
+    if (ownerId && ownerId !== req.userId) {
+      const key = kind === 'followers' ? 'followersVisibility' : 'followingVisibility';
+      if (!(await settingAllows(ownerId, req.userId, key))) {
+        return fail(res, 403, 'LIST_HIDDEN', 'This list is hidden by its owner');
+      }
+    }
     const userId = parseId(req.params.id);
     if (!userId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
     if (userId !== req.userId) {
@@ -6081,7 +7304,22 @@ async function createApp(options = {}) {
           OR ($4 <> '' AND lower(u.username) = $4)) THEN 0 ELSE 1 END),
         p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`;
     const { rows } = await query(sql, [req.userId, limit, offset, envAdminUsername()]);
-    return res.json({ posts: (await withPolls(rows, req.userId)).map(publicPost), limit, offset });
+    const prefs = await getUserSettings(req.userId).catch(() => null);
+    let visible = rows;
+    if (prefs) {
+      const hidden = new Set((prefs.feedHiddenUsers || []).map(Number));
+      const notInterested = new Set((prefs.notInterestedPosts || []).map(Number));
+      const snoozed = prefs.feedSnoozed || {};
+      visible = rows.filter((r) => Number(r.user_id) === req.userId
+        || (!hidden.has(Number(r.user_id)) && !notInterested.has(Number(r.id))
+            && !(Number(snoozed[String(r.user_id)]) > Date.now())));
+      if (prefs.feedOrder === 'favorites') {
+        const fav = new Set((prefs.feedFavorites || []).map(Number));
+        visible = [...visible].sort((a, b) =>
+          (fav.has(Number(b.user_id)) ? 1 : 0) - (fav.has(Number(a.user_id)) ? 1 : 0));
+      }
+    }
+    return res.json({ posts: (await withPolls(visible, req.userId)).map(publicPost), limit, offset });
   }));
 
   app.get('/api/me/liked-posts', auth, wrap(async (req, res) => {
@@ -6504,6 +7742,9 @@ async function createApp(options = {}) {
     const post = await getPostOwner(postId);
     if (!post || !(await canViewPostMeta(post, req.userId))) {
       return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    }
+    if (!(await settingAllows(post.user_id, req.userId, 'whoCanComment'))) {
+      return fail(res, 403, 'COMMENTS_OFF', 'Comments are turned off for this user');
     }
     let parentId = null;
     if (req.body.parentId) {
@@ -6983,6 +8224,9 @@ async function createApp(options = {}) {
     if (!id) return fail(res, 400, 'VALIDATION', 'Invalid post id');
     const original = await getVisiblePost(id, req.userId);
     if (!original) return fail(res, 404, 'NOT_FOUND', 'Post not found');
+    if (!(await settingAllows(original.user_id, req.userId, 'whoCanShare'))) {
+      return fail(res, 403, 'SHARE_OFF', 'Sharing is turned off for this user');
+    }
     const caption = typeof req.body.caption === 'string' ? req.body.caption.trim().slice(0, 2200) : '';
     // A repost can never widen the original's privacy: private stays
     // private (owner only), followers/close stays at most that wide.
@@ -7608,6 +8852,21 @@ async function createApp(options = {}) {
     if (await isBlockedEither(req.userId, recipientId)) {
       return fail(res, 403, 'BLOCKED', 'You cannot message this user');
     }
+    {
+      const prior = await query(
+        `SELECT id FROM messages WHERE (sender_id = $1 AND recipient_id = $2)
+           OR (sender_id = $2 AND recipient_id = $1) LIMIT 1`, [req.userId, recipientId]);
+      if (!prior.rows[0] && !recipient.is_ai
+          && !(await settingAllows(recipientId, req.userId, 'whoCanMessage'))) {
+        return fail(res, 403, 'MESSAGE_NOT_ALLOWED', 'This user does not accept messages from you');
+      }
+      const restricted = await query(
+        'SELECT user_id FROM restricted_users WHERE user_id = $1 AND restricted_id = $2',
+        [recipientId, req.userId]).catch(() => ({ rows: [] }));
+      if (restricted.rows[0] && !prior.rows[0]) {
+        return fail(res, 403, 'MESSAGE_NOT_ALLOWED', 'This user does not accept messages from you');
+      }
+    }
     let replyToId = null;
     if (req.body.replyToId) {
       replyToId = parseId(req.body.replyToId);
@@ -7935,7 +9194,7 @@ async function createApp(options = {}) {
       ...publicUser(row),
       isFollowing: Boolean(row.is_following),
       isFavorite: Boolean(row.is_favorite),
-      online: isRecentlyActive(row.id, row),
+      online: isRecentlyActive(row.id, row), presence: presenceState(row.id, row),
       lastSeenAt: row.last_seen_at ? new Date(row.last_seen_at).toISOString() : null,
     })).sort((a, b) => (b.online - a.online)
       || String(b.lastSeenAt).localeCompare(String(a.lastSeenAt)));
@@ -7950,7 +9209,7 @@ async function createApp(options = {}) {
       [req.userId]
     );
     return res.json({ ok: true, favorites: rows.map((row) => ({
-      ...publicUser(row), online: isRecentlyActive(row.id, row),
+      ...publicUser(row), online: isRecentlyActive(row.id, row), presence: presenceState(row.id, row),
       lastSeenAt: row.last_seen_at ? new Date(row.last_seen_at).toISOString() : null,
     })) });
   }));
@@ -8964,6 +10223,147 @@ async function createApp(options = {}) {
     const { rows } = await query(sql, params);
     return Number(rows[0].c || 0);
   }
+
+
+  // ---------- 0.01.156: complete settings endpoints ----------
+  app.get('/api/settings', auth, wrap(async (req, res) => {
+    return res.json({ ok: true, settings: await getUserSettings(req.userId),
+      isAdmin: isAdminUser(req.user) });
+  }));
+  app.put('/api/settings', auth, wrap(async (req, res) => {
+    const checked = validateUserSettings(req.body && req.body.settings);
+    if (checked.error) return fail(res, 400, 'VALIDATION', checked.error);
+    const settings = await saveUserSettings(req.userId, checked.value);
+    return res.json({ ok: true, settings });
+  }));
+  app.post('/api/settings/apply-previous-posts', auth, wrap(async (req, res) => {
+    const audience = String(req.body.audience || '');
+    if (!POST_AUD.includes(audience)) return fail(res, 400, 'VALIDATION', 'audience is not valid');
+    const { rows } = await query(
+      `UPDATE posts SET privacy = $1 WHERE user_id = $2
+         AND COALESCE(privacy, 'public') = 'public' RETURNING id`,
+      [audience, req.userId]);
+    await saveUserSettings(req.userId, { whoCanSeePosts: audience });
+    return res.json({ ok: true, updated: rows.length, audience });
+  }));
+  app.get('/api/me/restricted', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT u.* FROM restricted_users r JOIN users u ON u.id = r.restricted_id
+       WHERE r.user_id = $1 ORDER BY r.created_at DESC`, [req.userId]);
+    return res.json({ users: rows.map((r) => publicUser(r)) });
+  }));
+  app.post('/api/users/:id/restrict', auth, wrap(async (req, res) => {
+    const targetId = parseId(req.params.id);
+    if (!targetId || targetId === req.userId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    const target = await getUserById(targetId);
+    if (!target) return fail(res, 404, 'NOT_FOUND', 'User not found');
+    await query(
+      `INSERT INTO restricted_users (user_id, restricted_id) VALUES ($1, $2)
+       ON CONFLICT DO NOTHING`, [req.userId, targetId]);
+    return res.json({ ok: true, restricted: true });
+  }));
+  app.delete('/api/users/:id/restrict', auth, wrap(async (req, res) => {
+    const targetId = parseId(req.params.id);
+    if (!targetId) return fail(res, 400, 'VALIDATION', 'Invalid user id');
+    await query('DELETE FROM restricted_users WHERE user_id = $1 AND restricted_id = $2',
+      [req.userId, targetId]);
+    return res.json({ ok: true, restricted: false });
+  }));
+  app.get('/api/me/tag-reviews', auth, wrap(async (req, res) => {
+    const { rows } = await query(
+      `SELECT tr.id, tr.post_id, tr.status, tr.created_at, u.name, u.username, u.avatar_url
+       FROM tag_reviews tr JOIN users u ON u.id = tr.tagger_id
+       WHERE tr.tagged_user_id = $1 ORDER BY tr.created_at DESC LIMIT 100`, [req.userId]);
+    return res.json({ reviews: rows.map((r) => ({
+      id: Number(r.id), postId: r.post_id ? Number(r.post_id) : null,
+      status: r.status, createdAt: r.created_at,
+      tagger: { name: r.name, username: r.username, avatarUrl: r.avatar_url || null } })) });
+  }));
+  app.post('/api/me/tag-reviews/:id/:action', auth, wrap(async (req, res) => {
+    const id = parseId(req.params.id);
+    const action = String(req.params.action);
+    if (!id || !['approve', 'reject'].includes(action)) return fail(res, 400, 'VALIDATION', 'Invalid action');
+    const { rows } = await query(
+      `UPDATE tag_reviews SET status = $1 WHERE id = $2 AND tagged_user_id = $3 RETURNING *`,
+      [action === 'approve' ? 'approved' : 'rejected', id, req.userId]);
+    if (!rows[0]) return fail(res, 404, 'NOT_FOUND', 'Tag review not found');
+    if (action === 'approve') {
+      await notify(rows[0].tagger_id, req.userId, 'mention', rows[0].post_id).catch(() => {});
+    }
+    return res.json({ ok: true, status: rows[0].status });
+  }));
+  app.get('/api/me/activity', auth, wrap(async (req, res) => {
+    const posts = await query(
+      'SELECT id, caption, media_type, created_at FROM posts WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50', [req.userId]);
+    const comments = await query(
+      'SELECT id, post_id, text, created_at FROM comments WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50', [req.userId]);
+    const likes = await query(
+      'SELECT post_id, reaction, created_at FROM likes WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50', [req.userId]);
+    const searches = await query(
+      'SELECT id, query, created_at FROM search_history WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50', [req.userId]).catch(() => ({ rows: [] }));
+    const watched = await query(
+      'SELECT post_id, created_at FROM watch_history WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50', [req.userId]).catch(() => ({ rows: [] }));
+    const sessions = await query(
+      `SELECT device_label, ip, created_at, last_active_at FROM sessions
+       WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`, [req.userId]).catch(() => ({ rows: [] }));
+    return res.json({ ok: true,
+      posts: posts.rows.map((r) => ({ id: Number(r.id), caption: r.caption, mediaType: r.media_type, createdAt: r.created_at })),
+      comments: comments.rows.map((r) => ({ id: Number(r.id), postId: Number(r.post_id), text: r.text, createdAt: r.created_at })),
+      likes: likes.rows.map((r) => ({ postId: Number(r.post_id), reaction: r.reaction, createdAt: r.created_at })),
+      searches: searches.rows.map((r) => ({ id: Number(r.id), query: r.query, createdAt: r.created_at })),
+      watched: watched.rows.map((r) => ({ postId: Number(r.post_id), createdAt: r.created_at })),
+      logins: sessions.rows.map((r) => ({ device: r.device_label, ip: r.ip || null, createdAt: r.created_at, lastActiveAt: r.last_active_at })) });
+  }));
+  app.post('/api/me/search-history', auth, wrap(async (req, res) => {
+    const q = String(req.body.query || '').trim().slice(0, 100);
+    if (!q) return fail(res, 400, 'VALIDATION', 'query is required');
+    await query('INSERT INTO search_history (user_id, query) VALUES ($1, $2)', [req.userId, q]);
+    return res.json({ ok: true });
+  }));
+  app.delete('/api/me/search-history', auth, wrap(async (req, res) => {
+    await query('DELETE FROM search_history WHERE user_id = $1', [req.userId]);
+    return res.json({ ok: true });
+  }));
+  app.post('/api/me/watch-history', auth, wrap(async (req, res) => {
+    const postId = parseId(req.body.postId);
+    if (!postId) return fail(res, 400, 'VALIDATION', 'postId is required');
+    await query(
+      `INSERT INTO watch_history (user_id, post_id) VALUES ($1, $2)
+       ON CONFLICT (user_id, post_id) DO UPDATE SET created_at = now()`,
+      [req.userId, postId]).catch(() => {});
+    return res.json({ ok: true });
+  }));
+  app.delete('/api/me/watch-history', auth, wrap(async (req, res) => {
+    await query('DELETE FROM watch_history WHERE user_id = $1', [req.userId]);
+    return res.json({ ok: true });
+  }));
+  app.post('/api/me/deactivate', auth, wrap(async (req, res) => {
+    const me = req.user;
+    if (me.password_hash) {
+      const password = String(req.body.password || '');
+      if (!password || !(await bcrypt.compare(password, me.password_hash))) {
+        return fail(res, 401, 'BAD_CREDENTIALS', 'Current password is required to deactivate');
+      }
+    }
+    await query('UPDATE users SET deactivated = true WHERE id = $1', [req.userId]);
+    await revokeSessions(req.userId).catch(() => {});
+    await bumpTokenVersion(req.userId);
+    disconnectUser(req.userId);
+    return res.json({ ok: true, deactivated: true });
+  }));
+  app.patch('/api/me/account-info', auth, wrap(async (req, res) => {
+    const dob = req.body.dateOfBirth === undefined ? req.user.date_of_birth
+      : (req.body.dateOfBirth === null || req.body.dateOfBirth === '' ? null
+        : (/^\d{4}-\d{2}-\d{2}$/.test(String(req.body.dateOfBirth)) ? String(req.body.dateOfBirth) : undefined));
+    if (dob === undefined) return fail(res, 400, 'VALIDATION', 'dateOfBirth must be YYYY-MM-DD');
+    const gender = req.body.gender === undefined ? (req.user.gender || '')
+      : String(req.body.gender || '').slice(0, 40);
+    const phone = req.body.phone === undefined ? (req.user.phone || '')
+      : String(req.body.phone || '').slice(0, 30);
+    await query('UPDATE users SET date_of_birth = $1, gender = $2, phone = $3 WHERE id = $4',
+      [dob, gender, phone, req.userId]);
+    return res.json({ ok: true, dateOfBirth: dob, gender, phone });
+  }));
 
   app.get('/api/admin/stats', auth, requireAdmin, wrap(async (req, res) => {
     const now = new Date();

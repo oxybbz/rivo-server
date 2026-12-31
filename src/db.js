@@ -775,6 +775,169 @@ const MIGRATIONS_SQL = `
       translated_text TEXT NOT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
+
+    -- 0.01.156: complete per-user settings (JSONB), restricted list,
+    -- tag review, search/watch history, account deactivation.
+    CREATE TABLE IF NOT EXISTS user_settings (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      settings JSONB NOT NULL DEFAULT '{}'::jsonb,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS restricted_users (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      restricted_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (user_id, restricted_id)
+    );
+    CREATE TABLE IF NOT EXISTS tag_reviews (
+      id SERIAL PRIMARY KEY,
+      post_id INTEGER REFERENCES posts(id) ON DELETE CASCADE,
+      tagged_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      tagger_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      UNIQUE (post_id, tagged_user_id)
+    );
+    CREATE TABLE IF NOT EXISTS search_history (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      query TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS watch_history (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      post_id INTEGER REFERENCES posts(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      UNIQUE (user_id, post_id)
+    );
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS deactivated BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS date_of_birth TEXT;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS gender TEXT NOT NULL DEFAULT '';
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';
+
+    CREATE TABLE IF NOT EXISTS custom_badges (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+      icon_url TEXT, color TEXT NOT NULL DEFAULT '#16a34a',
+      category TEXT NOT NULL DEFAULT 'special', rarity TEXT NOT NULL DEFAULT 'rare',
+      active BOOLEAN NOT NULL DEFAULT true, created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS badge_history (
+      id SERIAL PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      badge_id TEXT NOT NULL, action TEXT NOT NULL, actor_id INTEGER,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    ALTER TABLE user_badges ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+
+    CREATE TABLE IF NOT EXISTS user_decorations (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      deco_id TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'shop',
+      expires_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (user_id, deco_id)
+    );
+    CREATE TABLE IF NOT EXISTS deco_favorites (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      deco_id TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (user_id, deco_id)
+    );
+    CREATE TABLE IF NOT EXISTS deco_usage (
+      deco_id TEXT PRIMARY KEY, uses INTEGER NOT NULL DEFAULT 0,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS animated_avatars (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'animated',
+      premium_only BOOLEAN NOT NULL DEFAULT false,
+      status TEXT NOT NULL DEFAULT 'draft',
+      original_url TEXT, cutout_url TEXT, animated_url TEXT, thumbnail_url TEXT,
+      format TEXT, settings JSONB NOT NULL DEFAULT '{}'::jsonb,
+      sticker_id TEXT,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS fcm_tokens (
+      token TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      platform TEXT NOT NULL DEFAULT 'android',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS idx_fcm_tokens_user ON fcm_tokens (user_id);
+    CREATE TABLE IF NOT EXISTS fcm_sent (
+      dedupe_key TEXT PRIMARY KEY,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS coin_balances (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      balance INTEGER NOT NULL DEFAULT 0,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS coin_transactions (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      delta INTEGER NOT NULL, balance_after INTEGER NOT NULL,
+      type TEXT NOT NULL, ref TEXT, note TEXT,
+      actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS idx_coin_tx_user ON coin_transactions (user_id, id DESC);
+    CREATE TABLE IF NOT EXISTS shop_items (
+      id SERIAL PRIMARY KEY,
+      slug TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '', category TEXT NOT NULL,
+      price_coins INTEGER NOT NULL DEFAULT 0,
+      premium_only BOOLEAN NOT NULL DEFAULT false,
+      status TEXT NOT NULL DEFAULT 'published',
+      featured BOOLEAN NOT NULL DEFAULT false,
+      limited_until TIMESTAMPTZ, purchase_limit INTEGER,
+      exclusive BOOLEAN NOT NULL DEFAULT false,
+      image_url TEXT, video_url TEXT, effect TEXT, colors TEXT,
+      equip_type TEXT NOT NULL, equip_id TEXT,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS user_inventory (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      item_id INTEGER NOT NULL REFERENCES shop_items(id) ON DELETE CASCADE,
+      source TEXT NOT NULL DEFAULT 'purchase',
+      equipped BOOLEAN NOT NULL DEFAULT false,
+      revoked BOOLEAN NOT NULL DEFAULT false, revoke_reason TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (user_id, item_id)
+    );
+    CREATE TABLE IF NOT EXISTS item_gifts (
+      id SERIAL PRIMARY KEY,
+      from_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      to_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      item_id INTEGER NOT NULL REFERENCES shop_items(id) ON DELETE CASCADE,
+      message TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS item_bans (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      item_id INTEGER NOT NULL REFERENCES shop_items(id) ON DELETE CASCADE,
+      reason TEXT, active BOOLEAN NOT NULL DEFAULT true,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (user_id, item_id)
+    );
+    CREATE TABLE IF NOT EXISTS coin_requests (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      amount INTEGER NOT NULL, note TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      decided_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      decided_at TIMESTAMPTZ
+    );
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_effect TEXT;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS name_color TEXT;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_bg TEXT;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_bg_video TEXT;
 `;
 
 // Partial unique indexes are created separately and best-effort: if a
