@@ -521,6 +521,9 @@
   .modal h3 { font-size: 19px; font-weight: 800; margin-bottom: 8px; }
   .modal p { color: var(--muted); font-size: 14.5px; line-height: 1.5; margin-bottom: 16px; }
   .modal .row { display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap; }
+  .modal .modal-input { width: 100%; margin-bottom: 16px; }
+  .modal .modal-hint { color: var(--muted); font-size: 12.5px; line-height: 1.55;
+    margin: -6px 0 16px; word-break: break-word; }
   .temp-pass {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 22px; font-weight: 800; letter-spacing: 1px; text-align: center;
@@ -1449,7 +1452,9 @@ function showModal(title, text, buttons, extraHtml, dismissValue) {
       btn.type = 'button';
       btn.textContent = b.label;
       if (b.cls) btn.className = b.cls;
-      btn.onclick = function () { finish(b.value); };
+      btn.onclick = function () {
+        finish(typeof b.value === 'function' ? b.value() : b.value);
+      };
       box.appendChild(btn);
       if (!focusBtn && (b.value === false || b.value === 'done'
         || /^(cancel|close|done)$/i.test(b.label))) focusBtn = btn;
@@ -1470,6 +1475,33 @@ function confirmModal(title, text, confirmLabel) {
     { label: 'Cancel', value: false },
     { label: confirmLabel, value: true, cls: 'danger' }
   ], '', false);
+}
+/* Rivo's own input sheet — never the browser prompt. Resolves the
+   typed string, or null when cancelled / dismissed. */
+function inputModal(title, text, initial, confirmLabel, hint) {
+  var extra = '<input type="text" id="modalInput" class="modal-input" value="'
+    + esc(initial || '') + '" autocomplete="off">'
+    + (hint ? '<div class="modal-hint">' + esc(hint) + '</div>' : '');
+  var promise = showModal(title, text, [
+    { label: 'Cancel', value: null },
+    { label: confirmLabel || 'Save', cls: 'primary',
+      value: function () {
+        var el = $('modalInput');
+        return el ? el.value : '';
+      } }
+  ], extra, null);
+  var input = $('modalInput');
+  if (input) {
+    input.focus();
+    input.select();
+    input.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      var btns = $('modalButtons').querySelectorAll('button');
+      if (btns.length) btns[btns.length - 1].click();
+    });
+  }
+  return promise;
 }
 
 /* Auth */
@@ -1989,26 +2021,34 @@ $('usersBody').addEventListener('click', function (e) {
         });
     }).catch(function (err) { setRowButtonsDisabled(btn, false); toast(err.message, true); });
   } else if (act === 'tick') {
-    var daysRaw = window.prompt('Premium (blue tick + name sticker) days for @' + name + ' (adds on top; 0 = revoke):', '30');
-    if (daysRaw === null) return;
-    var days = parseInt(daysRaw, 10);
-    if (!Number.isInteger(days) || days < 0 || days > 3650) { toast('Days must be 0-3650', true); return; }
-    setRowButtonsDisabled(btn, true);
-    api('POST', '/api/admin/users/' + id + '/premium', { days: days })
-      .then(function () { toast(days ? 'Premium given for ' + days + ' days' : 'Premium revoked'); loadUsers(); refreshBadges(); })
-      .catch(function (err) { setRowButtonsDisabled(btn, false); toast(err.message, true); });
+    inputModal('Premium for @' + name,
+      'Blue tick + name sticker days (adds on top; 0 = revoke).', '30', 'Give premium')
+    .then(function (daysRaw) {
+      if (daysRaw === null) return;
+      var days = parseInt(daysRaw, 10);
+      if (!Number.isInteger(days) || days < 0 || days > 3650) { toast('Days must be 0-3650', true); return; }
+      setRowButtonsDisabled(btn, true);
+      return api('POST', '/api/admin/users/' + id + '/premium', { days: days })
+        .then(function () { toast(days ? 'Premium given for ' + days + ' days' : 'Premium revoked'); loadUsers(); refreshBadges(); })
+        .catch(function (err) { setRowButtonsDisabled(btn, false); toast(err.message, true); });
+    });
   } else if (act === 'badge') {
-    var badgeId = window.prompt('Badge id for @' + name + ' (achievement: group-guardian, trusted-friend, crown-royal, pink-crystal, eagle, tools, connector, link-badge, connected, ninja, brain, pixel-crown, diamond, gears, swords, crystal-star, royal-star, flame, warrior-sword, lightning, bolt, shield-star, phoenix, wave, sun-badge, vortex, ghost-blob, blue-diamond, earth, vip, first-post, creator, pro-creator, reel-star, rising-star, superstar, early-member, helpful, commenter, loved, storyteller, social-butterfly, group-founder, chatty, loyal, verified-star. Staff: owner-crown, super-admin, admin-badge, manager, national-manager, cs-admin, agent, oxzai-skull, staff-1..staff-6). Add " revoke" at the end to revoke:', 'group-guardian');
-    if (badgeId === null) return;
-    badgeId = badgeId.trim().toLowerCase();
-    var act2 = 'grant';
-    var m2 = badgeId.match(/ (revoke|remove|take)$/);
-    if (m2) { act2 = m2[1]; badgeId = badgeId.replace(/ (revoke|remove|take)$/, '').trim(); }
-    setRowButtonsDisabled(btn, true);
-    api('POST', '/api/admin/users/' + id + '/badges', { badgeId: badgeId, action: act2 })
-      .then(function () { toast(act2 === 'take' ? 'Badge taken to your profile' : act2 === 'grant' ? 'Badge granted (claim notification sent)' : 'Badge removed from user'); loadUsers(); })
-      .catch(function (err) { toast(err.message, true); })
-      .then(function () { setRowButtonsDisabled(btn, false); });
+    inputModal('Badge for @' + name,
+      'Type a badge id. Add " revoke" at the end to revoke, or " take" to take it to your profile.',
+      'group-guardian', 'Give badge',
+      'Achievement: group-guardian, trusted-friend, crown-royal, pink-crystal, eagle, tools, connector, link-badge, connected, ninja, brain, pixel-crown, diamond, gears, swords, crystal-star, royal-star, flame, warrior-sword, lightning, bolt, shield-star, phoenix, wave, sun-badge, vortex, ghost-blob, blue-diamond, earth, vip, first-post, creator, pro-creator, reel-star, rising-star, superstar, early-member, helpful, commenter, loved, storyteller, social-butterfly, group-founder, chatty, loyal, verified-star. Staff: owner-crown, super-admin, admin-badge, manager, national-manager, cs-admin, agent, oxzai-skull, staff-1..staff-6.')
+    .then(function (badgeRaw) {
+      if (badgeRaw === null) return;
+      var badgeId = badgeRaw.trim().toLowerCase();
+      var act2 = 'grant';
+      var m2 = badgeId.match(/ (revoke|remove|take)$/);
+      if (m2) { act2 = m2[1]; badgeId = badgeId.replace(/ (revoke|remove|take)$/, '').trim(); }
+      setRowButtonsDisabled(btn, true);
+      return api('POST', '/api/admin/users/' + id + '/badges', { badgeId: badgeId, action: act2 })
+        .then(function () { toast(act2 === 'take' ? 'Badge taken to your profile' : act2 === 'grant' ? 'Badge granted (claim notification sent)' : 'Badge removed from user'); loadUsers(); })
+        .catch(function (err) { toast(err.message, true); })
+        .then(function () { setRowButtonsDisabled(btn, false); });
+    });
   } else if (act === 'force-logout') {
     confirmModal('Force logout @' + name + '?', 'All their devices will be logged out now. Their password stays the same.', 'Force logout')
       .then(function (yes) {
@@ -2258,16 +2298,19 @@ $('paymentsBody').addEventListener('click', function (e) {
   }
   if (rejectBtn && !rejectBtn.disabled) {
     var rid = rejectBtn.getAttribute('data-pay-reject');
-    var note = window.prompt('Reason shown to the user (optional, max 500 characters):', '');
-    if (note === null) return;
-    if (note.length > 500) {
-      toast('Reject note is too long (max 500 characters)', true);
-      return;
-    }
-    setRowButtonsDisabled(rejectBtn, true);
-    api('POST', '/api/admin/payments/' + rid + '/reject', { note: note })
-      .then(function () { toast('Payment rejected'); loadPayments(false); refreshBadges(); })
-      .catch(function (err) { setRowButtonsDisabled(rejectBtn, false); toast(err.message, true); });
+    inputModal('Reject payment?',
+      'Reason shown to the user (optional, max 500 characters).', '', 'Reject payment')
+    .then(function (note) {
+      if (note === null) return;
+      if (note.length > 500) {
+        toast('Reject note is too long (max 500 characters)', true);
+        return;
+      }
+      setRowButtonsDisabled(rejectBtn, true);
+      return api('POST', '/api/admin/payments/' + rid + '/reject', { note: note })
+        .then(function () { toast('Payment rejected'); loadPayments(false); refreshBadges(); })
+        .catch(function (err) { setRowButtonsDisabled(rejectBtn, false); toast(err.message, true); });
+    });
   }
 });
 
@@ -2466,9 +2509,12 @@ $('devicesBody').addEventListener('click', function (e) {
       'No account will be able to use Rivo on this phone.' + warn, 'Block device')
     .then(function (yes) {
       if (!yes) return;
-      var reason = window.prompt('Reason (optional):', '') || '';
-      return api('POST', '/api/admin/devices/' + hash + '/block', { reason: reason })
-        .then(function () { toast('Device blocked'); loadDevices(); });
+      return inputModal('Block this device?', 'Reason (optional).', '', 'Block device')
+        .then(function (reason) {
+          if (reason === null) return;
+          return api('POST', '/api/admin/devices/' + hash + '/block', { reason: reason || '' })
+            .then(function () { toast('Device blocked'); loadDevices(); });
+        });
     }).catch(function (err) { toast(err.message, true); });
   }
   if (unblockBtn) {
@@ -3807,8 +3853,12 @@ $('aaList').addEventListener('click', function (e) {
   if (pub) api('PATCH', '/api/admin/animated-avatars/' + pub, { status: 'published' }).then(done);
   if (unp) api('PATCH', '/api/admin/animated-avatars/' + unp, { status: 'unpublished' }).then(done);
   if (rej) api('PATCH', '/api/admin/animated-avatars/' + rej, { status: 'rejected' }).then(done);
-  if (del && confirm('Delete this animated avatar?')) {
-    api('DELETE', '/api/admin/animated-avatars/' + del).then(done);
+  if (del) {
+    confirmModal('Delete this animated avatar?',
+      'It will be removed from Rivo. This cannot be undone.', 'Delete')
+    .then(function (yes) {
+      if (yes) return api('DELETE', '/api/admin/animated-avatars/' + del).then(done);
+    }).catch(function (e) { toast(e.message, true); });
   }
 });
 
@@ -3914,8 +3964,12 @@ $('shopList').addEventListener('click', function (e) {
   if (toggle) api('PATCH', '/api/admin/shop/items/' + toggle,
     { status: e.target.getAttribute('data-status') }).then(loadShopAdmin);
   if (archive) api('DELETE', '/api/admin/shop/items/' + archive).then(loadShopAdmin);
-  if (del && confirm('Delete this shop item permanently?')) {
-    api('DELETE', '/api/admin/shop/items/' + del + '?hard=1').then(loadShopAdmin);
+  if (del) {
+    confirmModal('Delete this shop item permanently?',
+      'The item will be deleted from the shop for good. This cannot be undone.', 'Delete item')
+    .then(function (yes) {
+      if (yes) return api('DELETE', '/api/admin/shop/items/' + del + '?hard=1').then(loadShopAdmin);
+    }).catch(function (e) { toast(e.message, true); });
   }
 });
 $('shopGrantCoins').addEventListener('click', function () {
